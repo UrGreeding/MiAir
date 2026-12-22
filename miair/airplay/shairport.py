@@ -6,7 +6,8 @@
 
     iPhone ──AirPlay 2──> shairport-sync ──PCM(stdout)──> AudioStreamServer ──WAV 直播流──> 小爱音箱
                                │
-                               └──元数据(UDP 本机)──> 开始 / 结束 / 音量
+                               └──元数据(命名管道)──> 开始 / 结束 / 音量
+（shairport-sync 5.x 的元数据只走管道，配置里的 UDP socket_address 不生效，实测过）
 
 · 对时靠 nqptp（容器入口里启动，独占 UDP 319/320）。
 · mDNS 广播走 avahi（容器入口里启动 dbus + avahi-daemon）。
@@ -22,9 +23,11 @@ rtsp_port / start / stop），SpeakerAirPlay 不用关心底下是哪一种。
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -69,7 +72,7 @@ def _conf_str(s: str) -> str:
 
 
 def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
-                 metadata_port: int, latency_offset: float, model: str = "") -> str:
+                 metadata_pipe: str, latency_offset: float) -> str:
     """生成 shairport-sync 的配置文件内容（libconfig 格式）"""
     dev_hex = device_id.replace(":", "")
     lines = [
@@ -93,31 +96,43 @@ def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
         "metadata = {",
         '  enabled = "yes";',
         '  include_cover_art = "no";',
-        f'  pipe_name = "/tmp/miair-sps-{dev_hex}.meta";',
-        '  socket_address = "127.0.0.1";',
-        f"  socket_port = {int(metadata_port)};",
-        "  socket_msglength = 2000;",
+        f"  pipe_name = {_conf_str(metadata_pipe)};",
         "};",
         "diagnostics = {",
-        '  log_output_to = "stderr";',
         "  log_verbosity = 0;",
         "};",
     ]
     return "\n".join(lines) + "\n"
 
 
-def parse_metadata_packet(data: bytes) -> tuple[str, str, bytes] | None:
-    """shairport 的 UDP 元数据包：4 字节类型 + 4 字节代码 + 内容。分片包（chnk）不需要，丢掉"""
-    if len(data) < 8:
-        return None
-    try:
-        typ = data[:4].decode("ascii")
-        code = data[4:8].decode("ascii")
-    except UnicodeDecodeError:
-        return None
-    if code == "chnk":
-        return None
-    return typ, code, data[8:]
+_ITEM_RE = re.compile(
+    rb"<item><type>([0-9a-fA-F]{8})</type><code>([0-9a-fA-F]{8})</code><length>(\d+)</length>"
+    rb"(?:\s*<data encoding=\"base64\">\s*([A-Za-z0-9+/=\s]*?)\s*</data>)?\s*</item>",
+    re.S)
+
+
+def parse_pipe_items(buf: bytes) -> tuple[list[tuple[str, str, bytes]], bytes]:
+    """管道里的元数据是一条条 XML：
+        <item><type>73736e63</type><code>70626567</code><length>0</length></item>
+        <item><type>..</type><code>..</code><length>21</length>
+        <data encoding="base64">
+        LTE1LjAwLC0xNS4wMCwtMzAuMDAsMC4wMA==</data></item>
+    返回 (解析出的 (类型, 代码, 内容) 列表, 还没收完整的尾巴)"""
+    items, end = [], 0
+    for m in _ITEM_RE.finditer(buf):
+        end = m.end()
+        try:
+            typ = bytes.fromhex(m.group(1).decode()).decode("ascii", "replace")
+            code = bytes.fromhex(m.group(2).decode()).decode("ascii", "replace")
+            data = base64.b64decode(re.sub(rb"\s", b"", m.group(4))) if m.group(4) else b""
+        except Exception:
+            continue
+        items.append((typ, code, data))
+    rest = buf[end:]
+    # 尾巴里只留最后一个 <item> 起的部分，防止垃圾越积越多
+    i = rest.rfind(b"<item>")
+    rest = rest[i:] if i >= 0 else b""
+    return items, rest
 
 
 def parse_volume(payload: bytes) -> float | None:
@@ -152,11 +167,12 @@ class ShairportAirPlayServer:
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._proc: subprocess.Popen | None = None
-        self._meta_sock: socket.socket | None = None
+        self._meta_pipe = os.path.join(conf_dir, f"miair-sps-{self.device_id.replace(':', '')}.meta")
         self._threads: list[threading.Thread] = []
         self._running = False
         self._playing = False
         self._last_pcm = 0.0
+        self._meta_seen = False       # 收到过元数据后，开始 / 结束只听元数据的
         self._lock = threading.Lock()
         self._restart_count = 0
 
@@ -174,9 +190,14 @@ class ShairportAirPlayServer:
         self._loop = asyncio.get_running_loop()
         await self._stream_server.start()
 
-        self._meta_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._meta_sock.bind(("127.0.0.1", 0))
-        self._meta_sock.settimeout(1.0)
+        # 管道自己先建好（shairport 只在没有时才建），读线程就能马上等着
+        try:
+            if os.path.exists(self._meta_pipe) and not _is_fifo(self._meta_pipe):
+                os.unlink(self._meta_pipe)
+            if not os.path.exists(self._meta_pipe):
+                os.mkfifo(self._meta_pipe, 0o600)
+        except OSError as e:
+            log.warning(f"AirPlay 2: 建元数据管道失败（{e}），开始 / 结束 / 音量只能靠有没有声音判断")
 
         self.rtsp_port = self._want_port or _free_tcp_port()
         self._running = True
@@ -196,8 +217,7 @@ class ShairportAirPlayServer:
     async def stop(self):
         self._running = False
         self._kill()
-        if self._meta_sock:
-            self._meta_sock.close()
+        _unblock_fifo_reader(self._meta_pipe)
         await self._stream_server.stop()
         log.info(f"AirPlay 2 服务已停止: {self.device_name}")
 
@@ -210,7 +230,7 @@ class ShairportAirPlayServer:
         conf = build_config(
             name=self.device_name, device_id=self.device_id, port=self.rtsp_port,
             udp_port_base=(self.rtsp_port + 2) if self.rtsp_port else 6001,
-            metadata_port=self._meta_sock.getsockname()[1],
+            metadata_pipe=self._meta_pipe,
             latency_offset=self.latency_offset,
         )
         path = self._conf_path()
@@ -272,27 +292,33 @@ class ShairportAirPlayServer:
             if not chunk:
                 break
             self._last_pcm = time.time()
-            if not self._playing:
+            if not self._playing and not self._meta_seen:
+                # 元数据管道不通时的退路：有声音就当开始
                 self._begin_session("有声音了")
             self._stream_server.write_pcm(chunk)
 
     # ---- 元数据：开始 / 结束 / 音量 ----
 
     def _meta_loop(self):
+        """读元数据管道。打开会一直等到 shairport 那头打开；shairport 重启时读到 EOF 就重新打开"""
         while self._running:
             try:
-                data = self._meta_sock.recv(4096)
-            except socket.timeout:
-                continue
+                with open(self._meta_pipe, "rb", buffering=0) as f:
+                    buf = b""
+                    while self._running:
+                        chunk = f.read(4096)
+                        if not chunk:
+                            break
+                        items, buf = parse_pipe_items(buf + chunk)
+                        for item in items:
+                            self.handle_metadata(*item)
             except OSError:
-                break
-            item = parse_metadata_packet(data)
-            if item:
-                self.handle_metadata(*item)
+                time.sleep(1.0)
 
     def handle_metadata(self, typ: str, code: str, payload: bytes):
         if typ != "ssnc":
             return
+        self._meta_seen = True
         if code in ("pbeg", "prsm"):
             self._begin_session(code)
         elif code == "pend":
@@ -336,6 +362,23 @@ class ShairportAirPlayServer:
                     self.on_play_stop()
             except Exception as e:
                 log.error(f"on_play_stop error: {e}")
+
+
+def _is_fifo(path: str) -> bool:
+    import stat
+    try:
+        return stat.S_ISFIFO(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _unblock_fifo_reader(path: str) -> None:
+    """读线程可能卡在 open() 上等写端：自己当一次写端把它放出来"""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def _free_tcp_port() -> int:

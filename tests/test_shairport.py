@@ -22,13 +22,18 @@ from miair.airplay import server as srvmod  # noqa: E402
 
 
 FAKE_SHAIRPORT = r'''
-import math, re, socket, struct, sys, time
+import base64, math, os, re, struct, sys, time
 conf = open(sys.argv[sys.argv.index("-c") + 1]).read()
-port = int(re.search(r"socket_port = (\d+);", conf).group(1))
+pipe = re.search(r'pipe_name = "([^"]*)";', conf).group(1)
 name = re.search(r'name = "([^"]*)";', conf).group(1)
-u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+fd = os.open(pipe, os.O_WRONLY)          # 和真的 shairport 一样往命名管道写 XML
 def meta(code, data=b""):
-    u.sendto(b"ssnc" + code + data, ("127.0.0.1", port))
+    s = "<item><type>%s</type><code>%s</code><length>%d</length>" % (b"ssnc".hex(), code.hex(), len(data))
+    if data:
+        s += '\n<data encoding="base64">\n' + base64.b64encode(data).decode() + "</data></item>\n"
+    else:
+        s += "</item>\n"
+    os.write(fd, s.encode())
 sys.stderr.write("fake shairport for %s\n" % name); sys.stderr.flush()
 time.sleep(0.3)
 meta(b"pvol", b"-15.00,-15.00,-30.00,0.00")
@@ -42,7 +47,9 @@ for blk in range(int(2.0 * 44100 / frames)):          # 2 秒 440Hz，按真实�
         buf += struct.pack("<hh", v, v)
     out.write(buf); out.flush()
     time.sleep(frames / 44100)
+out.write(b"\x01\x00" * 2000); out.flush()   # pend 前后的零星数据不应该让播放重新开始
 meta(b"pend")
+out.write(b"\x01\x00" * 2000); out.flush()
 time.sleep(60)
 '''
 
@@ -60,7 +67,7 @@ def _write_fake(tmp: str) -> str:
 
 def test_build_config():
     conf = sp.build_config(name='小爱音箱"Play', device_id="AA:BB:CC:DD:EE:01", port=5010,
-                           udp_port_base=5012, metadata_port=40000, latency_offset=-1.5)
+                           udp_port_base=5012, metadata_pipe="/tmp/x.meta", latency_offset=-1.5)
     assert 'name = "小爱音箱\\"Play";' in conf
     assert 'output_backend = "stdout";' in conf
     assert "port = 5010;" in conf and "udp_port_base = 5012;" in conf
@@ -68,14 +75,23 @@ def test_build_config():
     assert 'ignore_volume_control = "yes";' in conf          # 不做软件音量（底噪）
     assert "audio_backend_latency_offset_in_seconds = -1.500;" in conf
     assert "output_rate = 44100;" in conf and 'output_format = "S16_LE";' in conf
-    assert "socket_port = 40000;" in conf
+    assert 'pipe_name = "/tmp/x.meta";' in conf
+    assert "socket_address" not in conf          # 5.x 不走 UDP
 
 
-def test_parse_metadata():
-    assert sp.parse_metadata_packet(b"ssncpbeg") == ("ssnc", "pbeg", b"")
-    assert sp.parse_metadata_packet(b"ssncpvol-12.5,1,2,3") == ("ssnc", "pvol", b"-12.5,1,2,3")
-    assert sp.parse_metadata_packet(b"ssncchnk\x00\x00") is None     # 分片包不要
-    assert sp.parse_metadata_packet(b"abc") is None
+def test_parse_pipe_items():
+    # 真 shairport-sync 5.9 写出来的样子（.10 上抓的）
+    raw = (b"<item><type>73736e63</type><code>70626567</code><length>0</length></item>\n"
+           b"<item><type>73736e63</type><code>70766f6c</code><length>21</length>\n"
+           b'<data encoding="base64">\nLTE1LjAwLC0xNS4wMCwtMzAuMDAsMC4wMA==</data></item>\n'
+           b"<item><type>73736e63</type><code>70656e64</code><length>0</len")
+    items, rest = sp.parse_pipe_items(raw)
+    assert items == [("ssnc", "pbeg", b""), ("ssnc", "pvol", b"-15.00,-15.00,-30.00,0.00")], items
+    assert rest.startswith(b"<item>") and b"70656e64" in rest
+    items2, rest2 = sp.parse_pipe_items(rest + b"gth></item>\n")
+    assert items2 == [("ssnc", "pend", b"")] and rest2 == b""
+    # 垃圾不会越积越多
+    assert sp.parse_pipe_items(b"xxxx" * 100)[1] == b""
     assert sp.parse_volume(b"-144.00,-96.3,-30,0") == -144.0
     assert sp.parse_volume(b"junk") is None
 
@@ -198,6 +214,8 @@ async def _run_fake(tmp: str):
                         break
                     data += chunk
         await asyncio.wait_for(stopped.wait(), timeout=5)
+        await asyncio.sleep(0.8)
+        assert not srv.is_playing, "pend 之后的零星数据把播放又拉起来了"
     finally:
         await srv.stop()
 

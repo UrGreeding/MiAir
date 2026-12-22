@@ -4,6 +4,17 @@
 
 **[XiaoMusic](https://github.com/hanxi/xiaomusic "XiaoMusic")** &ensp; **[AirPlay2 Receiver](https://github.com/openairplay/airplay2-receiver "AirPlay2 Receiver")** &ensp; **[MaCast](https://github.com/xfangfang/Macast "MaCast")**
 
+## 本 fork（UrGreeding/MiAir）的改动
+
+- **AirPlay 卡顿**：迟到的包不再丢掉，只给真正丢了的包补静音，缓冲加大（模拟丢 10% 的包也不断音）。
+- **AirPlay 2**：镜像里带 shairport-sync（AirPlay 2）+ nqptp，iPhone 看视频（B 站等）投声音时声画同步；
+  网页「AirPlay」里能切回内置 AirPlay 1，还能调「声音提前量」抵掉音箱拉流的缓冲。需要 host 网络、UDP 319/320 空着。
+- **扫码登录**：账号弹窗里用米家 App 扫码，不用再去浏览器里抠 Cookie。
+- **DLNA 投视频**：B 站等投来的视频地址只取声音播放。
+- **精简镜像**：只编用得到的 ffmpeg 组件，arm64 镜像下载约 56MB。推送 main 自动在 GitHub Actions 编译（ghcr.io/urgreeding/miair）。
+- 可选固定端口：环境变量 `MIAIR_AIRPLAY_PORT_BASE`（如 5010，第 i 台音箱用 base+10i 起的几个端口）。
+- Docker 部署不支持网页里的在线更新（会拿上游源码覆盖），换新镜像即可。
+
 ## 快速开始
 ## Windows
 *确保设备已安装 Python 3.12+*
