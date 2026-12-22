@@ -29,7 +29,7 @@ ARG NQPTP_REF
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ca-certificates build-essential pkg-config zlib1g-dev libmp3lame-dev libssl-dev \
         autoconf automake libtool xxd libpopt-dev libconfig-dev libavahi-client-dev \
-        libplist-dev libsodium-dev libgcrypt20-dev uuid-dev \
+        libplist-dev libplist-utils libsodium-dev libgcrypt20-dev uuid-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git clone --depth 1 --branch "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git /src/ffmpeg \
