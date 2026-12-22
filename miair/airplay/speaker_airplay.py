@@ -10,10 +10,24 @@ import time
 
 from zeroconf import Zeroconf, IPVersion
 
-from miair.airplay.server import AirPlayServer
+from miair.airplay.server import AirPlayServer, _alloc_port_slot
+from miair.airplay.shairport import ShairportAirPlayServer, shairport_available
 from miair.speaker import SpeakerController
 
 log = logging.getLogger("miair")
+
+
+def resolve_airplay_mode(config) -> str:
+    """ap2 = shairport-sync（AirPlay 2，也兼容 AirPlay 1 的发送端）；ap1 = 内置的 AirPlay 1 接收。
+    auto：镜像里有 shairport-sync 就用 ap2。"""
+    mode = (getattr(config, "airplay_mode", "auto") or "auto").lower() if config else "auto"
+    if mode == "ap1":
+        return "ap1"
+    if shairport_available():
+        return "ap2"
+    if mode == "ap2":
+        log.warning("设置了 AirPlay 2，但镜像里没有 shairport-sync，退回内置 AirPlay 1")
+    return "ap1"
 
 
 class SpeakerAirPlay:
@@ -42,10 +56,20 @@ class SpeakerAirPlay:
             # 保存当前事件循环，以便在 RTSP 线程中安全调用异步函数
             self._loop = asyncio.get_running_loop()
 
-            self.airplay_server = AirPlayServer(
-                self.hostname, self.device_name, self.shared_zeroconf,
-                speaker_hardware=self.speaker.hardware
-            )
+            if resolve_airplay_mode(self.config) == "ap2":
+                offset = float(getattr(self.config, "airplay2_latency_offset", 0.0) or 0.0)
+                hw = self.speaker.hardware or ""
+                self.airplay_server = ShairportAirPlayServer(
+                    self.hostname, self.device_name,
+                    port=_alloc_port_slot(self.device_name) or 0,
+                    latency_offset=offset,
+                    model=f"Xiaomi {hw}" if hw else "",
+                )
+            else:
+                self.airplay_server = AirPlayServer(
+                    self.hostname, self.device_name, self.shared_zeroconf,
+                    speaker_hardware=self.speaker.hardware
+                )
 
             # 设置回调：直接播放到这个音箱
             self.airplay_server.on_play_start = self._on_play_start
@@ -272,8 +296,8 @@ class AirPlayManager:
 
     async def start_for_speakers(self, controllers: dict[str, SpeakerController]):
         """为所有音箱启动 AirPlay 服务"""
-        # 创建一个共享的 Zeroconf 实例
-        if not self._shared_zeroconf:
+        # 创建一个共享的 Zeroconf 实例（只有内置 AirPlay 1 要用；AirPlay 2 由 shairport 经 avahi 广播）
+        if not self._shared_zeroconf and resolve_airplay_mode(self.config) == "ap1":
             self._shared_zeroconf = Zeroconf(ip_version=IPVersion.All)
             log.info("创建共享 Zeroconf 实例用于所有音箱")
 

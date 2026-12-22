@@ -1,0 +1,346 @@
+"""AirPlay 2 接收：交给 shairport-sync（--with-airplay-2）
+
+内置的 AirPlayServer 只会 AirPlay 1（实时模式）。iPhone 上看视频（B 站等）把声音投给音箱时，
+要 AirPlay 2 的「缓冲模式」：手机提前把声音发过来，自己把画面往后推，声画才对得上。
+自己实现 AirPlay 2 要做苹果的配对、加密、PTP 对时，这里直接用成熟的 shairport-sync：
+
+    iPhone ──AirPlay 2──> shairport-sync ──PCM(stdout)──> AudioStreamServer ──WAV 直播流──> 小爱音箱
+                               │
+                               └──元数据(UDP 本机)──> 开始 / 结束 / 音量
+
+· 对时靠 nqptp（容器入口里启动，独占 UDP 319/320）。
+· mDNS 广播走 avahi（容器入口里启动 dbus + avahi-daemon）。
+· 音量：shairport 不动 PCM（ignore_volume_control），手机音量换算成音箱音量，
+  避免软件音量把声音压小再由音箱放大带出底噪。
+· 提前量（latency_offset，秒，负数 = 提前）：小爱音箱拉流自己会缓冲几秒，
+  让 shairport 提前这么多出声，抵掉这段缓冲，口型才对得上；网页里可调。
+
+对外接口和 AirPlayServer 一样（on_play_start / on_play_stop / on_volume_change / is_playing /
+rtsp_port / start / stop），SpeakerAirPlay 不用关心底下是哪一种。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from typing import Callable
+
+from miair.airplay.audio_stream import AudioStreamServer
+
+log = logging.getLogger("miair")
+
+SHAIRPORT_BIN = os.getenv("MIAIR_SHAIRPORT_BIN", "shairport-sync")
+NQPTP_SHM = "/dev/shm/nqptp"
+
+# 44100Hz / 2 声道 / 16 位；每次读 352 帧（AirPlay 一包的量，约 8ms）
+SAMPLE_RATE = 44100
+CHANNELS = 2
+FRAME_BYTES = 4
+READ_BYTES = 352 * FRAME_BYTES
+
+# 这么久没有新 PCM 就当这一段放完了（手机暂停时 shairport 不再出数据）
+IDLE_STOP_SEC = 30.0
+
+
+def shairport_available() -> bool:
+    """镜像里带了 AirPlay 2 版 shairport-sync 才能用"""
+    return shutil.which(SHAIRPORT_BIN) is not None
+
+
+def nqptp_running() -> bool:
+    return os.path.exists(NQPTP_SHM)
+
+
+def device_id_for(name: str) -> str:
+    """和内置 AirPlayServer 一样按名字算一个固定的「MAC」，换实现时手机上看到的还是同一台"""
+    h = hashlib.md5(name.encode()).hexdigest()[:12]
+    return ":".join(h[i:i + 2].upper() for i in range(0, 12, 2))
+
+
+def _conf_str(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
+                 metadata_port: int, latency_offset: float, model: str = "") -> str:
+    """生成 shairport-sync 的配置文件内容（libconfig 格式）"""
+    dev_hex = device_id.replace(":", "")
+    lines = [
+        "general = {",
+        f"  name = {_conf_str(name)};",
+        '  output_backend = "stdout";',
+        '  mdns_backend = "avahi";',
+        f"  port = {int(port)};",
+        f"  udp_port_base = {int(udp_port_base)};",
+        "  udp_port_range = 8;",
+        f"  airplay_device_id = 0x{dev_hex}L;",
+        '  ignore_volume_control = "yes";',
+        '  interpolation = "basic";',
+        f"  audio_backend_latency_offset_in_seconds = {float(latency_offset):.3f};",
+        "};",
+        "stdout = {",
+        f"  output_rate = {SAMPLE_RATE};",
+        '  output_format = "S16_LE";',
+        f"  output_channels = {CHANNELS};",
+        "};",
+        "metadata = {",
+        '  enabled = "yes";',
+        '  include_cover_art = "no";',
+        f'  pipe_name = "/tmp/miair-sps-{dev_hex}.meta";',
+        '  socket_address = "127.0.0.1";',
+        f"  socket_port = {int(metadata_port)};",
+        "  socket_msglength = 2000;",
+        "};",
+        "diagnostics = {",
+        '  log_output_to = "stderr";',
+        "  log_verbosity = 0;",
+        "};",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def parse_metadata_packet(data: bytes) -> tuple[str, str, bytes] | None:
+    """shairport 的 UDP 元数据包：4 字节类型 + 4 字节代码 + 内容。分片包（chnk）不需要，丢掉"""
+    if len(data) < 8:
+        return None
+    try:
+        typ = data[:4].decode("ascii")
+        code = data[4:8].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if code == "chnk":
+        return None
+    return typ, code, data[8:]
+
+
+def parse_volume(payload: bytes) -> float | None:
+    """pvol 的内容是 "airplay音量,输出音量,最低,最高"，第一个是手机发来的 dB（-30~0，静音 -144）"""
+    try:
+        return float(payload.decode("ascii", "ignore").split(",")[0])
+    except (ValueError, IndexError):
+        return None
+
+
+class ShairportAirPlayServer:
+    """一台音箱对应一个 shairport-sync 进程"""
+
+    def __init__(self, hostname: str, device_name: str, *, port: int = 0,
+                 latency_offset: float = 0.0, model: str = "", conf_dir: str = "/tmp"):
+        self.hostname = hostname
+        self.device_name = device_name
+        self.device_id = device_id_for(device_name)
+        self.latency_offset = latency_offset
+        self.model = model
+        self._conf_dir = conf_dir
+        self._want_port = port
+
+        self.rtsp_port = 0
+        stream_port = (port + 1) if port else 0
+        self._stream_server = AudioStreamServer(hostname, stream_port, audio_format="wav")
+
+        self.on_play_start: Callable | None = None
+        self.on_play_stop: Callable | None = None
+        self.on_volume_change: Callable[[float], None] | None = None
+        self._last_volume_db: float = -15.0
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._proc: subprocess.Popen | None = None
+        self._meta_sock: socket.socket | None = None
+        self._threads: list[threading.Thread] = []
+        self._running = False
+        self._playing = False
+        self._last_pcm = 0.0
+        self._lock = threading.Lock()
+        self._restart_count = 0
+
+    # ---- 对外接口（与 AirPlayServer 一致）----
+
+    @property
+    def is_playing(self) -> bool:
+        return self._playing
+
+    @property
+    def stream_url(self) -> str:
+        return self._stream_server.stream_url
+
+    async def start(self):
+        self._loop = asyncio.get_running_loop()
+        await self._stream_server.start()
+
+        self._meta_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._meta_sock.bind(("127.0.0.1", 0))
+        self._meta_sock.settimeout(1.0)
+
+        self.rtsp_port = self._want_port or _free_tcp_port()
+        self._running = True
+        self._spawn()
+        for target in (self._meta_loop, self._watch_loop):
+            t = threading.Thread(target=target, daemon=True)
+            t.start()
+            self._threads.append(t)
+
+        if not nqptp_running():
+            log.warning("AirPlay 2: 没找到 nqptp（/dev/shm/nqptp），iPhone 的 AirPlay 2 会连不上；"
+                        "只剩 AirPlay 1 能用")
+        log.info(f"AirPlay 2 服务已启动 (shairport-sync): {self.device_name}")
+        log.info(f"  端口: {self.rtsp_port}，提前量: {self.latency_offset:+.2f}s")
+        log.info(f"  音频流: {self._stream_server.stream_url}")
+
+    async def stop(self):
+        self._running = False
+        self._kill()
+        if self._meta_sock:
+            self._meta_sock.close()
+        await self._stream_server.stop()
+        log.info(f"AirPlay 2 服务已停止: {self.device_name}")
+
+    # ---- shairport 进程 ----
+
+    def _conf_path(self) -> str:
+        return os.path.join(self._conf_dir, f"miair-sps-{self.device_id.replace(':', '')}.conf")
+
+    def _spawn(self):
+        conf = build_config(
+            name=self.device_name, device_id=self.device_id, port=self.rtsp_port,
+            udp_port_base=(self.rtsp_port + 2) if self.rtsp_port else 6001,
+            metadata_port=self._meta_sock.getsockname()[1],
+            latency_offset=self.latency_offset,
+        )
+        path = self._conf_path()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(conf)
+        env = dict(os.environ)
+        if self.model:
+            env["SHAIRPORT_MODEL"] = self.model
+        self._proc = subprocess.Popen(
+            [SHAIRPORT_BIN, "-c", path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+            env=env, bufsize=0,
+        )
+        for target in (self._pcm_loop, self._stderr_loop):
+            t = threading.Thread(target=target, args=(self._proc,), daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def _kill(self):
+        p, self._proc = self._proc, None
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def _watch_loop(self):
+        """shairport 意外退出就重启（间隔逐步拉长），顺便收尾长时间没声音的会话"""
+        while self._running:
+            time.sleep(1.0)
+            p = self._proc
+            if self._running and p is not None and p.poll() is not None:
+                self._restart_count += 1
+                wait = min(30, 2 * self._restart_count)
+                log.warning(f"shairport-sync 退出 (code={p.returncode})，{wait}s 后重启")
+                self._end_session("shairport 退出")
+                time.sleep(wait)
+                if self._running:
+                    self._spawn()
+                continue
+            if self._playing and time.time() - self._last_pcm > IDLE_STOP_SEC:
+                self._end_session(f"{IDLE_STOP_SEC:.0f}s 没有声音")
+
+    def _stderr_loop(self, proc: subprocess.Popen):
+        for raw in iter(proc.stderr.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip()
+            if line:
+                log.info(f"[shairport] {line}")
+
+    def _pcm_loop(self, proc: subprocess.Popen):
+        """stdout 是按播放节奏吐出来的 PCM，直接交给音箱的直播流"""
+        out = proc.stdout
+        while True:
+            try:
+                chunk = out.read(READ_BYTES)
+            except Exception:
+                break
+            if not chunk:
+                break
+            self._last_pcm = time.time()
+            if not self._playing:
+                self._begin_session("有声音了")
+            self._stream_server.write_pcm(chunk)
+
+    # ---- 元数据：开始 / 结束 / 音量 ----
+
+    def _meta_loop(self):
+        while self._running:
+            try:
+                data = self._meta_sock.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            item = parse_metadata_packet(data)
+            if item:
+                self.handle_metadata(*item)
+
+    def handle_metadata(self, typ: str, code: str, payload: bytes):
+        if typ != "ssnc":
+            return
+        if code in ("pbeg", "prsm"):
+            self._begin_session(code)
+        elif code == "pend":
+            self._end_session(code)
+        elif code == "pvol":
+            vol = parse_volume(payload)
+            if vol is not None:
+                self._last_volume_db = vol
+                if self.on_volume_change:
+                    try:
+                        self.on_volume_change(vol)
+                    except Exception as e:
+                        log.error(f"on_volume_change error: {e}")
+
+    def _begin_session(self, why: str):
+        with self._lock:
+            if self._playing:
+                return
+            self._playing = True
+            self._last_pcm = time.time()
+        log.info(f"AirPlay 2: 开始播放 ({why}) → {self.device_name}")
+        self._stream_server.start_streaming()
+        if self.on_play_start:
+            try:
+                self.on_play_start(self._stream_server.stream_url)
+            except Exception as e:
+                log.error(f"on_play_start error: {e}")
+
+    def _end_session(self, why: str):
+        with self._lock:
+            if not self._playing:
+                return
+            self._playing = False
+        log.info(f"AirPlay 2: 停止播放 ({why}) → {self.device_name}")
+        self._stream_server.stop_streaming()
+        if self.on_play_stop:
+            try:
+                if self._loop and self._loop.is_running():
+                    self._loop.call_soon_threadsafe(self.on_play_stop)
+                else:
+                    self.on_play_stop()
+            except Exception as e:
+                log.error(f"on_play_stop error: {e}")
+
+
+def _free_tcp_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("0.0.0.0", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port

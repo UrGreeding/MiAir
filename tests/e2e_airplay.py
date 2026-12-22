@@ -5,6 +5,8 @@
 用法（在 .10 上，容器用 host 网络）：
   python tests/e2e_airplay.py --atvremote /tmp/atvenv/bin/atvremote --input /tmp/e2e/tone.wav --seconds 40
 模拟丢包另外在宿主上用 iptables 对 RTP 端口随机丢包。
+--impl shairport：换成 ShairportAirPlayServer（AirPlay 2 版 shairport-sync 也收 AirPlay 1 的发送端，
+pyatv 走的就是这条），验证 shairport → stdout → 直播流这一路。容器里要先起 dbus / avahi。
 """
 
 import argparse
@@ -74,12 +76,18 @@ async def run(args) -> dict:
         box["url"] = url
         loop.call_soon_threadsafe(got.set)
 
-    srv = AirPlayServer("127.0.0.1", "MiAirE2E", None, speaker_hardware="LX05")
+    if args.impl == "shairport":
+        from miair.airplay.shairport import ShairportAirPlayServer
+        srv = ShairportAirPlayServer("127.0.0.1", "MiAirE2E", port=args.port, latency_offset=0.0)
+    else:
+        srv = AirPlayServer("127.0.0.1", "MiAirE2E", None, speaker_hardware="LX05")
     srv.on_play_start = on_start
     srv.on_play_stop = lambda *a, **k: None
     srv.on_volume_change = lambda *a, **k: None
     await srv.start()
     print(f"RTSP 端口 {srv.rtsp_port}", flush=True)
+    if args.impl == "shairport":
+        await asyncio.sleep(3)   # 等 shairport 起来、开始监听
 
     sender = None
     if args.atvremote == "external":
@@ -133,6 +141,8 @@ def main() -> int:
     ap.add_argument("--input", required=True)
     ap.add_argument("--seconds", type=float, default=40)
     ap.add_argument("--tone-sec", type=float, default=30)
+    ap.add_argument("--impl", choices=["builtin", "shairport"], default="builtin")
+    ap.add_argument("--port", type=int, default=0, help="shairport 用的端口（0 = 随便找一个空的）")
     args = ap.parse_args()
     if not os.path.exists(args.input):
         make_tone(args.input, args.tone_sec)

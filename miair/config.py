@@ -94,6 +94,10 @@ class Config:
     # 自动重启（当登录失败或服务异常时）
     auto_restart: bool = False
     voice_poll_interval: int = 1
+    # AirPlay 接收方式：auto（有 shairport-sync 就用 AirPlay 2）/ ap2 / ap1（内置 AirPlay 1）
+    airplay_mode: str = "auto"
+    # AirPlay 2 声音提前量（秒，负数 = 提前出声，抵掉小爱音箱拉流的缓冲，让口型对上）
+    airplay2_latency_offset: float = 0.0
     speakers: dict = field(default_factory=dict)
 
     # 保存配置的线程锁（类级别共享）
@@ -106,6 +110,12 @@ class Config:
 
     def __post_init__(self):
         self.resume_delay_seconds = max(1, min(15, self.resume_delay_seconds))
+        if self.airplay_mode not in ("auto", "ap2", "ap1"):
+            self.airplay_mode = "auto"
+        try:
+            self.airplay2_latency_offset = max(-5.0, min(2.0, float(self.airplay2_latency_offset)))
+        except (TypeError, ValueError):
+            self.airplay2_latency_offset = 0.0
         if not self.account:
             self.account = os.getenv("MI_USER", "")
         if not self.password:

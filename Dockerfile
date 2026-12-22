@@ -11,15 +11,25 @@
 #     http(s) 拉流、转 mp3（libmp3lame）/ wav、跳转时 -c copy 重新封装成 flac / mp3 / ogg / adts / wav / ipod(m4a) / asf(wma)
 # 要加格式就在下面 --enable-decoder / --enable-demuxer / --enable-muxer 里加。组件名要和 ffmpeg 源码里的一致
 # （写错会被静默跳过，比如 s16le 要写 pcm_s16le）。
+#
+# AirPlay 2：shairport-sync（--with-airplay-2，stdout 出 PCM 交给 MiAir 的直播流）+ nqptp（AirPlay 2 对时，
+# 独占 UDP 319/320）。shairport 解码用的就是上面这份精简 ffmpeg。运行段要 avahi + dbus 做 mDNS 广播，
+# 入口脚本 docker/entrypoint.sh 负责把它们和 nqptp 拉起来。运行库按 ldd 结果反查包名自动装，不手写包名。
 
 ARG FFMPEG_VERSION=n7.1.1
 ARG PYAV_VERSION=14.4.0
+ARG SHAIRPORT_REF=master
+ARG NQPTP_REF=main
 
 FROM python:3.12-slim AS build
 ARG FFMPEG_VERSION
 ARG PYAV_VERSION
+ARG SHAIRPORT_REF
+ARG NQPTP_REF
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ca-certificates build-essential pkg-config zlib1g-dev libmp3lame-dev libssl-dev \
+        autoconf automake libtool xxd libpopt-dev libconfig-dev libavahi-client-dev \
+        libplist-dev libsodium-dev libgcrypt20-dev uuid-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git clone --depth 1 --branch "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git /src/ffmpeg \
@@ -45,6 +55,34 @@ RUN git clone --depth 1 --branch "$FFMPEG_VERSION" https://github.com/FFmpeg/FFm
     && rm -rf /src/ffmpeg /out/usr/local/share \
     && strip --strip-unneeded /out/usr/local/bin/* /out/usr/local/lib/*.so.*
 
+# nqptp：AirPlay 2 的对时小程序
+RUN git clone --depth 1 --branch "$NQPTP_REF" https://github.com/mikebrady/nqptp.git /src/nqptp \
+    && cd /src/nqptp && autoreconf -fi && ./configure --prefix=/usr/local && make -j"$(nproc)" \
+    && install -D -m 755 nqptp /out/usr/local/bin/nqptp \
+    && rm -rf /src/nqptp
+
+# shairport-sync（AirPlay 2）。型号补丁：上游写死 "ShairportSync"，改成读环境变量 SHAIRPORT_MODEL
+RUN git clone --depth 1 --branch "$SHAIRPORT_REF" https://github.com/mikebrady/shairport-sync.git /src/sps \
+    && cd /src/sps \
+    && sed -i 's|config.model = x\?strdup("ShairportSync");|config.model = strdup(getenv("SHAIRPORT_MODEL") ? getenv("SHAIRPORT_MODEL") : "ShairportSync");|' shairport.c \
+    && grep -q 'SHAIRPORT_MODEL' shairport.c \
+    && autoreconf -fi \
+    && PKG_CONFIG_PATH=/usr/local/lib/pkgconfig ./configure --prefix=/usr/local --sysconfdir=/etc \
+        --with-airplay-2 --with-stdout --with-avahi --with-ssl=openssl --with-metadata \
+    && make -j"$(nproc)" \
+    && install -D -m 755 shairport-sync /out/usr/local/bin/shairport-sync \
+    && strip --strip-unneeded /out/usr/local/bin/shairport-sync /out/usr/local/bin/nqptp \
+    && rm -rf /src/sps
+
+# 运行段要装的系统库：按 ldd 找出来的 .so 反查所属的包（两段同一个基础镜像，包名一致）
+RUN for f in $(ldd /out/usr/local/bin/shairport-sync /out/usr/local/bin/nqptp | awk '/=> \//{print $3}' | sort -u); do \
+        case "$f" in /usr/local/*) continue;; esac; \
+        p=$(dpkg -S "$f" 2>/dev/null || dpkg -S "/usr$f" 2>/dev/null || dpkg -S "$(readlink -f "$f")" 2>/dev/null) \
+            || { echo "找不到 $f 属于哪个包"; exit 1; }; \
+        echo "${p%%:*}"; \
+    done | sort -u > /out/runtime-pkgs.txt \
+    && cat /out/runtime-pkgs.txt
+
 # PyAV 从源码编，链接上面的精简 ffmpeg；其余依赖照 pyproject 装
 COPY pyproject.toml README.md /src/miair/
 COPY miair /src/miair/miair
@@ -68,17 +106,22 @@ ENV PYTHONUNBUFFERED=1 \
     PATH=/opt/venv/bin:$PATH \
     TZ=Asia/Shanghai
 
+COPY --from=build /out/runtime-pkgs.txt /tmp/runtime-pkgs.txt
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata libmp3lame0 \
-    && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man /usr/share/locale \
+        dbus avahi-daemon $(cat /tmp/runtime-pkgs.txt) \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man /usr/share/locale /tmp/runtime-pkgs.txt \
     && (python -m pip uninstall -y pip setuptools wheel || true)
 
-COPY --from=build /out/usr/local/ /usr/local/
+COPY --from=build /out/usr/local/bin/ /usr/local/bin/
+COPY --from=build /out/usr/local/lib/ /usr/local/lib/
 COPY --from=build /opt/venv /opt/venv
 
 # 编出来的东西缺库就让构建直接失败；顺便验一下：PyAV 能建 ALAC / AAC 解码器和重采样器，
 # ffmpeg 能出 mp3、能解回 PCM、能转 wav、能把 mp3 重新封装（跳转用的 -c copy）
 RUN ldconfig \
-    && ! ldd /usr/local/bin/ffmpeg | grep 'not found' \
+    && ! ldd /usr/local/bin/ffmpeg /usr/local/bin/shairport-sync /usr/local/bin/nqptp | grep 'not found' \
+    && shairport-sync -V | tee /dev/stderr | grep -q 'AirPlay2' \
+    && shairport-sync -h 2>&1 | grep -q 'stdout' \
     && ! find /opt/venv -name '*.so' -exec ldd {} + | grep 'not found' \
     && python -c "import av; av.codec.CodecContext.create(av.codec.Codec('alac','r')); av.codec.CodecContext.create(av.codec.Codec('aac','r')); av.AudioResampler(format=av.AudioFormat('s16').packed, layout='stereo', rate=44100); print('PyAV', av.__version__)" \
     && ffmpeg -hide_banner -loglevel error -f lavfi -i sine=frequency=440:duration=2:sample_rate=44100 -ac 2 -c:a libmp3lame -b:a 128k /tmp/t.mp3 \
@@ -103,8 +146,7 @@ EXPOSE 8200 8300
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
     CMD python -c "import json,urllib.request;p=json.load(open('/app/conf/config.json')).get('web_port') or 8300;urllib.request.urlopen('http://127.0.0.1:%s/api/status' % p, timeout=3).read()" || exit 1
 
-# 智能启动命令：
-# 1. 检查 /app/conf/config.json 是否存在，不存在就复制一份示例文件过去
-# 2. 检查 /app/conf/.env 是否存在，不存在也复制过去
-# 3. 最后使用 exec 移交进程控制权并启动真正的 Python 服务
-ENTRYPOINT ["/bin/sh", "-c", "if [ ! -f /app/conf/config.json ]; then cp /app/config-example.json /app/conf/config.json; fi && if [ ! -f /app/conf/.env ]; then cp /app/.env.example /app/conf/.env; fi && exec python miair.py --conf-path /app/conf"]
+# 入口：补默认配置 → 拉起 dbus / avahi（AirPlay 2 广播）和 nqptp（AirPlay 2 对时）→ 启动 MiAir
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

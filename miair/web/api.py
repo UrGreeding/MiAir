@@ -175,6 +175,14 @@ def _get_app_dir():
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+def _airplay2_available() -> bool:
+    try:
+        from miair.airplay.shairport import shairport_available
+        return shairport_available()
+    except Exception:
+        return False
+
+
 def _restart_process():
     """重启当前 Python 进程"""
     log.info(f"重启进程: {sys.executable} {sys.argv}")
@@ -230,6 +238,10 @@ def create_web_app(config: Config, app_instance) -> web.Application:
             "default_volume": config.default_volume,
             "follow_device_volume": config.follow_device_volume,
             "auto_restart": config.auto_restart,
+            "airplay_mode": config.airplay_mode,
+            "airplay2_latency_offset": config.airplay2_latency_offset,
+            "airplay2_available": _airplay2_available(),
+            "in_docker": _is_docker(),
         }
 
         # 返回已配置的 speakers 信息
@@ -293,6 +305,13 @@ def create_web_app(config: Config, app_instance) -> web.Application:
             config.follow_device_volume = data["follow_device_volume"]
         if "auto_restart" in data:
             config.auto_restart = data["auto_restart"]
+        if data.get("airplay_mode") in ("auto", "ap2", "ap1"):
+            config.airplay_mode = data["airplay_mode"]
+        if "airplay2_latency_offset" in data:
+            try:
+                config.airplay2_latency_offset = max(-5.0, min(2.0, float(data["airplay2_latency_offset"])))
+            except (TypeError, ValueError):
+                pass
 
         # 更新 speaker 名称和兼容模式
         if "speakers" in data:
@@ -405,6 +424,13 @@ def create_web_app(config: Config, app_instance) -> web.Application:
         """执行一键更新：从 GitHub 下载最新代码覆盖后重启"""
         app_dir = _get_app_dir()
         in_docker = _is_docker()
+        if in_docker:
+            # 镜像是 fork 自己编的（精简 ffmpeg、shairport-sync 等）：拿上游源码盖进容器会丢掉修改，
+            # 还会因为缺 pip 装不了依赖。Docker 部署一律换新镜像。
+            return web.json_response(
+                {"ok": False, "error": "Docker 部署不支持在线更新，请拉取新镜像后重建容器"},
+                status=400,
+            )
         url = "https://github.com/KiriChen-Wind/MiAir/archive/refs/heads/main.tar.gz"
 
         log.info(f"开始一键更新 (目录: {app_dir}, Docker: {in_docker})")
@@ -479,6 +505,63 @@ def create_web_app(config: Config, app_instance) -> web.Application:
         log.info("一键更新完成，正在重启进程...")
         asyncio.get_running_loop().call_soon(_restart_process)
         return resp
+
+    # ---- 扫码登录（米家 App 扫码，流程同 miair-new）----
+    from miair.qr_login import QRManager, CONFIRMED, EXPIRED, FAILED
+    qr = QRManager()
+
+    async def handle_qr_start(request):
+        session = qr.start()
+        try:
+            code = await session.fetch_code()
+        except Exception as e:
+            await qr.finish(session.sid)
+            return web.json_response({"ok": False, "error": f"获取二维码失败: {e}"}, status=502)
+        if not code:
+            await qr.finish(session.sid)
+            return web.json_response({"ok": False, "error": "获取二维码失败，请稍后再试"}, status=502)
+        return web.json_response({"ok": True, "sid": session.sid,
+                                  "image": f"./api/qr/image?sid={session.sid}",
+                                  "login_url": code.get("login_url", "")})
+
+    async def handle_qr_image(request):
+        session = qr.get(request.query.get("sid", ""))
+        if not session:
+            return web.Response(status=404, text="二维码已失效")
+        try:
+            data, ctype = await session.fetch_image()
+        except Exception as e:
+            return web.Response(status=502, text=str(e))
+        return web.Response(body=data, content_type=ctype.split(";")[0],
+                            headers={"Cache-Control": "no-store"})
+
+    async def handle_qr_poll(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        sid = str(body.get("sid", ""))
+        session = qr.get(sid)
+        if not session:
+            return web.json_response({"state": EXPIRED, "message": "二维码已过期，请刷新"})
+        result = await session.poll()
+        if result.get("state") == CONFIRMED:
+            config.cookie = session.cookie()
+            config.save()
+            await qr.finish(sid)
+            log.info("扫码登录成功，已保存凭据，正在重启...")
+            resp = web.json_response({"state": CONFIRMED, "message": "登录成功，正在重启..."})
+            await resp.prepare(request)
+            await resp.write_eof()
+            asyncio.get_running_loop().call_later(0.5, _restart_process)
+            return resp
+        if result.get("state") in (EXPIRED, FAILED):
+            await qr.finish(sid)
+        return web.json_response(result)
+
+    web_app.router.add_post("/api/qr/start", handle_qr_start)
+    web_app.router.add_get("/api/qr/image", handle_qr_image)
+    web_app.router.add_post("/api/qr/poll", handle_qr_poll)
 
     # 注册路由
     web_app.router.add_get("/", handle_index)

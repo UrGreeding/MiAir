@@ -20,7 +20,7 @@ APP_UA = "APP/com.xiaomi.mihome APPV/60209 iosPassportSDK/3.9.0 iOS/17.5.1"
 
 
 def parse_cookie_string(cookie_str: str) -> dict:
-    """解析 cookie 字符串，提取 userId 和 passToken"""
+    """解析 cookie 字符串，提取 userId、passToken（扫码登录的还有 deviceId）"""
     result = {}
     for item in cookie_str.split(";"):
         item = item.strip()
@@ -28,7 +28,7 @@ def parse_cookie_string(cookie_str: str) -> dict:
             key, value = item.split("=", 1)
             key = key.strip()
             value = value.strip()
-            if key in ("userId", "passToken"):
+            if key in ("userId", "passToken", "deviceId"):
                 result[key] = value
     return result
 
@@ -87,7 +87,8 @@ class AuthManager:
                 log.info("使用本地缓存的 micoapi serviceToken 登录成功")
             else:
                 # 2. 使用 passToken 通过米家 SDK 接口换取真正的长期有效 serviceToken
-                dev_id = hashlib.md5(f"miair_{uid}".encode()).hexdigest()[:16].upper()
+                # 扫码登录拿到的 passToken 跟扫码时用的 deviceId 绑在一起，有就沿用
+                dev_id = token_data.get("deviceId") or hashlib.md5(f"miair_{uid}".encode()).hexdigest()[:16].upper()
                 headers = {"User-Agent": APP_UA}
                 cookies = {
                     "sdkVersion": "3.9",

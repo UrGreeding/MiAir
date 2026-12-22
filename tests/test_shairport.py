@@ -1,0 +1,220 @@
+"""AirPlay 2（shairport-sync）接入：配置生成、元数据解析、开始/停止/音量、PCM → 直播流
+
+真的 shairport-sync 要苹果设备才能发 AirPlay 2，这里用一个假的 shairport（Python 脚本）：
+按配置里的端口发元数据、往 stdout 按节奏吐 PCM，验证 MiAir 这一侧的接线。
+"""
+
+import asyncio
+import math
+import os
+import socket
+import struct
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import aiohttp  # noqa: E402
+
+from miair.airplay import shairport as sp  # noqa: E402
+from miair.airplay import server as srvmod  # noqa: E402
+
+
+FAKE_SHAIRPORT = r'''
+import math, re, socket, struct, sys, time
+conf = open(sys.argv[sys.argv.index("-c") + 1]).read()
+port = int(re.search(r"socket_port = (\d+);", conf).group(1))
+name = re.search(r'name = "([^"]*)";', conf).group(1)
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def meta(code, data=b""):
+    u.sendto(b"ssnc" + code + data, ("127.0.0.1", port))
+sys.stderr.write("fake shairport for %s\n" % name); sys.stderr.flush()
+time.sleep(0.3)
+meta(b"pvol", b"-15.00,-15.00,-30.00,0.00")
+meta(b"pbeg")
+out = sys.stdout.buffer
+frames = 352
+for blk in range(int(2.0 * 44100 / frames)):          # 2 秒 440Hz，按真实节奏
+    buf = bytearray()
+    for i in range(frames):
+        v = int(8000 * math.sin(2 * math.pi * 440 * (blk * frames + i) / 44100))
+        buf += struct.pack("<hh", v, v)
+    out.write(buf); out.flush()
+    time.sleep(frames / 44100)
+meta(b"pend")
+time.sleep(60)
+'''
+
+
+def _write_fake(tmp: str) -> str:
+    path = os.path.join(tmp, "fake_shairport.py")
+    with open(path, "w") as f:
+        f.write(FAKE_SHAIRPORT)
+    wrapper = os.path.join(tmp, "shairport-sync")
+    with open(wrapper, "w") as f:
+        f.write(f'#!/bin/sh\nexec "{sys.executable}" "{path}" "$@"\n')
+    os.chmod(wrapper, 0o755)
+    return wrapper
+
+
+def test_build_config():
+    conf = sp.build_config(name='小爱音箱"Play', device_id="AA:BB:CC:DD:EE:01", port=5010,
+                           udp_port_base=5012, metadata_port=40000, latency_offset=-1.5)
+    assert 'name = "小爱音箱\\"Play";' in conf
+    assert 'output_backend = "stdout";' in conf
+    assert "port = 5010;" in conf and "udp_port_base = 5012;" in conf
+    assert "airplay_device_id = 0xAABBCCDDEE01L;" in conf
+    assert 'ignore_volume_control = "yes";' in conf          # 不做软件音量（底噪）
+    assert "audio_backend_latency_offset_in_seconds = -1.500;" in conf
+    assert "output_rate = 44100;" in conf and 'output_format = "S16_LE";' in conf
+    assert "socket_port = 40000;" in conf
+
+
+def test_parse_metadata():
+    assert sp.parse_metadata_packet(b"ssncpbeg") == ("ssnc", "pbeg", b"")
+    assert sp.parse_metadata_packet(b"ssncpvol-12.5,1,2,3") == ("ssnc", "pvol", b"-12.5,1,2,3")
+    assert sp.parse_metadata_packet(b"ssncchnk\x00\x00") is None     # 分片包不要
+    assert sp.parse_metadata_packet(b"abc") is None
+    assert sp.parse_volume(b"-144.00,-96.3,-30,0") == -144.0
+    assert sp.parse_volume(b"junk") is None
+
+
+def test_device_id_stable_and_matches_builtin():
+    assert sp.device_id_for("小爱音箱Play") == sp.device_id_for("小爱音箱Play")
+    s = srvmod.AirPlayServer.__new__(srvmod.AirPlayServer)
+    s.device_name = "小爱音箱Play"
+    assert sp.device_id_for("小爱音箱Play") == s._generate_device_id()
+
+
+def test_handle_metadata_begin_end_volume():
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    events = []
+    srv.on_play_start = lambda url: events.append(("start", url))
+    srv.on_play_stop = lambda: events.append(("stop",))
+    srv.on_volume_change = lambda db: events.append(("vol", db))
+    srv.handle_metadata("ssnc", "pvol", b"-20.0,0,0,0")
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv.handle_metadata("ssnc", "prsm", b"")      # 已在播，不重复开始
+    assert srv.is_playing
+    srv.handle_metadata("core", "pend", b"")      # 不是 ssnc，忽略
+    assert srv.is_playing
+    srv.handle_metadata("ssnc", "pend", b"")
+    srv.handle_metadata("ssnc", "pend", b"")      # 重复结束只算一次
+    assert not srv.is_playing
+    kinds = [e[0] for e in events]
+    assert kinds == ["vol", "start", "stop"], events
+    assert events[0][1] == -20.0
+    assert "/airplay/stream.wav" in events[1][1]
+
+
+def test_port_slot_stable_per_name():
+    old_base, old_slots = srvmod._PORT_BASE, dict(srvmod._slots)
+    try:
+        srvmod._PORT_BASE = 5010
+        srvmod._slots.clear()
+        a = srvmod._alloc_port_slot("音箱A")
+        b = srvmod._alloc_port_slot("音箱B")
+        assert (a, b) == (5010, 5020)
+        # 重启服务（restart_for_speakers）再要一次：还是原来的端口
+        assert srvmod._alloc_port_slot("音箱A") == 5010
+        assert srvmod._alloc_port_slot("音箱B") == 5020
+        assert srvmod._alloc_port_slot("音箱C") == 5030
+    finally:
+        srvmod._PORT_BASE = old_base
+        srvmod._slots.clear()
+        srvmod._slots.update(old_slots)
+
+
+def test_resolve_mode_and_config_clamp():
+    from miair.airplay import speaker_airplay as sa
+    from miair.config import Config
+
+    class C:
+        airplay_mode = "auto"
+
+    old = sa.shairport_available
+    try:
+        sa.shairport_available = lambda: True
+        assert sa.resolve_airplay_mode(C) == "ap2"
+        C.airplay_mode = "ap1"
+        assert sa.resolve_airplay_mode(C) == "ap1"
+        sa.shairport_available = lambda: False
+        C.airplay_mode = "ap2"
+        assert sa.resolve_airplay_mode(C) == "ap1"   # 没有 shairport 就退回
+    finally:
+        sa.shairport_available = old
+
+    with tempfile.TemporaryDirectory() as d:
+        c = Config(conf_path=d, airplay_mode="bogus", airplay2_latency_offset=-99)
+        assert c.airplay_mode == "auto" and c.airplay2_latency_offset == -5.0
+        c.airplay2_latency_offset = -1.2
+        c.save()
+        c2 = Config.load(d)
+        assert c2.airplay2_latency_offset == -1.2 and c2.airplay_mode == "auto"
+
+
+def test_fake_shairport_end_to_end():
+    """假 shairport：元数据开始 → 拉流拿到连续正弦波 → 音量回调 → 元数据结束 → 停止回调"""
+    if sys.platform == "win32":
+        return  # 包装脚本是 sh
+    with tempfile.TemporaryDirectory() as tmp:
+        old_bin = sp.SHAIRPORT_BIN
+        sp.SHAIRPORT_BIN = _write_fake(tmp)
+        try:
+            asyncio.run(_run_fake(tmp))
+        finally:
+            sp.SHAIRPORT_BIN = old_bin
+
+
+async def _run_fake(tmp: str):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    box = {"vol": []}
+
+    def on_start(url):
+        box["url"] = url
+        loop.call_soon_threadsafe(started.set)
+
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "假音箱", conf_dir=tmp)
+    srv.on_play_start = on_start
+    srv.on_play_stop = lambda: stopped.set()
+    srv.on_volume_change = lambda db: box["vol"].append(db)
+    await srv.start()
+    data = bytearray()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        async with aiohttp.ClientSession() as s:
+            async with s.get(box["url"]) as r:
+                assert r.status == 200
+                t_end = time.time() + 4
+                while time.time() < t_end and not stopped.is_set():
+                    try:
+                        chunk = await asyncio.wait_for(r.content.read(65536), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    if not chunk:
+                        break
+                    data += chunk
+        await asyncio.wait_for(stopped.wait(), timeout=5)
+    finally:
+        await srv.stop()
+
+    assert box["vol"] == [-15.0], box["vol"]
+    assert data[:4] == b"RIFF"
+    pcm = bytes(data[44:])
+    n = len(pcm) // 4
+    left = struct.unpack("<%dh" % (2 * n), pcm[: n * 4])[0::2]
+    loud = [i for i, v in enumerate(left) if abs(v) > 200]
+    assert loud, "没收到声音"
+    seg = left[loud[0]:loud[-1] + 1]
+    # 收到的有声部分约 2 秒（拉流前积在队列里的也在），中间没有 >2ms 的断口
+    assert 1.5 * 44100 < len(seg) < 2.3 * 44100, len(seg) / 44100
+    run = worst = 0
+    for v in seg:
+        run = run + 1 if abs(v) <= 200 else 0
+        worst = max(worst, run)
+    assert worst < 44100 * 0.002, worst
+    # 是 440Hz 的正弦：相邻采样差不会太大（没有被截断拼接）
+    assert max(abs(seg[i + 1] - seg[i]) for i in range(len(seg) - 1)) < 8000 * 2 * math.pi * 440 / 44100 * 1.5

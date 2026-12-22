@@ -450,17 +450,23 @@ class AP1Security:
 # 原来所有端口都是随机的：RTSP、音频流各一个 TCP，每次连接再开 3 个 UDP。
 # 设了 MIAIR_AIRPLAY_PORT_BASE（比如 5010）就按音箱顺序分配：第 i 台音箱用
 # base+10i 起的 5 个端口（RTSP、音频流、RTP、控制、对时）；被占了就退回随机。
+# 同一台音箱（按名字）重启服务时拿回同一组端口，不会越挪越远。
 _PORT_BASE = int(os.environ.get("MIAIR_AIRPLAY_PORT_BASE", "0") or 0)
 _slot_lock = threading.Lock()
-_next_slot = 0
+_slots: dict[str, int] = {}
 
 
-def _alloc_port_slot() -> int | None:
-    global _next_slot
+def _alloc_port_slot(key: str = "") -> int | None:
     if _PORT_BASE <= 0:
         return None
     with _slot_lock:
-        slot, _next_slot = _next_slot, _next_slot + 1
+        if key and key in _slots:
+            slot = _slots[key]
+        else:
+            slot = len(_slots)
+            while slot in _slots.values():
+                slot += 1
+            _slots[key or f"#{slot}"] = slot
     return _PORT_BASE + slot * 10
 
 
@@ -494,7 +500,7 @@ class AirPlayServer:
         self._rtsp_thread: threading.Thread | None = None
         self._running = False
 
-        self._port_base = _alloc_port_slot()   # None = 全部随机（原行为）
+        self._port_base = _alloc_port_slot(device_name)   # None = 全部随机（原行为）
 
         # 音频流服务器 - 统一使用 WAV 输出（零编码延迟，不卡顿）
         self._stream_server = AudioStreamServer(
