@@ -309,7 +309,7 @@ def create_web_app(config: Config, app_instance) -> web.Application:
             config.airplay_mode = data["airplay_mode"]
         if "airplay2_latency_offset" in data:
             try:
-                config.airplay2_latency_offset = max(-5.0, min(2.0, float(data["airplay2_latency_offset"])))
+                config.airplay2_latency_offset = max(-1.6, min(2.0, float(data["airplay2_latency_offset"])))
             except (TypeError, ValueError):
                 pass
 

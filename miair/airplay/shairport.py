@@ -50,6 +50,15 @@ READ_BYTES = 352 * FRAME_BYTES
 # 这么久没有新 PCM 就当这一段放完了（手机暂停时 shairport 不再出数据）
 IDLE_STOP_SEC = 30.0
 
+# 提前量能调多少：shairport 要求 提前量 + 自己的输出缓冲 < 发送端的流延迟。
+# 实测 QQ 音乐走 AirPlay 2 的流延迟只有 2 秒；输出缓冲设 0.2 秒，再留点余量 → 最多提前 1.6 秒。
+# 超了 shairport 会直接把提前量当 0（.10 上 -3 秒就是这样被忽略的）。
+BACKEND_BUFFER_SEC = 0.2
+MIN_OFFSET, MAX_OFFSET = -1.6, 2.0
+
+# 有声 / 静音判断：每秒看一次峰值
+SILENT_PEAK = 64
+
 
 def shairport_available() -> bool:
     """镜像里带了 AirPlay 2 版 shairport-sync 才能用"""
@@ -98,7 +107,8 @@ def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
         f"  airplay_device_id = 0x{dev_hex}L;",
         '  ignore_volume_control = "yes";',
         '  interpolation = "basic";',
-        f"  audio_backend_latency_offset_in_seconds = {float(latency_offset):.3f};",
+        f"  audio_backend_latency_offset_in_seconds = {clamp_offset(latency_offset):.3f};",
+        f"  audio_backend_buffer_desired_length_in_seconds = {BACKEND_BUFFER_SEC};",
         "};",
         "stdout = {",
         f"  output_rate = {SAMPLE_RATE};",
@@ -147,6 +157,24 @@ def parse_pipe_items(buf: bytes) -> tuple[list[tuple[str, str, bytes]], bytes]:
     return items, rest
 
 
+def clamp_offset(v) -> float:
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(MIN_OFFSET, min(MAX_OFFSET, v))
+
+
+def pcm_peak(chunk: bytes) -> int:
+    """16 位 PCM 的峰值（抽样看，省 CPU）"""
+    import array
+    a = array.array("h")
+    a.frombytes(chunk[: len(chunk) - len(chunk) % 2])
+    if not a:
+        return 0
+    return max(abs(x) for x in a[::7])
+
+
 def parse_volume(payload: bytes) -> float | None:
     """pvol 的内容是 "airplay音量,输出音量,最低,最高"，第一个是手机发来的 dB（-30~0，静音 -144）"""
     try:
@@ -163,7 +191,7 @@ class ShairportAirPlayServer:
         self.hostname = hostname
         self.device_name = device_name
         self.device_id = device_id_for(device_name)
-        self.latency_offset = latency_offset
+        self.latency_offset = clamp_offset(latency_offset)
         self.model = model
         self._conf_dir = conf_dir
         self._want_port = port
@@ -185,6 +213,7 @@ class ShairportAirPlayServer:
         self._playing = False
         self._last_pcm = 0.0
         self._meta_seen = False       # 收到过元数据后，开始 / 结束只听元数据的
+        self.client_name = ""         # 发送端设备名（元数据 snam），网页状态里显示
         self._lock = threading.Lock()
         self._restart_count = 0
 
@@ -295,6 +324,8 @@ class ShairportAirPlayServer:
     def _pcm_loop(self, proc: subprocess.Popen):
         """stdout 是按播放节奏吐出来的 PCM，直接交给音箱的直播流"""
         out = proc.stdout
+        sec_start, sec_peak, sec_bytes = time.time(), 0, 0
+        silent_since: float | None = None
         while True:
             try:
                 chunk = out.read(READ_BYTES)
@@ -302,7 +333,25 @@ class ShairportAirPlayServer:
                 break
             if not chunk:
                 break
-            self._last_pcm = time.time()
+            now = time.time()
+            self._last_pcm = now
+            # 诊断：有声 ↔ 静音 切换时记一笔（切歌后没声音这类问题靠它定位）
+            sec_peak = max(sec_peak, pcm_peak(chunk))
+            sec_bytes += len(chunk)
+            if now - sec_start >= 1.0:
+                if self._playing:
+                    if sec_peak < SILENT_PEAK:
+                        if silent_since is None:
+                            silent_since = sec_start
+                        elif now - silent_since >= 3.0 and silent_since > 0:
+                            log.info(f"AirPlay 2: shairport 在出静音（{now - silent_since:.0f}s），"
+                                     f"{sec_bytes / (now - sec_start) / 1024:.0f}KB/s")
+                            silent_since = -1.0   # 记过了，恢复前不再记
+                    else:
+                        if silent_since == -1.0:
+                            log.info("AirPlay 2: 恢复有声音")
+                        silent_since = None
+                sec_start, sec_peak, sec_bytes = now, 0, 0
             if not self._playing and not self._meta_seen:
                 # 元数据管道不通时的退路：有声音就当开始
                 self._begin_session("有声音了")
@@ -330,6 +379,10 @@ class ShairportAirPlayServer:
         if typ != "ssnc":
             return
         self._meta_seen = True
+        if code in ("pfls", "prsm", "pend", "pbeg", "paus", "pres", "abeg", "aend", "conn", "disc"):
+            log.info(f"AirPlay 2 元数据: {code}")
+        if code == "snam":
+            self.client_name = payload.decode("utf-8", "replace")
         if code in ("pbeg", "prsm"):
             self._begin_session(code)
         elif code == "pend":

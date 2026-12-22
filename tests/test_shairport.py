@@ -74,6 +74,11 @@ def test_build_config():
     assert "airplay_device_id = 0xAABBCCDDEE01L;" in conf
     assert 'ignore_volume_control = "yes";' in conf          # 不做软件音量（底噪）
     assert "audio_backend_latency_offset_in_seconds = -1.500;" in conf
+    assert "audio_backend_buffer_desired_length_in_seconds = 0.2;" in conf
+    # 超出 shairport 能接受的范围（.10 上 -3 被它直接当 0）就夹到边上
+    conf3 = sp.build_config(name="x", device_id="AA:BB:CC:DD:EE:01", port=1, udp_port_base=3,
+                            metadata_pipe="/tmp/x", latency_offset=-3)
+    assert "audio_backend_latency_offset_in_seconds = -1.600;" in conf3
     assert "output_rate = 44100;" in conf and 'output_format = "S16_LE";' in conf
     assert 'pipe_name = "/tmp/x.meta";' in conf
     assert "socket_address" not in conf          # 5.x 不走 UDP
@@ -110,6 +115,8 @@ def test_handle_metadata_begin_end_volume():
     srv.on_play_stop = lambda: events.append(("stop",))
     srv.on_volume_change = lambda db: events.append(("vol", db))
     srv.handle_metadata("ssnc", "pvol", b"-20.0,0,0,0")
+    srv.handle_metadata("ssnc", "snam", "张三的iPhone".encode())
+    assert srv.client_name == "张三的iPhone"
     srv.handle_metadata("ssnc", "pbeg", b"")
     srv.handle_metadata("ssnc", "prsm", b"")      # 已在播，不重复开始
     assert srv.is_playing
@@ -122,6 +129,29 @@ def test_handle_metadata_begin_end_volume():
     assert kinds == ["vol", "start", "stop"], events
     assert events[0][1] == -20.0
     assert "/airplay/stream.wav" in events[1][1]
+
+
+def test_same_interface_as_builtin():
+    """代码里所有 xxx.airplay_server.<属性> 的用法，两种接收器都得有（网页状态接口就因缺 client_name 报过错）"""
+    import re
+    root = os.path.join(os.path.dirname(__file__), "..", "miair")
+    used = set()
+    for dirpath, _, files in os.walk(root):
+        for fn in files:
+            if fn.endswith(".py"):
+                src = open(os.path.join(dirpath, fn), encoding="utf-8").read()
+                used |= set(re.findall(r"airplay_server\.([A-Za-z_]\w*)", src))
+    assert {"is_playing", "client_name"} <= used, used
+    sh = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    missing = [a for a in sorted(used) if not hasattr(sh, a)]
+    assert not missing, f"ShairportAirPlayServer 缺: {missing}"
+
+
+def test_pcm_peak():
+    import struct
+    assert sp.pcm_peak(b"") == 0
+    assert sp.pcm_peak(b"\x00\x00" * 700) == 0
+    assert sp.pcm_peak(struct.pack("<%dh" % 700, *([5000, -6000] * 350))) == 6000
 
 
 def test_nqptp_running_by_process():
@@ -176,7 +206,7 @@ def test_resolve_mode_and_config_clamp():
 
     with tempfile.TemporaryDirectory() as d:
         c = Config(conf_path=d, airplay_mode="bogus", airplay2_latency_offset=-99)
-        assert c.airplay_mode == "auto" and c.airplay2_latency_offset == -5.0
+        assert c.airplay_mode == "auto" and c.airplay2_latency_offset == -1.6
         c.airplay2_latency_offset = -1.2
         c.save()
         c2 = Config.load(d)

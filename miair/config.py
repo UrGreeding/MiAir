@@ -113,7 +113,7 @@ class Config:
         if self.airplay_mode not in ("auto", "ap2", "ap1"):
             self.airplay_mode = "auto"
         try:
-            self.airplay2_latency_offset = max(-5.0, min(2.0, float(self.airplay2_latency_offset)))
+            self.airplay2_latency_offset = max(-1.6, min(2.0, float(self.airplay2_latency_offset)))
         except (TypeError, ValueError):
             self.airplay2_latency_offset = 0.0
         if not self.account:
