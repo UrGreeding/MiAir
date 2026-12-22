@@ -20,8 +20,10 @@ log = logging.getLogger("miair")
 
 # --- 队列参数 ---
 # 每个 ALAC 包约 8ms (352 samples @ 44100Hz)
-# 100 个包 ≈ 800ms 的缓冲上限，兼顾低延迟与抗 WiFi 抖动
-_QUEUE_MAXSIZE = 100
+# 400 个包 ≈ 3.2s 的缓冲上限。原来只有 100（0.8s）：音箱那边 Wi-Fi 一卡、
+# 拉流慢了不到一秒，就一次扔掉 0.2s 声音，听起来就是「卡一下」。
+# 平时队列是空的（音箱拉得比实时快），加大上限不增加正常延迟。
+_QUEUE_MAXSIZE = 400
 
 
 class AudioStreamServer:
@@ -35,6 +37,7 @@ class AudioStreamServer:
         self.hostname = hostname
         self.port = port
         self._audio_format = audio_format  # "mp3" or "wav"
+        self._dropped_total = 0
         self._app = web.Application()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -67,7 +70,15 @@ class AudioStreamServer:
         self._runner = web.AppRunner(self._app, access_log=None)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, "0.0.0.0", self.port)
-        await self._site.start()
+        try:
+            await self._site.start()
+        except OSError as e:
+            if not self.port:
+                raise
+            # 指定了固定端口但被占用：退回随机端口，别让整个 AirPlay 起不来
+            log.warning(f"音频流端口 {self.port} 绑定失败（{e}），改用随机端口")
+            self._site = web.TCPSite(self._runner, "0.0.0.0", 0)
+            await self._site.start()
         self.port = self._site._server.sockets[0].getsockname()[1]
         log.info(f"AirPlay 音频流服务器: http://{self.hostname}:{self.port} (格式: {self._audio_format})")
 
@@ -131,6 +142,8 @@ class AudioStreamServer:
                 self._audio_queue.put_nowait(data)
             except queue.Full:
                 pass
+            self._dropped_total += dropped
+            log.warning(f"音频流: 音箱拉流跟不上，丢弃 {dropped} 包（约 {dropped * 8}ms，累计 {self._dropped_total}）")
 
     # ============================================================
     # WAV 模式 — 直接输出 PCM，零编码延迟

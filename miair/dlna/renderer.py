@@ -50,6 +50,8 @@ class DLNARenderer:
         self.event_manager = None
         # 代理 URL 生成函数 (由 DeviceServer 注入)
         self.proxy_url_func = None
+        self.extract_url_func = None
+        self._current_is_video = False
         # Seek 代理 URL 生成函数 (由 DeviceServer 注入)
         self.seek_url_func = None
         # 预缓冲函数 (由 DeviceServer 注入，SetAVTransportURI 时提前下载)
@@ -97,6 +99,17 @@ class DLNARenderer:
             return True
         return False
 
+    @staticmethod
+    def _is_video_metadata(metadata: str) -> bool:
+        """DIDL 元数据里声明是视频（res 的 protocolInfo 带 video/，或 upnp:class 是 videoItem）"""
+        m = (metadata or "").lower()
+        return ":video/" in m or "object.item.videoitem" in m
+
+    def _video_play_url(self, position: float) -> str | None:
+        if getattr(self, "_current_is_video", False) and self.extract_url_func and self.current_uri:
+            return self.extract_url_func(self.current_uri, self.udn, position)
+        return None
+
     def _needs_transcode(self) -> bool:
         """检查当前音箱是否需要转码（不支持无损格式的硬件）"""
         if not self.speaker:
@@ -110,11 +123,12 @@ class DLNARenderer:
     
     async def set_av_transport_uri(self, uri: str, metadata: str = "") -> bool:
         """设置媒体 URI (DLNA SetAVTransportURI)"""
-        # 检查是否为视频文件，如果是则拒绝
-        if self._is_video_uri(uri):
-            log.warning(f"[{self.friendly_name}] 拒绝视频文件: {uri[:80]}...")
-            return False
-            
+        # 视频（比如 B 站投屏）不再拒收：播放时走「只取声音」的流式转码，
+        # 也不预缓冲 —— 整个视频读进内存会把小内存的机器撑爆
+        is_video = self._is_video_uri(uri) or self._is_video_metadata(metadata)
+        if is_video:
+            log.info(f"[{self.friendly_name}] 视频地址，播放时只取声音: {uri[:80]}...")
+
         async with self._lock:
             self.current_uri = uri
             self.current_uri_metadata = metadata
@@ -123,9 +137,10 @@ class DLNARenderer:
             self._play_start_time = 0.0
             self._accumulated_time = 0.0
             self._track_duration = self._parse_duration_from_metadata(metadata)
+            self._current_is_video = is_video
             log.info(f"[{self.friendly_name}] SetAVTransportURI: {uri}")
         # 提前开始缓冲音频（在 Play 之前下载，减少等待）
-        if self.pre_buffer_func:
+        if self.pre_buffer_func and not is_video:
             self.pre_buffer_func(uri)
         await self.notify_state_change()
         return True
@@ -188,12 +203,16 @@ class DLNARenderer:
 
             # 通过本地代理转发 URL (避免音箱直接拉取远端长 URL 失败)
             play_url = self.current_uri
-            if self.proxy_url_func:
+            video_url = self._video_play_url(resume_position)
+            if video_url:
+                play_url = video_url
+                log.info(f"[{self.friendly_name}] 视频取声音 URL: {play_url}")
+            elif self.proxy_url_func:
                 play_url = self.proxy_url_func(self.current_uri, self.udn)
                 log.info(f"[{self.friendly_name}] 代理 URL: {play_url}")
 
             # 如果有累计播放时间，使用seek功能从该位置继续播放
-            if resume_position > 0 and self.seek_url_func:
+            if resume_position > 0 and self.seek_url_func and not video_url:
                 log.info(f"[{self.friendly_name}] 从 {self._format_time(resume_position)} 继续播放")
                 track_duration = self._track_duration if self._track_duration > 0 else 3600.0
                 seek_url = await self.seek_url_func(
@@ -350,7 +369,9 @@ class DLNARenderer:
             seek_url = None
             current_uri = None
             duration = 0.0
-            if self.seek_url_func and self.speaker and self.current_uri:
+            if getattr(self, "_current_is_video", False) and self.speaker and self.current_uri:
+                seek_url = self._video_play_url(seconds)
+            elif self.seek_url_func and self.speaker and self.current_uri:
                 async with self._lock:
                     duration = self._track_duration
                     current_uri = self.current_uri
@@ -430,10 +451,12 @@ class DLNARenderer:
             self._track_duration = self._parse_duration_from_metadata(
                 self.current_uri_metadata
             )
-            
+            self._current_is_video = (self._is_video_uri(self.current_uri)
+                                      or self._is_video_metadata(self.current_uri_metadata))
+
             if self.speaker:
-                play_url = self.current_uri
-                if self.proxy_url_func:
+                play_url = self._video_play_url(0.0) or self.current_uri
+                if play_url == self.current_uri and self.proxy_url_func:
                     play_url = self.proxy_url_func(self.current_uri, self.udn)
                 async with self._lock:
                     self.transport_state = TRANSPORT_STATE_TRANSITIONING
@@ -480,8 +503,8 @@ class DLNARenderer:
             self._accumulated_time = 0.0
             self._play_start_time = time.time()
         if self.speaker and self.current_uri:
-            play_url = self.current_uri
-            if self.proxy_url_func:
+            play_url = self._video_play_url(0.0) or self.current_uri
+            if play_url == self.current_uri and self.proxy_url_func:
                 play_url = self.proxy_url_func(self.current_uri, self.udn)
             await self.speaker.play_url(play_url)
         await self.notify_state_change()

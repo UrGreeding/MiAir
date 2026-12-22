@@ -20,6 +20,7 @@ from miair.const import (
 )
 from miair.dlna.eventing import EventManager, build_last_change_event
 from miair.dlna.media_buffer import MediaBuffer
+from miair.dlna.media_buffer import _UA as _MEDIA_UA
 from miair.dlna.renderer import DLNARenderer
 from miair.dlna.soap_handler import (
     handle_soap_request,
@@ -109,6 +110,8 @@ class DeviceServer:
         )
         # 媒体代理 (音箱从此拉取音频流)
         self.app.router.add_get("/media/{token}", self._handle_media_proxy)
+        # 视频只取声音：边下边转 mp3 流，不把整个视频读进内存
+        self.app.router.add_get("/extract/{token}", self._handle_audio_extract)
 
     def _get_proxy_session(self) -> aiohttp.ClientSession:
         """获取/创建用于下载的持久 session，带连接池限制和超时"""
@@ -130,6 +133,7 @@ class DeviceServer:
         self.event_managers[renderer.udn] = em
         renderer.event_manager = em
         renderer.proxy_url_func = self.create_proxy_url
+        renderer.extract_url_func = self.create_extract_url
         renderer.seek_url_func = self.create_seek_url
         renderer.pre_buffer_func = self.start_buffering
         renderer.abort_proxy_func = self.abort_proxy_for_renderer
@@ -693,6 +697,84 @@ class DeviceServer:
     def resume_proxy_for_renderer(self, udn: str):
         """恢复渲染器的代理访问（播放/停止时调用）"""
         self._paused_proxy_udns.discard(udn)
+
+    # ---- 视频只取声音（DLNA 投视频，比如 B 站） ----
+
+    def create_extract_url(self, remote_url: str, udn: str = "", start: float = 0.0) -> str:
+        """视频地址 → 本地「只取声音」的 mp3 流地址。start 为起播位置（秒）。"""
+        if not hasattr(self, "_extract_tokens"):
+            self._extract_tokens: dict[str, tuple[str, float, str]] = {}
+        if len(self._extract_tokens) > 64:          # 只留最近的，免得越积越多
+            for k in list(self._extract_tokens)[:-32]:
+                self._extract_tokens.pop(k, None)
+        token = secrets.token_urlsafe(16)
+        self._extract_tokens[token] = (remote_url, max(0.0, float(start or 0.0)), udn)
+        return f"http://{self.hostname}:{self.dlna_port}/extract/{token}"
+
+    @staticmethod
+    def extract_cmd(ffmpeg: str, remote_url: str, start: float) -> list[str]:
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-user_agent", _MEDIA_UA,
+               "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+        if start > 0:
+            cmd += ["-ss", f"{start:.3f}"]
+        cmd += ["-i", remote_url, "-vn", "-sn", "-dn",
+                "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                "-id3v2_version", "0", "-f", "mp3", "pipe:1"]
+        return cmd
+
+    async def _handle_audio_extract(self, request: web.Request) -> web.StreamResponse:
+        token = request.match_info.get("token", "")
+        entry = getattr(self, "_extract_tokens", {}).get(token)
+        if not entry:
+            return web.Response(status=404, text="Not Found")
+        remote_url, start, udn = entry
+        if udn and udn in self._paused_proxy_udns:
+            return web.Response(status=403, text="Paused")
+        if request.method == "HEAD":
+            return web.Response(status=200, headers={"Content-Type": "audio/mpeg"})
+
+        ffmpeg = self._check_ffmpeg() or "ffmpeg"
+        proc = await asyncio.create_subprocess_exec(
+            *self.extract_cmd(ffmpeg, remote_url, start),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        response = web.StreamResponse(status=200, headers={
+            "Content-Type": "audio/mpeg", "Cache-Control": "no-cache", "Connection": "close"})
+        sent = 0
+        log.info(f"视频取声音开始（从 {start:.0f}s）: {remote_url[:80]}")
+        try:
+            first = await asyncio.wait_for(proc.stdout.read(65536), timeout=20)
+            if not first:
+                err = (await proc.stderr.read()).decode("utf-8", "ignore")[:300]
+                log.error(f"视频取声音失败: {err}")
+                return web.Response(status=502, text="Extract Failed")
+            await response.prepare(request)
+            await response.write(first)
+            sent += len(first)
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    break
+                await response.write(chunk)
+                sent += len(chunk)
+            await response.write_eof()
+        except asyncio.TimeoutError:
+            log.error("视频取声音超时（20 秒没出数据）")
+            return web.Response(status=504, text="Extract Timeout")
+        except (ConnectionError, asyncio.CancelledError):
+            pass  # 音箱断开 / 切歌
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except Exception:
+                    pass
+            log.info(f"视频取声音结束，已送 {sent // 1024} KB")
+        return response
 
     async def _handle_media_proxy(self, request: web.Request) -> web.StreamResponse:
         """媒体代理处理器 - 从内存缓冲提供音频，支持 Range/Seek"""

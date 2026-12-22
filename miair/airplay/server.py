@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 import logging
 import queue
+import os
 import socket
 import struct
 import subprocess
@@ -53,8 +54,10 @@ class JitterBuffer:
 
     def __init__(self, max_size: int = BUFFER_SIZE):
         self._max_size = max_size
-        self._packets: dict[int, tuple[int, bytes]] = {}  # seq -> (timestamp, payload)
-        self._order: deque[int] = deque()  # 插入顺序，用于淘汰
+        # seq -> (timestamp, payload)。dict 保留插入顺序，最旧的就是第一个键。
+        # （原来另用一个 deque 记顺序，但 drain/pop 取走的包从不从 deque 里删，
+        #   播一小时攒几十万条，只增不减）
+        self._packets: dict[int, tuple[int, bytes]] = {}
 
     def insert(self, seq: int, rtp_timestamp: int, payload: bytes) -> None:
         """插入包。满时淘汰最旧条目。重复 seq 覆盖。"""
@@ -62,10 +65,8 @@ class JitterBuffer:
             self._packets[seq] = (rtp_timestamp, payload)
             return
         while len(self._packets) >= self._max_size:
-            old_seq = self._order.popleft()
-            self._packets.pop(old_seq, None)
+            self._packets.pop(next(iter(self._packets)))
         self._packets[seq] = (rtp_timestamp, payload)
-        self._order.append(seq)
 
     def has(self, seq: int) -> bool:
         return seq in self._packets
@@ -111,13 +112,93 @@ class JitterBuffer:
 
     def clear(self) -> None:
         self._packets.clear()
-        self._order.clear()
 
     def __len__(self) -> int:
         return len(self._packets)
 
     def __contains__(self, seq: int) -> bool:
         return seq in self._packets
+
+
+class RtpReorderer:
+    """RTP 包排序 + 丢包重传：只负责「按序交出包」，不管时间。
+
+    原实现每发现一个缺包就立刻往解码队列塞一帧静音、每重试一次再塞一帧，
+    等重传的包真到了又照常播出 —— 丢一个包就多出好几帧静音（咔哒、断一下），
+    输出还越拖越长。现在：等重传期间什么都不塞；真等不到（GIVE_UP_TIME）
+    才按缺的帧数补静音、跳过去；放弃后才到的旧包直接丢掉。
+    """
+
+    BASE_INTERVAL = 0.040   # 第一次重试间隔，之后翻倍
+    MAX_INTERVAL = 0.5
+    GIVE_UP_TIME = 0.5      # Wi-Fi 重传一般几十毫秒就回来；再久就补静音跳过，免得后面的包一起迟到
+    MAX_GAP_FILL = 64       # 一次最多补这么多帧静音（约 0.5s）
+    SCAN_THRESHOLD = 8      # 缺口后面已经攒了这么多包才认定是丢包（而不是还在路上）
+
+    def __init__(self, request_retransmit, silence_frame: bytes, max_size: int = JitterBuffer.BUFFER_SIZE):
+        self.jb = JitterBuffer(max_size=max_size)
+        self.next_seq = -1
+        self._request = request_retransmit
+        self._silence = silence_frame
+        # seq -> (首次请求时间, 上次请求时间, 已请求次数)
+        self._rt: dict[int, tuple[float, float, int]] = {}
+        self.filled = 0          # 累计补了多少帧静音（统计用）
+        self.late_dropped = 0    # 放弃后才到的包
+
+    def __len__(self) -> int:
+        return len(self.jb)
+
+    def reset(self, seq: int = -1) -> None:
+        self.jb.clear()
+        self._rt.clear()
+        self.next_seq = seq
+
+    def insert(self, seq: int, rtp_timestamp: int, payload: bytes) -> None:
+        if self.next_seq == -1:
+            self.next_seq = seq
+        elif ((seq - self.next_seq) & 0xFFFF) >= 0x8000:
+            # 比 next_seq 还旧：已经交出去或已放弃，再放进来只会卡在缓冲里
+            self.late_dropped += 1
+            return
+        self.jb.insert(seq, rtp_timestamp, payload)
+
+    def _drain(self, out: list) -> None:
+        drained = self.jb.drain(self.next_seq)
+        for d_seq, d_ts, d_payload in drained:
+            out.append(PacketData(d_seq, d_ts, d_payload))
+            self._rt.pop(d_seq, None)
+        if drained:
+            self.next_seq = (drained[-1][0] + 1) & 0xFFFF
+
+    def pump(self, now: float) -> list:
+        """交出现在能按序交出的包；顺便处理缺包（请求重传 / 放弃补静音）。"""
+        out: list = []
+        self._drain(out)
+        if len(self.jb) <= self.SCAN_THRESHOLD:
+            return out
+        for missing in self.jb.gap_missing(self.next_seq):
+            st = self._rt.get(missing)
+            if st is None:
+                self._request(missing, 1)
+                self._rt[missing] = (now, now, 1)
+                continue
+            first, last, n = st
+            if now - first > self.GIVE_UP_TIME:
+                nxt = self.jb.next_available_after(self.next_seq)
+                if nxt is not None:
+                    gap = (nxt - self.next_seq) & 0xFFFF
+                    fill = min(gap, self.MAX_GAP_FILL)
+                    out.extend(PacketData(-1, 0, self._silence) for _ in range(fill))
+                    self.filled += fill
+                    for k in range(gap):
+                        self._rt.pop((self.next_seq + k) & 0xFFFF, None)
+                    self.next_seq = nxt
+                    self._drain(out)
+                break
+            if now - last >= min(self.BASE_INTERVAL * (2 ** (n - 1)), self.MAX_INTERVAL):
+                self._request(missing, 1)
+                self._rt[missing] = (first, now, n + 1)
+        return out
 
 
 class PlaybackPacer:
@@ -365,6 +446,35 @@ class AP1Security:
         return m64.decode("utf-8")
 
 
+# ---- 固定端口（可选）----
+# 原来所有端口都是随机的：RTSP、音频流各一个 TCP，每次连接再开 3 个 UDP。
+# 设了 MIAIR_AIRPLAY_PORT_BASE（比如 5010）就按音箱顺序分配：第 i 台音箱用
+# base+10i 起的 5 个端口（RTSP、音频流、RTP、控制、对时）；被占了就退回随机。
+_PORT_BASE = int(os.environ.get("MIAIR_AIRPLAY_PORT_BASE", "0") or 0)
+_slot_lock = threading.Lock()
+_next_slot = 0
+
+
+def _alloc_port_slot() -> int | None:
+    global _next_slot
+    if _PORT_BASE <= 0:
+        return None
+    with _slot_lock:
+        slot, _next_slot = _next_slot, _next_slot + 1
+    return _PORT_BASE + slot * 10
+
+
+def _bind_preferred(sock: socket.socket, port: int) -> None:
+    """优先绑定指定端口；0 或者被占用时用随机端口。"""
+    if port:
+        try:
+            sock.bind(("0.0.0.0", port))
+            return
+        except OSError as e:
+            log.warning(f"端口 {port} 绑定失败（{e}），改用随机端口")
+    sock.bind(("0.0.0.0", 0))
+
+
 class AirPlayServer:
     """AirPlay 音频接收服务器
 
@@ -384,8 +494,11 @@ class AirPlayServer:
         self._rtsp_thread: threading.Thread | None = None
         self._running = False
 
+        self._port_base = _alloc_port_slot()   # None = 全部随机（原行为）
+
         # 音频流服务器 - 统一使用 WAV 输出（零编码延迟，不卡顿）
-        self._stream_server = AudioStreamServer(hostname, 0, audio_format="wav")
+        self._stream_server = AudioStreamServer(
+            hostname, (self._port_base + 1) if self._port_base else 0, audio_format="wav")
         self.stream_port = 0
 
         # mDNS 广播
@@ -486,7 +599,7 @@ class AirPlayServer:
         # 启动 RTSP 服务器
         self._rtsp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._rtsp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._rtsp_socket.bind(("0.0.0.0", 0))
+        _bind_preferred(self._rtsp_socket, self._port_base or 0)
         self._rtsp_socket.listen(5)
         self.rtsp_port = self._rtsp_socket.getsockname()[1]
 
@@ -1024,14 +1137,14 @@ class AirPlayServer:
         # 增大内核 UDP 接收缓冲区到 1MB，防止高频小包场景下内核丢包
         rtp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
         rtp_socket.settimeout(1.0)
-        rtp_socket.bind(("0.0.0.0", 0))
+        _bind_preferred(rtp_socket, (self._port_base + 2) if self._port_base else 0)
         server_port = rtp_socket.getsockname()[1]
 
         # 创建 RTCP 控制 socket (control_port)
         control_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         control_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         control_socket.settimeout(2.0)
-        control_socket.bind(("0.0.0.0", 0))
+        _bind_preferred(control_socket, (self._port_base + 3) if self._port_base else 0)
         control_port = control_socket.getsockname()[1]
 
         # 存储 socket 引用，供 RTCP 重传使用
@@ -1042,7 +1155,7 @@ class AirPlayServer:
         timing_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         timing_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         timing_socket.settimeout(1.0)  # 短超时，timing_loop 内部管理发送间隔
-        timing_socket.bind(("0.0.0.0", 0))
+        _bind_preferred(timing_socket, (self._port_base + 4) if self._port_base else 0)
         timing_port = timing_socket.getsockname()[1]
 
         # 初始化时间同步对象
@@ -1301,7 +1414,7 @@ class AirPlayServer:
         _recv_buf = bytearray(2048)
 
         # 解码队列
-        decode_queue: queue.Queue[PacketData | None] = queue.Queue(maxsize=200)
+        decode_queue: queue.Queue[PacketData | None] = queue.Queue(maxsize=2000)
         running = True
 
         # ---- Stage 2: 解码线程（带 pacer 调度） ----
@@ -1352,21 +1465,15 @@ class AirPlayServer:
         decoder_thread = threading.Thread(target=_decoder_worker, daemon=True)
         decoder_thread.start()
 
-        # ---- Stage 1: 接收 + 环形缓冲 + 指数退避重传 ----
+        # ---- Stage 1: 接收 + 排序 + 丢包重传（逻辑在 RtpReorderer） ----
         try:
-            jb = JitterBuffer(max_size=512)
-            next_seq = -1
+            reorder = RtpReorderer(self._request_retransmit, _silence_frame, max_size=512)
             _pacer = self._timing_pacer
 
             # 启动缓冲
             STARTUP_BUFFER_TARGET = 32  # ~256ms @ 44100Hz/352spf
             startup_buffered = False
-
-            # 重传状态: seq -> (首次请求 perf_counter 时间, 重试次数)
-            _retransmit_state: dict[int, tuple[float, int]] = {}
-            _RETRANSMIT_BASE_INTERVAL = 0.040  # 40ms
-            _RETRANSMIT_MAX_INTERVAL = 1.000
-            _RETRANSMIT_GIVE_UP_TIME = 2.0  # 2秒后放弃
+            queue_full_drops = 0
 
             while self._running:
                 try:
@@ -1383,93 +1490,34 @@ class AirPlayServer:
                     self._last_rtp_seq = seq
                     self._last_rtp_timestamp = rtp_timestamp
 
-                    if next_seq == -1:
-                        next_seq = seq
-
-                    # 插入环形缓冲区
-                    jb.insert(seq, rtp_timestamp, payload)
+                    reorder.insert(seq, rtp_timestamp, payload)
 
                     # 启动预缓冲: 等待足够帧数
                     if not startup_buffered:
-                        if len(jb) < STARTUP_BUFFER_TARGET:
+                        if len(reorder) < STARTUP_BUFFER_TARGET:
                             continue
                         # 等待 pacer 锚点（如果还没收到 D4 sync）
                         if _pacer and not _pacer.has_anchor:
-                            if len(jb) < STARTUP_BUFFER_TARGET * 2:
+                            if len(reorder) < STARTUP_BUFFER_TARGET * 2:
                                 continue
                         startup_buffered = True
 
                     # 检查 FLUSH 请求
                     if self._flush_flag.is_set():
                         self._flush_flag.clear()
-                        jb.clear()
-                        next_seq = seq
-                        _retransmit_state.clear()
+                        reorder.reset(seq)
                         if _pacer:
                             _pacer.reset()
                         continue
 
-                    # 按序 drain 到解码队列
-                    drained = jb.drain(next_seq)
-                    for d_seq, d_ts, d_payload in drained:
+                    for item in reorder.pump(time.perf_counter()):
                         try:
-                            decode_queue.put_nowait(PacketData(d_seq, d_ts, d_payload))
+                            decode_queue.put(item, timeout=0.5)
                         except queue.Full:
-                            pass
-                    if drained:
-                        next_seq = (drained[-1][0] + 1) & 0xFFFF
-                        for d_seq, _, _ in drained:
-                            _retransmit_state.pop(d_seq, None)
-
-                    # 丢包检测 + 指数退避重传
-                    if len(jb) > 8:
-                        missing_seqs = jb.gap_missing(next_seq)
-                        now_mono = time.perf_counter()
-
-                        for missing_seq in missing_seqs:
-                            if missing_seq in _retransmit_state:
-                                first_time, retry_count = _retransmit_state[missing_seq]
-                                # 放弃条件
-                                if now_mono - first_time > _RETRANSMIT_GIVE_UP_TIME:
-                                    _retransmit_state.pop(missing_seq, None)
-                                    next_avail = jb.next_available_after(missing_seq)
-                                    if next_avail is not None:
-                                        gap = (next_avail - missing_seq) & 0xFFFF
-                                        gap = min(gap, 64)
-                                        for _ in range(gap):
-                                            try:
-                                                decode_queue.put_nowait(
-                                                    PacketData(-1, 0, _silence_frame))
-                                            except queue.Full:
-                                                pass
-                                        next_seq = next_avail
-                                        # 清理跳过范围的重传状态
-                                        for s in range(missing_seq, next_avail):
-                                            _retransmit_state.pop(s & 0xFFFF, None)
-                                    continue
-
-                                # 指数退避重试
-                                backoff = min(
-                                    _RETRANSMIT_BASE_INTERVAL * (2 ** retry_count),
-                                    _RETRANSMIT_MAX_INTERVAL
-                                )
-                                if now_mono - first_time >= backoff * (retry_count + 1):
-                                    self._request_retransmit(missing_seq, 1)
-                                    _retransmit_state[missing_seq] = (first_time, retry_count + 1)
-                                    try:
-                                        decode_queue.put_nowait(
-                                            PacketData(-1, 0, _silence_frame))
-                                    except queue.Full:
-                                        pass
-                            else:
-                                # 首次检测: 请求重传
-                                self._request_retransmit(missing_seq, 1)
-                                _retransmit_state[missing_seq] = (now_mono, 1)
-                                try:
-                                    decode_queue.put_nowait(
-                                        PacketData(-1, 0, _silence_frame))
-                                except queue.Full:
-                                    pass
+                            # 解码线程卡住了才会到这里；记一下，别静默吞掉
+                            queue_full_drops += 1
+                            if queue_full_drops <= 5 or queue_full_drops % 100 == 0:
+                                log.warning(f"RTP: 解码队列满，丢弃 1 包（累计 {queue_full_drops}）")
 
                 except socket.timeout:
                     continue
@@ -1487,7 +1535,10 @@ class AirPlayServer:
             except queue.Full:
                 pass
             rtp_socket.close()
-            log.info("RTP 接收线程结束")
+            try:
+                log.info(f"RTP 接收线程结束（补静音 {reorder.filled} 帧，迟到丢弃 {reorder.late_dropped} 包）")
+            except NameError:
+                log.info("RTP 接收线程结束")
 
     def _decode_audio(self, data: bytes) -> bytes | None:
         """解码音频数据为 PCM"""
