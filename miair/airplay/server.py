@@ -848,6 +848,11 @@ class AirPlayServer:
                     log.info(f"未处理的 POST 路径: {path}")
                     self._send_rtsp_response(sock, 200, cseq)
 
+                elif method == "GET" and path.split("?")[0] == "/info":
+                    # 发送端（iPhone / pyatv）连上来先问「你是什么设备」。原来走到下面的兜底，
+                    # 回一个空的 200，pyatv 解析 plist 直接报错退出；按 mDNS 里广播的内容如实回答
+                    self._send_info(sock, cseq)
+
                 else:
                     log.info(f"未处理的 RTSP 方法: {method} {path}")
                     self._send_rtsp_response(sock, 200, cseq)
@@ -1543,6 +1548,14 @@ class AirPlayServer:
     def _decode_audio(self, data: bytes) -> bytes | None:
         """解码音频数据为 PCM"""
         if not self._codec_context:
+            # L16（未压缩 PCM）按 RTP 惯例是网络字节序（大端），输出的 WAV 要小端：换一下字节序。
+            # 原来原样转发，pyatv 这类发 L16 的发送端放出来全是噪声（iPhone 发 ALAC，不走这里）
+            if self._audio_format == 0x1 and len(data) >= 2:
+                import array
+                a = array.array("h")
+                a.frombytes(data[: len(data) // 2 * 2])
+                a.byteswap()
+                return a.tobytes()
             return data
 
         silence = self._silence_frame
@@ -1568,7 +1581,30 @@ class AirPlayServer:
         except Exception:
             return silence
 
-    def _send_rtsp_response(self, sock: socket.socket, code: int, cseq: str, headers: dict | None = None):
+    # 和 mdns.py 里广播的一致：AirPlay 1 纯音频（AirPort Express）
+    _INFO_FEATURES = (1 << 9) | (1 << 14) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 22) | (1 << 23) | (1 << 27)
+
+    def _send_info(self, sock: socket.socket, cseq: str) -> None:
+        import plistlib
+        info = {
+            "deviceID": self.device_id,
+            "macAddress": self.device_id,
+            "features": self._INFO_FEATURES,
+            "model": "AirPort4,107",
+            "name": self.device_name,
+            "sourceVersion": "105.1",
+            "statusFlags": 4,
+            "audioFormats": [{"type": 100, "audioInputFormats": 0x3FFFFFC, "audioOutputFormats": 0x3FFFFFC}],
+            "audioLatencies": [{"type": 100, "audioType": "default", "inputLatencyMicros": 0, "outputLatencyMicros": 0}],
+        }
+        body = plistlib.dumps(info, fmt=plistlib.FMT_BINARY)
+        self._send_rtsp_response(sock, 200, cseq, {
+            "Content-Type": "application/x-apple-binary-plist",
+            "Content-Length": str(len(body)),
+        }, body=body)
+
+    def _send_rtsp_response(self, sock: socket.socket, code: int, cseq: str, headers: dict | None = None,
+                            body: bytes | None = None):
         """发送 RTSP 响应"""
         messages = {
             200: "OK",
@@ -1589,4 +1625,4 @@ class AirPlayServer:
                 response += f"{key}: {value}\r\n"
 
         response += "\r\n"
-        sock.sendall(response.encode())
+        sock.sendall(response.encode() + (body or b""))
