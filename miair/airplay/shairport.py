@@ -40,7 +40,6 @@ from miair.airplay.audio_stream import AudioStreamServer
 log = logging.getLogger("miair")
 
 SHAIRPORT_BIN = os.getenv("MIAIR_SHAIRPORT_BIN", "shairport-sync")
-NQPTP_SHM = "/dev/shm/nqptp"
 
 # 44100Hz / 2 声道 / 16 位；每次读 352 帧（AirPlay 一包的量，约 8ms）
 SAMPLE_RATE = 44100
@@ -57,8 +56,21 @@ def shairport_available() -> bool:
     return shutil.which(SHAIRPORT_BIN) is not None
 
 
-def nqptp_running() -> bool:
-    return os.path.exists(NQPTP_SHM)
+def nqptp_running(proc_root: str = "/proc") -> bool:
+    """看有没有 nqptp 进程。（nqptp 1.2.x 的共享内存按 shairport 实例命名，
+    /dev/shm/nqptp-<名字>，要等 shairport 连上才有，不能拿它判断）"""
+    try:
+        pids = [d for d in os.listdir(proc_root) if d.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            with open(os.path.join(proc_root, pid, "comm")) as f:
+                if f.read().strip() == "nqptp":
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def device_id_for(name: str) -> str:
@@ -208,8 +220,7 @@ class ShairportAirPlayServer:
             self._threads.append(t)
 
         if not nqptp_running():
-            log.warning("AirPlay 2: 没找到 nqptp（/dev/shm/nqptp），iPhone 的 AirPlay 2 会连不上；"
-                        "只剩 AirPlay 1 能用")
+            log.warning("AirPlay 2: 没找到 nqptp 进程，iPhone 的 AirPlay 2 会连不上；只剩 AirPlay 1 能用")
         log.info(f"AirPlay 2 服务已启动 (shairport-sync): {self.device_name}")
         log.info(f"  端口: {self.rtsp_port}，提前量: {self.latency_offset:+.2f}s")
         log.info(f"  音频流: {self._stream_server.stream_url}")

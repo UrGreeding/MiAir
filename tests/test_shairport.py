@@ -124,6 +124,19 @@ def test_handle_metadata_begin_end_volume():
     assert "/airplay/stream.wav" in events[1][1]
 
 
+def test_nqptp_running_by_process():
+    with tempfile.TemporaryDirectory() as d:
+        for pid, comm in (("1", "sh"), ("42", "python")):
+            os.makedirs(os.path.join(d, pid))
+            open(os.path.join(d, pid, "comm"), "w").write(comm + "\n")
+        os.makedirs(os.path.join(d, "self"))
+        assert not sp.nqptp_running(d)
+        os.makedirs(os.path.join(d, "77"))
+        open(os.path.join(d, "77", "comm"), "w").write("nqptp\n")
+        assert sp.nqptp_running(d)
+    assert not sp.nqptp_running("/no/such/proc")
+
+
 def test_port_slot_stable_per_name():
     old_base, old_slots = srvmod._PORT_BASE, dict(srvmod._slots)
     try:
