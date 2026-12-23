@@ -53,6 +53,9 @@ READ_BYTES = 4 * 352 * FRAME_BYTES
 
 # 这么久没有新 PCM 就当这一段放完了（手机暂停时 shairport 不再出数据）
 IDLE_STOP_SEC = 30.0
+# 收到 pend 先等一会儿再停：切歌时 shairport 同一毫秒发 pend + pbeg，
+# 停了再开会让「停止」指令落在新的「播放」之后，把音箱停掉（.10 2026-12-23 19:00 的日志）
+END_GRACE_SEC = 2.0
 
 # 提前量能调多少：shairport 要求 提前量 + 自己的输出缓冲 < 发送端的流延迟。
 # 实测 QQ 音乐走 AirPlay 2 的流延迟只有 2 秒；输出缓冲设 0.2 秒，再留点余量 → 最多提前 1.6 秒。
@@ -232,6 +235,7 @@ class ShairportAirPlayServer:
         self._last_pcm = 0.0
         self._meta_seen = False       # 收到过元数据后，开始 / 结束只听元数据的
         self._idle_stopped = False    # 上一次是因为太久没声音结束的：再有声音就重新开始
+        self._pending_end: float | None = None   # 收到 pend 后到这个时间还没新的开始，才真的结束
         # 每秒统计一次有没有声音（诊断日志用）
         self._sec_start, self._sec_peak, self._sec_bytes = time.time(), 0, 0
         self._silent_since: float | None = None
@@ -338,6 +342,11 @@ class ShairportAirPlayServer:
             self._idle_check(time.time())
 
     def _idle_check(self, now: float):
+        due = self._pending_end
+        if due is not None and now >= due:
+            self._pending_end = None
+            self._end_session("pend")
+            return
         if self._playing and now - self._last_pcm > IDLE_STOP_SEC:
             self._end_session(f"{IDLE_STOP_SEC:.0f}s 没有声音", idle=True)
 
@@ -421,10 +430,18 @@ class ShairportAirPlayServer:
         if code == "snam":
             self.client_name = payload.decode("utf-8", "replace")
         if code in ("pbeg", "prsm", "pres"):
+            if self._pending_end is not None:
+                # pend 后马上又开始：是切歌，音箱接着拉同一条流，不停也不重推
+                self._pending_end = None
+                log.info(f"AirPlay 2: 切歌，接着用同一条流 → {self.device_name}")
+                return
             # pres：暂停后继续。暂停超过 30 秒会话已经因为没声音结束了，这里要重新开始
             self._begin_session(code)
         elif code == "pend":
-            self._end_session(code)
+            if self._playing:
+                self._pending_end = time.time() + END_GRACE_SEC
+            else:
+                self._end_session(code)
         elif code == "pvol":
             vol = parse_volume(payload)
             if vol is not None:
@@ -441,6 +458,7 @@ class ShairportAirPlayServer:
                 return
             self._playing = True
             self._idle_stopped = False
+            self._pending_end = None
             self._last_pcm = time.time()
         log.info(f"AirPlay 2: 开始播放 ({why}) → {self.device_name}")
         self._stream_server.start_streaming()
@@ -458,14 +476,14 @@ class ShairportAirPlayServer:
                 return
             self._playing = False
             self._idle_stopped = idle
+            self._pending_end = None
         log.info(f"AirPlay 2: 停止播放 ({why}) → {self.device_name}")
         self._stream_server.stop_streaming()
         if self.on_play_stop:
+            # 直接调：SpeakerAirPlay 的回调本身线程安全；以前经 call_soon_threadsafe 再转一手，
+            # 会排到紧接着的「开始」后面
             try:
-                if self._loop and self._loop.is_running():
-                    self._loop.call_soon_threadsafe(self.on_play_stop)
-                else:
-                    self.on_play_stop()
+                self.on_play_stop()
             except Exception as e:
                 log.error(f"on_play_stop error: {e}")
 

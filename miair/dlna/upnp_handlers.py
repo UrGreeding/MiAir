@@ -164,7 +164,7 @@ class UpnpHandlersMixin:
         )
         try:
             await em._send_notify(sub, event_xml)
-        except Exception as e:
+        except Exception:
             pass
 
     async def _handle_unsubscribe(self, request: web.Request) -> web.Response:

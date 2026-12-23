@@ -115,6 +115,8 @@ class AudioStreamServer:
         self.port = port
         self._audio_format = audio_format  # "mp3" or "wav"
         self._dropped_ms = 0
+        self._drop_logged_at = 0.0      # 丢弃的警告最多 10 秒记一次（音箱没在拉时每 0.8 秒一条，刷屏）
+        self._drop_unlogged_ms = 0
         self._app = web.Application()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -224,7 +226,12 @@ class AudioStreamServer:
         if dropped:
             ms = dropped * 1000 // self._bytes_per_sec()
             self._dropped_ms += ms
-            log.warning(f"音频流: 音箱拉流跟不上，丢弃约 {ms}ms（累计 {self._dropped_ms}ms）")
+            self._drop_unlogged_ms += ms
+            now = time.time()
+            if now - self._drop_logged_at >= 10.0:
+                log.warning(f"音频流: 音箱拉流跟不上，丢弃约 {self._drop_unlogged_ms}ms"
+                            f"（累计 {self._dropped_ms}ms）")
+                self._drop_logged_at, self._drop_unlogged_ms = now, 0
 
     # ============================================================
     # WAV 模式 — 直接输出 PCM，零编码延迟
@@ -351,7 +358,7 @@ class AudioStreamServer:
                     await response.write(b"".join(chunks))
         except (ConnectionResetError, BrokenPipeError):
             log.info("AirPlay: 音箱断开 WAV 音频流连接")
-        except Exception as e:
+        except Exception:
             pass
         finally:
             self._abort = True  # 通知 reader 线程退出
@@ -487,7 +494,7 @@ class AudioStreamServer:
                         continue
                     except (BrokenPipeError, OSError):
                         break
-            except Exception as e:
+            except Exception:
                 pass
             finally:
                 try:
@@ -506,7 +513,7 @@ class AudioStreamServer:
                 await response.write(audio_data)
         except (ConnectionResetError, BrokenPipeError):
             log.info("AirPlay: 音箱断开 MP3 音频流连接")
-        except Exception as e:
+        except Exception:
             pass
         finally:
             try:

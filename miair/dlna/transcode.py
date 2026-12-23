@@ -101,7 +101,7 @@ class TranscodeMixin:
                 except (asyncio.TimeoutError, Exception):
                     log.warning("ffmpeg seek 进程杀死后等待超时")
             return None
-        except Exception as e:
+        except Exception:
             return None
         finally:
             # 确保进程已终止

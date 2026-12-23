@@ -124,6 +124,8 @@ def test_handle_metadata_begin_end_volume():
     assert srv.is_playing
     srv.handle_metadata("ssnc", "pend", b"")
     srv.handle_metadata("ssnc", "pend", b"")      # 重复结束只算一次
+    assert srv.is_playing                         # pend 先等一会儿，看是不是切歌
+    srv._idle_check(time.time() + sp.END_GRACE_SEC + 0.1)
     assert not srv.is_playing
     kinds = [e[0] for e in events]
     assert kinds == ["vol", "start", "stop"], events
@@ -168,6 +170,7 @@ def test_sound_after_idle_stop_restarts():
     srv._on_pcm(_tone(), time.time())
     assert srv.is_playing, "没声音结束后又有声音，没有重新开始"
     srv.handle_metadata("ssnc", "pend", b"")             # 发送端明确结束
+    srv._idle_check(time.time() + sp.END_GRACE_SEC + 0.1)
     srv._on_pcm(_tone(), time.time())
     assert not srv.is_playing, "pend 之后的声音不该把播放拉起来"
     assert events == ["start", "stop", "start", "stop"], events
@@ -289,7 +292,7 @@ async def _run_fake(tmp: str):
 
     srv = sp.ShairportAirPlayServer("127.0.0.1", "假音箱", conf_dir=tmp)
     srv.on_play_start = on_start
-    srv.on_play_stop = lambda: stopped.set()
+    srv.on_play_stop = lambda: loop.call_soon_threadsafe(stopped.set)   # 从 shairport 的线程来
     srv.on_volume_change = lambda db: box["vol"].append(db)
     await srv.start()
     data = bytearray()

@@ -81,7 +81,7 @@ class MediaProxyMixin:
         
         # 如果找不到缓冲，尝试创建新缓冲
         if not buffer_id:
-            log.info(f"Seek: 未找到缓冲，尝试创建新缓冲...")
+            log.info("Seek: 未找到缓冲，尝试创建新缓冲...")
             self._cleanup_old_buffers()
             buffer_id = secrets.token_urlsafe(16)
             buf = MediaBuffer(original_url)
@@ -89,15 +89,15 @@ class MediaProxyMixin:
             self._url_to_buffer[original_url] = buffer_id
             # 启动下载
             asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
-            log.info(f"Seek: 已启动新缓冲下载")
+            log.info("Seek: 已启动新缓冲下载")
         else:
             buf = self._media_buffers.get(buffer_id)
         
         if not buf or buf.error:
-            log.warning(f"Seek: 缓冲无效或出错")
+            log.warning("Seek: 缓冲无效或出错")
             return None
         if buf.total_size <= 0:
-            log.warning(f"Seek: 缓冲大小为0")
+            log.warning("Seek: 缓冲大小为0")
             return None
         if duration <= 0 or seek_seconds < 0:
             log.warning(f"Seek: 无效的时间参数 {seek_seconds}/{duration}")
@@ -108,11 +108,11 @@ class MediaProxyMixin:
 
         # 等待缓冲完成（最多等待15秒）
         if not buf.download_complete:
-            log.info(f"Seek: 等待缓冲完成...")
+            log.info("Seek: 等待缓冲完成...")
             try:
                 await asyncio.wait_for(buf._complete_event.wait(), timeout=15.0)
             except asyncio.TimeoutError:
-                log.warning(f"Seek: 缓冲等待超时，尝试使用当前可用数据")
+                log.warning("Seek: 缓冲等待超时，尝试使用当前可用数据")
                 # 如果缓冲未完成但有足够数据（至少2MB），继续处理
                 if len(buf.data) < 2 * 1024 * 1024:
                     log.warning(f"Seek: 缓冲数据不足 ({len(buf.data)} bytes)")
@@ -336,7 +336,7 @@ class MediaProxyMixin:
                 return web.Response(status=502, text="Buffer Error")
             ok = await self._convert_buffer_to_wav(buf)
             if not ok:
-                log.warning(f"WAV 转码失败，尝试原始格式提供服务")
+                log.warning("WAV 转码失败，尝试原始格式提供服务")
         if buf.error or not buf.download_complete:
             log.error(f"音频缓冲未就绪: {buf.error}")
             return web.Response(status=502, text="Buffer Error")

@@ -151,7 +151,7 @@ class AirPlayMDNS:
                 log.error(f"RAOP 服务注册失败: {device_id_clean}@{self.device_name}._raop._tcp.local.")
                 return
 
-            log.info(f"AirPlay 音频接收器 mDNS 广播已启动")
+            log.info("AirPlay 音频接收器 mDNS 广播已启动")
             log.info(f"  设备名称: {self.device_name}")
             log.info(f"  设备 ID: {self.device_id}")
             log.info(f"  RTSP 端口: {self.rtsp_port}")

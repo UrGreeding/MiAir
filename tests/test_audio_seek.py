@@ -215,9 +215,9 @@ def test_check_ffmpeg_project_dir():
             )))
         )
         if project_dir in result:
-            print(f"  [PASS] ffmpeg 位于项目目录")
+            print("  [PASS] ffmpeg 位于项目目录")
     else:
-        print(f"  [INFO] ffmpeg 未找到 (不影响纯 Python seek)")
+        print("  [INFO] ffmpeg 未找到 (不影响纯 Python seek)")
 
 
 def test_logging_encoding():

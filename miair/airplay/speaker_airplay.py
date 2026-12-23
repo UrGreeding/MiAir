@@ -17,6 +17,10 @@ from miair.speaker import SpeakerController
 
 log = logging.getLogger("miair")
 
+# play_url 偶尔返回 101（ubus server or device returned invalid result），多半是音箱还在处理上一条指令
+PLAY_RETRIES = 3
+PLAY_RETRY_WAIT = 1.5
+
 
 def resolve_airplay_mode(config) -> str:
     """ap2 = shairport-sync（AirPlay 2，也兼容 AirPlay 1 的发送端）；ap1 = 内置的 AirPlay 1 接收。
@@ -50,6 +54,10 @@ class SpeakerAirPlay:
         self._airplay_active: bool = False  # AirPlay 是否活跃
         self._poll_task: asyncio.Task | None = None  # 状态轮询任务
         self._play_grace_until: float = 0.0  # play 后宽限期
+        # 每次开始播放加 1；停止指令带着发出时的号，号变了（后面又开始了）就不再执行，
+        # 免得慢一步的「停止」把新开始的播放停掉
+        self._gen = 0
+        self._cmd_lock: asyncio.Lock | None = None   # 播放 / 停止指令一条一条发
 
     async def start(self):
         """启动该音箱的 AirPlay 服务"""
@@ -105,18 +113,38 @@ class SpeakerAirPlay:
         必须使用 run_coroutine_threadsafe 安全调度异步任务。
         """
         log.info(f"AirPlay 音频推送到 {self.device_name}: {stream_url}")
+        self._gen += 1
         if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._play_on_speaker(stream_url), self._loop)
+            asyncio.run_coroutine_threadsafe(self._play_on_speaker(stream_url, self._gen), self._loop)
         else:
             log.warning(f"AirPlay: 事件循环未运行，无法播放到 {self.device_name}")
 
-    async def _play_on_speaker(self, stream_url: str):
+    def _lock(self) -> asyncio.Lock:
+        if self._cmd_lock is None:
+            self._cmd_lock = asyncio.Lock()
+        return self._cmd_lock
+
+    async def _play_on_speaker(self, stream_url: str, gen: int | None = None):
         """在对应音箱上播放"""
+        async with self._lock():
+            if gen is not None and gen != self._gen:
+                return          # 排队期间又有新的开始
+            await self._play_locked(stream_url, gen)
+
+    async def _play_locked(self, stream_url: str, gen: int | None):
         try:
             self._stream_url = stream_url
             self._airplay_active = True
             self._play_grace_until = time.time() + 10.0  # 10秒宽限期
-            success = await self.controller.play_url(stream_url)
+            success = False
+            for attempt in range(PLAY_RETRIES):
+                success = await self.controller.play_url(stream_url)
+                if success or attempt == PLAY_RETRIES - 1:
+                    break
+                if gen is not None and gen != self._gen:
+                    return
+                log.info(f"AirPlay 推送到 {self.device_name} 没成功，{PLAY_RETRY_WAIT:g}s 后重试")
+                await asyncio.sleep(PLAY_RETRY_WAIT)
             if success:
                 log.info(f"AirPlay 音频已在 {self.device_name} 开始播放: {stream_url}")
                 self._start_poll()
@@ -138,7 +166,8 @@ class SpeakerAirPlay:
                             self.airplay_server._last_volume_db = self._vol_pct_to_db(default_vol)
                         log.info(f"AirPlay 已应用默认音量到 {self.device_name}: {default_vol}%")
             else:
-                log.warning(f"AirPlay 音频在 {self.device_name} 播放失败")
+                log.warning(f"AirPlay 音频在 {self.device_name} 播放失败（重试 {PLAY_RETRIES} 次）")
+                self._start_poll()     # 开了自动续播的话，轮询会接着试
         except Exception as e:
             log.error(f"AirPlay 播放到 {self.device_name} 失败: {e}")
 
@@ -164,12 +193,19 @@ class SpeakerAirPlay:
         """
         log.info(f"AirPlay 停止播放到 {self.device_name}")
         if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._stop_speaker(), self._loop)
+            asyncio.run_coroutine_threadsafe(self._stop_speaker(self._gen), self._loop)
         else:
             log.warning(f"AirPlay: 事件循环未运行，无法停止 {self.device_name}")
 
-    async def _stop_speaker(self):
+    async def _stop_speaker(self, gen: int | None = None):
         """停止音箱播放"""
+        async with self._lock():
+            if gen is not None and gen != self._gen:
+                log.info(f"AirPlay: {self.device_name} 已经开始新的播放，不再执行之前的停止")
+                return
+            await self._stop_locked()
+
+    async def _stop_locked(self):
         self._airplay_active = False
         self._stream_url = ""
         if self._poll_task:
@@ -181,7 +217,7 @@ class SpeakerAirPlay:
             self._poll_task = None
         try:
             await self.controller.stop()
-        except Exception as e:
+        except Exception:
             pass
 
     def _start_poll(self):
@@ -251,11 +287,11 @@ class SpeakerAirPlay:
                     else:
                         log.warning(f"[{self.device_name}] AirPlay 续播失败")
 
-                except Exception as e:
+                except Exception:
                     pass
         except asyncio.CancelledError:
             pass
-        except Exception as e:
+        except Exception:
             pass
 
     def _on_volume_change(self, vol_db: float):

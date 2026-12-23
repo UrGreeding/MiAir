@@ -177,7 +177,7 @@ class RtpReceiverMixin:
                     continue
                 except OSError:
                     break
-        except Exception as e:
+        except Exception:
             pass
         finally:
             rtcp_socket.close()

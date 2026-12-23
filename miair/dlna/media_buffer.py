@@ -123,7 +123,7 @@ class MediaBuffer:
                     content_range = resp.headers.get("Content-Range", "")
                     if content_range:
                         return True
-        except Exception as e:
+        except Exception:
             pass
         return False
 
