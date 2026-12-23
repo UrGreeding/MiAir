@@ -137,23 +137,7 @@ class RtspHandlerMixin:
 
                 elif method == "FLUSH":
                     # FLUSH 中的 RTP-Info 头告知接收端：从此 seq/rtptime 开始新的播放
-                    rtp_info = headers.get("RTP-Info", "")
-                    flush_seq = 0
-                    flush_rtptime = 0
-                    if rtp_info:
-                        for part in rtp_info.split(";"):
-                            part = part.strip()
-                            if part.startswith("seq="):
-                                try: flush_seq = int(part[4:])
-                                except ValueError: pass
-                            elif part.startswith("rtptime="):
-                                try: flush_rtptime = int(part[8:])
-                                except ValueError: pass
-                    log.info(f"RTSP FLUSH: seq={flush_seq} rtptime={flush_rtptime}")
-                    # 清空音频缓冲区但不停止流服务器
-                    self._stream_server.start_streaming()
-                    # 通知 RTP 接收线程重置 jitter buffer
-                    self._flush_flag.set()
+                    self._on_flush(headers.get("RTP-Info", ""))
                     # 响应中返回当前接收端的 RTP 状态
                     self._send_rtsp_response(sock, 200, cseq, {
                         "RTP-Info": f"seq={self._last_rtp_seq};rtptime={self._last_rtp_timestamp}",
@@ -163,8 +147,7 @@ class RtspHandlerMixin:
                     # FLUSHBUFFERED 用于 buffered 模式，包含 from_seq/until_seq 范围
                     rtp_info = headers.get("RTP-Info", "")
                     log.info(f"RTSP FLUSHBUFFERED: RTP-Info={rtp_info}")
-                    self._stream_server.start_streaming()
-                    self._flush_flag.set()
+                    self._on_flush("")
                     self._send_rtsp_response(sock, 200, cseq, {
                         "RTP-Info": f"seq={self._last_rtp_seq};rtptime={self._last_rtp_timestamp}",
                     })
@@ -236,6 +219,29 @@ class RtspHandlerMixin:
             # 异常断开时触发 on_play_stop 回调（TEARDOWN 已触发过则跳过）
             if not teardown_done:
                 self._safe_call_on_play_stop()
+
+    def _on_flush(self, rtp_info: str) -> None:
+        """FLUSH：RTP-Info 里有 seq / rtptime 就只扔那之前的（之后的是新声音，可能已经到了）；
+        没有就全清。收包线程那边按 _flush_point 处理排序缓冲。"""
+        seq = rtptime = None
+        for part in rtp_info.split(";"):
+            k, _, v = part.strip().partition("=")
+            try:
+                if k == "seq":
+                    seq = int(v) & 0xFFFF
+                elif k == "rtptime":
+                    rtptime = int(v) & 0xFFFFFFFF
+            except ValueError:
+                pass
+        if seq is not None and rtptime is not None:
+            log.info(f"RTSP FLUSH: seq={seq} rtptime={rtptime}（只扔这之前的）")
+            self._flush_point = (seq, rtptime)
+            self._stream_server.flush_before(rtptime)
+        else:
+            log.info(f"RTSP FLUSH: 没给位置（{rtp_info!r}），全清")
+            self._flush_point = None
+            self._stream_server.flush_all()
+        self._flush_flag.set()
 
     def _handle_fp_setup(self, sock: socket.socket, body: bytes, cseq: str):
         """处理 FairPlay 认证 (POST /fp-setup)

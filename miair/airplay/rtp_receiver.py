@@ -327,9 +327,9 @@ class RtpReceiverMixin:
                         if not _pacer.wait_for_frame(item.timestamp):
                             continue  # 太晚了，跳过
 
-                    # 静音帧直接写入
+                    # 静音帧直接写入（时间戳 0）
                     if item.seq == -1:
-                        _write_pcm(item.payload)
+                        _write_pcm(item.payload, 0)
                         continue
 
                     # 解密
@@ -345,13 +345,13 @@ class RtpReceiverMixin:
                                     decrypted = decrypted + bytes(memoryview(payload)[decrypt_len:])
                                 payload = decrypted
                         except Exception:
-                            _write_pcm(_silence_frame)
+                            _write_pcm(_silence_frame, item.timestamp)
                             continue
 
                     # 解码并输出
                     decoded = _decode_audio(payload)
                     if decoded:
-                        _write_pcm(decoded)
+                        _write_pcm(decoded, item.timestamp)
             except Exception as e:
                 log.error(f"RTP 解码线程异常: {e}")
 
@@ -395,13 +395,19 @@ class RtpReceiverMixin:
                                 continue
                         startup_buffered = True
 
-                    # 检查 FLUSH 请求
+                    # 检查 FLUSH 请求。原来 reset(seq) 再 continue：刚到的新包和排序缓冲里的
+                    # 一起扔掉，解码队列里的旧包反而照样播。现在只扔 FLUSH 点之前的；
+                    # 解码队列里的旧帧到 write_pcm 那里按时间戳扔。
                     if self._flush_flag.is_set():
                         self._flush_flag.clear()
-                        reorder.reset(seq)
+                        point = self._flush_point
+                        if point is not None:
+                            reorder.drop_before(point[0])
+                        else:
+                            reorder.reset()
+                            reorder.insert(seq, rtp_timestamp, payload)
                         if _pacer:
                             _pacer.reset()
-                        continue
 
                     for item in reorder.pump(time.perf_counter()):
                         try:

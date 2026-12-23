@@ -70,7 +70,8 @@ def analyze(pcm: bytes, amp: int = 12000, freq: float = 440.0) -> dict:
 
 PULL_SCRIPT = r"""
 import sys, time, urllib.request
-url, secs, out = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+secs, out = float(sys.argv[1]), sys.argv[2]
+url = sys.stdin.readline().strip()     # 进程先起好，拿到地址马上拉（.10 上起 Python 要 2~3 秒）
 end = time.time() + secs
 with urllib.request.urlopen(url, timeout=5) as r, open(out, "wb") as f:
     while time.time() < end:
@@ -207,6 +208,11 @@ async def run(args) -> dict:
     if args.impl == "shairport":
         await asyncio.sleep(3)   # 等 shairport 起来、开始监听
 
+    pull = None
+    if args.puller == "proc":
+        # 提前起好，别让它的启动时间算进「音箱迟迟不来拉」（队列攒满 3.2 秒会扔最旧的）
+        pull = await asyncio.create_subprocess_exec(sys.executable, "-c", PULL_SCRIPT, str(args.seconds),
+                                                    "/tmp/e2e/pulled.raw", stdin=asyncio.subprocess.PIPE)
     sender = None
     if args.atvremote == "external":
         # 发送端在宿主机上跑（容器里没有 pyatv）：把端口写进文件，宿主机读到后自己启动 atvremote
@@ -224,10 +230,10 @@ async def run(args) -> dict:
         cpu_play0 = _cpu()
         print(f"[CPU] 开始播放前：{cpu_play0:.2f}s", flush=True)
         t_end = time.time() + args.seconds
-        if args.puller == "proc":
+        if pull is not None:
             # 单独进程拉流写文件：本进程的 CPU 就只是服务端的
-            pull = await asyncio.create_subprocess_exec(sys.executable, "-c", PULL_SCRIPT, box["url"],
-                                                        str(args.seconds), "/tmp/e2e/pulled.raw")
+            pull.stdin.write((box["url"] + "\n").encode())
+            await pull.stdin.drain()
             await pull.wait()
             with open("/tmp/e2e/pulled.raw", "rb") as f:
                 data += f.read()

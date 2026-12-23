@@ -27,42 +27,58 @@ log = logging.getLogger("miair")
 _QUEUE_MAX_SEC = 3.2
 
 
+def ts_before(a: int, b: int) -> bool:
+    """RTP 时间戳 a 是否在 b 之前（32 位回绕）"""
+    return ((a - b) & 0xFFFFFFFF) >= 0x80000000
+
+
 class PcmQueue:
     """按字节数封顶的 PCM 队列（线程安全）。满了从最旧的扔，扔到 3/4 以下，最新的总能放进去。
 
     方法名和 queue.Queue 一样（get / get_nowait / put_nowait），None 是结束标记，不占字节。
+    每块可以带 RTP 时间戳（AirPlay 1 有，FLUSH 按它只扔旧的；shairport 那边没有）。
     """
 
     def __init__(self, max_bytes: int):
         self.max_bytes = max_bytes
         self.queued_bytes = 0
-        self._dq: deque[bytes | None] = deque()
+        self._dq: deque[tuple[bytes | None, int | None]] = deque()
         self._cv = threading.Condition()
 
     def put_nowait(self, item: bytes | None) -> None:
         with self._cv:
-            self._dq.append(item)
+            self._dq.append((item, None))
             if item:
                 self.queued_bytes += len(item)
             self._cv.notify()
 
-    def put_pcm(self, data: bytes) -> int:
+    def put_pcm(self, data: bytes, ts: int | None = None) -> int:
         """放一块 PCM，返回因为超上限扔掉的字节数"""
         dropped = 0
         with self._cv:
             if self.queued_bytes + len(data) > self.max_bytes:
                 target = self.max_bytes * 3 // 4 - len(data)
-                while self._dq and self.queued_bytes > target and self._dq[0] is not None:
-                    old = self._dq.popleft()
+                while self._dq and self.queued_bytes > target and self._dq[0][0] is not None:
+                    old, _ = self._dq.popleft()
                     self.queued_bytes -= len(old)
                     dropped += len(old)
-            self._dq.append(data)
+            self._dq.append((data, ts))
             self.queued_bytes += len(data)
             self._cv.notify()
         return dropped
 
+    def drop_front_while(self, is_old) -> int:
+        """从最旧的开始扔，直到遇到 is_old(ts) 为假的那块（队列按时间排，旧的都在前面）"""
+        n = 0
+        with self._cv:
+            while self._dq and self._dq[0][0] is not None and is_old(self._dq[0][1]):
+                old, _ = self._dq.popleft()
+                self.queued_bytes -= len(old)
+                n += 1
+        return n
+
     def _pop(self) -> bytes | None:
-        item = self._dq.popleft()
+        item, _ = self._dq.popleft()
         if item:
             self.queued_bytes -= len(item)
         return item
@@ -107,6 +123,8 @@ class AudioStreamServer:
         self._channels = 2
         self._sample_width = 2  # 16-bit
         self._audio_queue = PcmQueue(self._queue_max_bytes())
+        # FLUSH 之后：时间戳在这之前的（和补的静音）都不要了，直到第一块新的进来
+        self._drop_before_ts: int | None = None
         self._active = False
         self._abort = False
         self._session_id = int(time.time())
@@ -164,6 +182,7 @@ class AudioStreamServer:
         self._active = True
         self._abort = False
         self._session_id = int(time.time())
+        self._drop_before_ts = None
         self._audio_queue.clear()
         log.info(f"音频流: 开始接收 PCM 数据 (格式: {self._audio_format})")
 
@@ -174,11 +193,34 @@ class AudioStreamServer:
         self._audio_queue.put_nowait(None)
         log.info("音频流: 停止接收 PCM 数据")
 
-    def write_pcm(self, data: bytes):
-        """写入 PCM 音频数据 — 非阻塞，队列满时批量丢弃旧数据腾出空间"""
+    def _is_old(self, ts: int | None, mark: int) -> bool:
+        # 时间戳 0 = 补的静音帧：FLUSH 之后、新声音来之前补的也不要
+        return ts is not None and (ts == 0 or ts_before(ts, mark))
+
+    def flush_before(self, rtptime: int) -> None:
+        """AirPlay 1 FLUSH 带了位置：这之前的不要了，之后的是新的、要留着。
+        原来整个队列清空（还换会话号），FLUSH 晚到一点就把已经进来的新声音一起清掉。"""
+        self._drop_before_ts = rtptime
+        n = self._audio_queue.drop_front_while(lambda ts: self._is_old(ts, rtptime))
+        if n:
+            log.info(f"音频流: FLUSH 扔掉 {n} 块旧声音")
+
+    def flush_all(self) -> None:
+        """FLUSH 没给位置：队列全清（不换会话号，音箱接着拉同一个地址）"""
+        self._drop_before_ts = None
+        self._audio_queue.clear()
+
+    def write_pcm(self, data: bytes, ts: int | None = None):
+        """写入 PCM 音频数据 — 非阻塞，队列满时批量丢弃旧数据腾出空间。
+        ts：这块的 RTP 时间戳（AirPlay 1 传，FLUSH 用；0 = 补的静音）"""
         if not self._active:
             return
-        dropped = self._audio_queue.put_pcm(data)
+        mark = self._drop_before_ts
+        if mark is not None and ts is not None:
+            if self._is_old(ts, mark):
+                return
+            self._drop_before_ts = None      # 新的来了，之后照常
+        dropped = self._audio_queue.put_pcm(data, ts)
         if dropped:
             ms = dropped * 1000 // self._bytes_per_sec()
             self._dropped_ms += ms

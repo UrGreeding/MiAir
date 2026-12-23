@@ -90,6 +90,7 @@ class AirPlayServer(RtspHandlerMixin, RtpReceiverMixin):
         self._rtcp_control_addr: tuple | None = None  # iPhone 的 control 地址
         self._rtp_data_socket: socket.socket | None = None  # RTP 数据 socket（用于注入重传包）
         self._flush_flag = threading.Event()  # FLUSH 请求标志（跨线程通知）
+        self._flush_point: tuple[int, int] | None = None   # FLUSH 的 (seq, rtptime)；None = 全清
 
         # 时间同步（新增）
         self._timing_pacer: PlaybackPacer | None = None

@@ -128,6 +128,17 @@ class RtpReorderer:
         self._rt.clear()
         self.next_seq = seq
 
+    def drop_before(self, seq: int) -> None:
+        """FLUSH 到 seq：之前的包扔掉，seq 及以后的（可能已经到了）留着，从 seq 接着交"""
+        def before(s: int) -> bool:
+            return ((s - seq) & 0xFFFF) >= 0x8000
+        for s in [s for s in self.jb._packets if before(s)]:
+            self.jb.pop(s)
+        for s in [s for s in self._rt if before(s)]:
+            del self._rt[s]
+        if self.next_seq == -1 or before(self.next_seq):
+            self.next_seq = seq
+
     def insert(self, seq: int, rtp_timestamp: int, payload: bytes) -> None:
         if self.next_seq == -1:
             self.next_seq = seq
