@@ -20,6 +20,10 @@ log = logging.getLogger("miair")
 # play_url 偶尔返回 101（ubus server or device returned invalid result），多半是音箱还在处理上一条指令
 PLAY_RETRIES = 3
 PLAY_RETRY_WAIT = 1.5
+# 控制中心拖音量条一秒能发来十来次：同一时间只发一个设音量请求，没发完时来的只留最新的，
+# 两次之间至少隔 VOLUME_MIN_GAP 秒；失败（101 远程控制超时）且没有更新的音量时再试一次
+VOLUME_MIN_GAP = 0.3
+VOLUME_RETRY_WAIT = 1.0
 
 
 def resolve_airplay_mode(config) -> str:
@@ -58,6 +62,8 @@ class SpeakerAirPlay:
         # 免得慢一步的「停止」把新开始的播放停掉
         self._gen = 0
         self._cmd_lock: asyncio.Lock | None = None   # 播放 / 停止指令一条一条发
+        self._vol_pending: int | None = None          # 还没发出去的最新音量
+        self._vol_task: asyncio.Task | None = None
 
     async def start(self):
         """启动该音箱的 AirPlay 服务"""
@@ -318,7 +324,31 @@ class SpeakerAirPlay:
 
         log.info(f"AirPlay 音量同步到 {self.device_name}: {vol_db} dB -> {volume}%")
         if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.controller.set_volume(volume), self._loop)
+            self._loop.call_soon_threadsafe(self._queue_volume, volume)
+
+    def _queue_volume(self, volume: int):
+        """（事件循环里）记下最新音量；没有在发的就开始发"""
+        self._vol_pending = volume
+        if self._vol_task is None or self._vol_task.done():
+            self._vol_task = asyncio.get_running_loop().create_task(self._send_volume())
+
+    async def _send_volume(self):
+        retried = False
+        while self._vol_pending is not None:
+            volume, self._vol_pending = self._vol_pending, None
+            try:
+                ok = await self.controller.set_volume(volume)
+            except Exception as e:
+                log.error(f"AirPlay 设音量出错: {e}")
+                ok = False
+            if not ok and self._vol_pending is None and not retried:
+                retried = True
+                self._vol_pending = volume
+                await asyncio.sleep(VOLUME_RETRY_WAIT)
+                continue
+            retried = False
+            if self._vol_pending is not None:
+                await asyncio.sleep(VOLUME_MIN_GAP)
 
 
 class AirPlayManager:

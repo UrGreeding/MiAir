@@ -65,6 +65,13 @@ MIN_OFFSET, MAX_OFFSET = -1.6, 2.0
 
 # 有声 / 静音判断：每秒看一次峰值
 SILENT_PEAK = 64
+# 手机能不能搜到：启动后 MDNS_FIRST_CHECK_SEC 秒查一次局域网广播，之后每 MDNS_CHECK_EVERY_SEC 秒查一次。
+# 2026-12-23 20:35 网页保存设置后自动重启，avahi 的广播一直停在「正在注册」，手机怎么都搜不到；
+# 查不到就先重启 shairport，再不行连 avahi-daemon 一起重启
+MDNS_FIRST_CHECK_SEC = 10.0
+MDNS_RETRY_SEC = 10.0
+MDNS_CHECK_EVERY_SEC = 300.0
+MDNS_QUERY_TIMEOUT_MS = 3000
 
 
 def shairport_available() -> bool:
@@ -242,6 +249,9 @@ class ShairportAirPlayServer:
         self.client_name = ""         # 发送端设备名（元数据 snam），网页状态里显示
         self._lock = threading.Lock()
         self._restart_count = 0
+        # 局域网广播检查（测试里换成假的）
+        self.mdns_visible: Callable[[], bool | None] = self._query_mdns
+        self.restart_avahi: Callable[[], bool] = _restart_avahi
 
     # ---- 对外接口（与 AirPlayServer 一致）----
 
@@ -269,7 +279,7 @@ class ShairportAirPlayServer:
         self.rtsp_port = self._want_port or _free_tcp_port()
         self._running = True
         self._spawn()
-        for target in (self._meta_loop, self._watch_loop):
+        for target in (self._meta_loop, self._watch_loop, self._mdns_loop):
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
@@ -340,6 +350,77 @@ class ShairportAirPlayServer:
                     self._spawn()
                 continue
             self._idle_check(time.time())
+
+    # ---- 手机搜不到时自动恢复广播 ----
+
+    def _query_mdns(self) -> bool | None:
+        """在局域网里查自己的 _airplay._tcp 广播；查不了（没装 zeroconf 等）返回 None"""
+        try:
+            from zeroconf import Zeroconf
+        except Exception:
+            return None
+        try:
+            ip = socket.gethostbyname(self.hostname)
+        except OSError:
+            ip = self.hostname
+        try:
+            zc = Zeroconf(interfaces=[ip])
+        except Exception as e:
+            log.debug(f"AirPlay 2: 查广播时开 zeroconf 失败: {e}")
+            return None
+        try:
+            info = zc.get_service_info("_airplay._tcp.local.",
+                                       f"{self.device_name}._airplay._tcp.local.",
+                                       timeout=MDNS_QUERY_TIMEOUT_MS)
+            return info is not None
+        except Exception as e:
+            log.debug(f"AirPlay 2: 查广播出错: {e}")
+            return None
+        finally:
+            zc.close()
+
+    def _mdns_check_once(self) -> bool:
+        """查一轮，必要时修；返回最后能不能搜到（查不了当作能）"""
+        ok = self.mdns_visible()
+        if ok is None or ok:
+            return True
+        log.warning(f"AirPlay 2: 局域网里搜不到「{self.device_name}」，重启 shairport 重新广播")
+        self._respawn()
+        if self._sleep(MDNS_RETRY_SEC) and self.mdns_visible() is not False:
+            log.info("AirPlay 2: 重新广播成功")
+            return True
+        if not self._running:
+            return True
+        log.warning("AirPlay 2: 还是搜不到，重启 avahi-daemon 再试")
+        if self.restart_avahi():
+            self._respawn()
+            if self._sleep(MDNS_RETRY_SEC) and self.mdns_visible() is not False:
+                log.info("AirPlay 2: 重启 avahi 后广播成功")
+                return True
+        log.error("AirPlay 2: 广播恢复不了，手机会搜不到；重启容器试试")
+        return False
+
+    def _mdns_loop(self):
+        if not self._sleep(MDNS_FIRST_CHECK_SEC):
+            return
+        while self._running:
+            self._mdns_check_once()
+            if not self._sleep(MDNS_CHECK_EVERY_SEC):
+                return
+
+    def _sleep(self, sec: float) -> bool:
+        """睡 sec 秒，中途停服务就提前返回 False"""
+        end = time.time() + sec
+        while self._running and time.time() < end:
+            time.sleep(min(0.5, max(0.0, end - time.time())))
+        return self._running
+
+    def _respawn(self):
+        if not self._running:
+            return
+        self._kill()
+        self._end_session("重新广播")
+        self._spawn()
 
     def _idle_check(self, now: float):
         due = self._pending_end
@@ -486,6 +567,34 @@ class ShairportAirPlayServer:
                 self.on_play_stop()
             except Exception as e:
                 log.error(f"on_play_stop error: {e}")
+
+
+def _restart_avahi() -> bool:
+    """重启容器里的 avahi-daemon（和 docker/entrypoint.sh 一样的起法）；不在容器里 / 没权限就返回 False"""
+    if not shutil.which("avahi-daemon") or not os.path.exists("/.dockerenv"):
+        return False
+    try:
+        subprocess.run(["avahi-daemon", "-k"], timeout=5, capture_output=True)
+        for _ in range(20):
+            if subprocess.run(["avahi-daemon", "--check"], capture_output=True).returncode != 0:
+                break
+            time.sleep(0.25)
+        for f in ("/run/avahi-daemon/pid", "/run/avahi-daemon/socket"):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        with open("/tmp/avahi.log", "ab") as logf:
+            subprocess.Popen(["avahi-daemon", "--no-chroot", "--no-drop-root"],
+                             stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+        for _ in range(20):
+            if subprocess.run(["avahi-daemon", "--check"], capture_output=True).returncode == 0:
+                return True
+            time.sleep(0.25)
+    except Exception as e:
+        log.warning(f"重启 avahi-daemon 出错: {e}")
+    return False
 
 
 def _is_fifo(path: str) -> bool:

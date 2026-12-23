@@ -1,0 +1,102 @@
+"""手机控制中心拖音量条：一秒内连发好几次 pvol。
+
+.10 上 2026-12-23 20:21:31 的日志：9 次音量同时发给小米云，
+到达顺序乱了（31、26、33、28、24、27、32、22、23），最后停在哪个音量看运气；
+请求挤在一起还把接口挤超时（101「远程控制超时」）。
+应该：同一时间只发一个，没发完时来的新音量只留最新的，最后一定停在松手的位置。
+"""
+
+import asyncio
+import os
+import random
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from miair.airplay import speaker_airplay as sa  # noqa: E402
+
+
+class FakeSpeaker:
+    hardware = "LX05"
+
+    def get_dlna_name(self):
+        return "假音箱"
+
+
+class FakeController:
+    def __init__(self, fail_first=False):
+        self.speaker = FakeSpeaker()
+        self.sent = []
+        self.busy = 0
+        self.max_busy = 0
+        self.fail_first = fail_first
+
+    async def set_volume(self, volume):
+        self.busy += 1
+        self.max_busy = max(self.max_busy, self.busy)
+        await asyncio.sleep(random.uniform(0.05, 0.25))   # 小米云回得有快有慢
+        self.busy -= 1
+        self.sent.append(volume)
+        if self.fail_first:
+            self.fail_first = False
+            return False
+        return True
+
+
+class Cfg:
+    airplay_mode = "ap2"
+
+
+def _speaker(ctrl):
+    return sa.SpeakerAirPlay("127.0.0.1", ctrl, config=Cfg())
+
+
+def _db(pct):
+    return (pct + 0.5 - 6) / 94.0 * 28.125 - 28.125   # +0.5：换算回来取整正好是 pct
+
+
+def _drag(s, pcts):
+    for p in pcts:                      # 回调从 shairport 线程来
+        s._on_volume_change(_db(p))
+
+
+def test_drag_ends_at_last_volume():
+    async def run():
+        ctrl = FakeController()
+        s = _speaker(ctrl)
+        s._loop = asyncio.get_running_loop()
+        await asyncio.to_thread(_drag, s, [31, 29, 28, 27, 26, 24, 23, 22, 21])
+        await asyncio.sleep(1.5)
+        return ctrl
+    ctrl = asyncio.run(run())
+    assert ctrl.sent, "一次都没发"
+    assert ctrl.sent[-1] == 21, f"最后停的不是松手的位置: {ctrl.sent}"
+    assert ctrl.max_busy == 1, f"同时发了 {ctrl.max_busy} 个请求"
+    assert len(ctrl.sent) <= 3, f"拖一下发了 {len(ctrl.sent)} 次: {ctrl.sent}"
+
+
+def test_single_change_sent_at_once():
+    async def run():
+        ctrl = FakeController()
+        s = _speaker(ctrl)
+        s._loop = asyncio.get_running_loop()
+        await asyncio.to_thread(_drag, s, [50])
+        await asyncio.sleep(0.4)
+        return ctrl.sent
+    assert asyncio.run(run()) == [50]
+
+
+def test_failed_volume_retried():
+    async def run():
+        ctrl = FakeController(fail_first=True)
+        s = _speaker(ctrl)
+        s._loop = asyncio.get_running_loop()
+        old = sa.VOLUME_RETRY_WAIT
+        sa.VOLUME_RETRY_WAIT = 0.1
+        try:
+            await asyncio.to_thread(_drag, s, [40])
+            await asyncio.sleep(1.0)
+        finally:
+            sa.VOLUME_RETRY_WAIT = old
+        return ctrl.sent
+    assert asyncio.run(run()) == [40, 40], "设音量失败（101）后没有重试"
