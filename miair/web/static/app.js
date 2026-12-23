@@ -1,0 +1,745 @@
+    let currentSetting = {};
+    let initialLoaded = false;
+    let _latestRelease = null;
+    let _initialFormValues = null;
+    let _initialSelectedDids = null;
+    let _initialDeviceNames = null;
+    let _initialCompatibilityModes = null;
+
+    document.addEventListener('DOMContentLoaded', init);
+
+    async function init() {
+        await fetchSetting(true);
+        let devicesLoaded = currentSetting.renderers_count > 0;
+        setInterval(() => {
+            // 设备列表未加载时持续请求，直到设备出现
+            fetchSetting(!devicesLoaded);
+            if (currentSetting.dlna_running) fetchRenderers();
+            if (!devicesLoaded && currentSetting.renderers_count > 0) {
+                devicesLoaded = true;
+            }
+        }, 5000);
+    }
+
+    async function fetchSetting(withDeviceList) {
+        try {
+            const url = withDeviceList ? './api/setting?need_device_list=true' : './api/setting';
+            const resp = await fetch(url);
+            const data = await resp.json();
+            currentSetting = data;
+
+            updateStatusBar(data);
+
+            if (data.version) {
+                document.getElementById('version-text').textContent = 'V' + data.version;
+                if (!window._updateChecked && !data.in_docker) {
+                    window._updateChecked = true;
+                    checkUpdate(data.version);
+                }
+            }
+
+            if (!initialLoaded) {
+                initialLoaded = true;
+                loadFormData(data);
+            }
+
+            if (data.device_list && withDeviceList) {
+                renderDeviceList(data.device_list, data.mi_did || '');
+            } else if (!data.has_account && withDeviceList) {
+                document.getElementById('device-list').innerHTML = `
+                    <div style="text-align:center; padding:40px;">
+                        <p style="color:var(--text-muted); font-size:14px; margin-bottom:16px;">请先配置小米账号以发现设备</p>
+                        <button class="btn btn-primary" onclick="openAccountModal()">配置账号</button>
+                    </div>
+                `;
+            }
+
+            if (data.dlna_running) fetchRenderers();
+        } catch (e) {
+            console.error('Fetch error:', e);
+        }
+    }
+
+    function loadFormData(data) {
+        if (data.cookie) {
+            const uid = data.cookie.match(/userId=([^;]+)/);
+            const ptk = data.cookie.match(/passToken=([^;]+)/);
+            if (uid) document.getElementById('input-userId').value = uid[1];
+            if (ptk) document.getElementById('input-passToken').value = ptk[1];
+        }
+        if (data.dlna_port) document.getElementById('input-dlna-port').value = data.dlna_port;
+        if (data.web_port) document.getElementById('input-web-port').value = data.web_port;
+        if (data.auto_resume_on_interrupt !== undefined) {
+            document.getElementById('chk-auto-resume').checked = data.auto_resume_on_interrupt;
+        }
+        if (data.resume_delay_seconds !== undefined) {
+            document.getElementById('input-resume-delay').value = data.resume_delay_seconds;
+        }
+        if (data.default_volume !== undefined) {
+            document.getElementById('input-default-volume').value = data.default_volume;
+            document.getElementById('volume-display').textContent = data.default_volume + '%';
+        }
+        if (data.follow_device_volume !== undefined) {
+            document.getElementById('chk-follow-volume').checked = data.follow_device_volume;
+        }
+        if (data.auto_restart !== undefined) {
+            document.getElementById('chk-auto-restart').checked = data.auto_restart;
+        }
+        if (data.airplay_mode) document.getElementById('input-airplay-mode').value = data.airplay_mode;
+        if (data.airplay2_latency_offset !== undefined) {
+            document.getElementById('input-airplay2-offset').value = data.airplay2_latency_offset;
+        }
+        document.getElementById('airplay2-hint').textContent = data.airplay2_available
+            ? '当前镜像带 AirPlay 2'
+            : '当前镜像没有 shairport-sync，只能用 AirPlay 1';
+        toggleDefaultVolume();
+
+        // 保存初始值快照，用于变更检测
+        _initialFormValues = {
+            auto_resume_on_interrupt: document.getElementById('chk-auto-resume').checked,
+            resume_delay_seconds: parseInt(document.getElementById('input-resume-delay').value),
+            default_volume: parseInt(document.getElementById('input-default-volume').value),
+            follow_device_volume: document.getElementById('chk-follow-volume').checked,
+            auto_restart: document.getElementById('chk-auto-restart').checked,
+            dlna_port: parseInt(document.getElementById('input-dlna-port').value),
+            web_port: parseInt(document.getElementById('input-web-port').value),
+            airplay_mode: document.getElementById('input-airplay-mode').value,
+            airplay2_latency_offset: parseFloat(document.getElementById('input-airplay2-offset').value) || 0,
+        };
+    }
+
+    function toggleDefaultVolume() {
+        const follow = document.getElementById('chk-follow-volume').checked;
+        const div = document.getElementById('div-default-volume');
+        if (follow) {
+            div.style.opacity = '0.5';
+            div.style.pointerEvents = 'none';
+        } else {
+            div.style.opacity = '1';
+            div.style.pointerEvents = 'auto';
+        }
+    }
+
+    async function checkUpdate(currentVersion) {
+        try {
+            // 使用 GitHub API 获取最新 release
+            const resp = await fetch('https://api.github.com/repos/KiriChen-Wind/MiAir/releases/latest');
+            if (!resp.ok) return;
+            const data = await resp.json();
+            const latestVersion = data.tag_name; // 例如 v0.3.2
+
+            if (compareVersions(latestVersion, currentVersion) > 0) {
+                _latestRelease = data;
+                _latestRelease._currentVersion = currentVersion;
+                const updateLink = document.getElementById('update-link');
+                const badge = document.createElement('a');
+                badge.className = 'update-badge';
+                badge.href = 'javascript:void(0)';
+                badge.textContent = '发现新版本';
+                badge.onclick = function () { showUpdateModal(); };
+                updateLink.innerHTML = '';
+                updateLink.appendChild(badge);
+            }
+        } catch (e) {
+            console.warn('Update check failed:', e);
+        }
+    }
+
+    function compareVersions(v1, v2) {
+        // 基础版本号比对函数
+        const parse = (v) => v.replace(/^v/i, '').split(/[\.-]/).map(x => isNaN(x) ? x : parseInt(x));
+        const p1 = parse(v1);
+        const p2 = parse(v2);
+        const len = Math.max(p1.length, p2.length);
+        for (let i = 0; i < len; i++) {
+            const a = p1[i] === undefined ? 0 : p1[i];
+            const b = p2[i] === undefined ? 0 : p2[i];
+            if (typeof a === 'string' || typeof b === 'string') {
+                if (a.toString() < b.toString()) return -1;
+                if (a.toString() > b.toString()) return 1;
+            } else {
+                if (a < b) return -1;
+                if (a > b) return 1;
+            }
+        }
+        return 0;
+    }
+
+    // ========== 一键更新功能 ==========
+
+    function showUpdateModal() {
+        if (!_latestRelease) return;
+        const data = _latestRelease;
+        const currentVer = data._currentVersion || currentSetting.version;
+        const latestVer = (data.tag_name || '').replace(/^v/i, '');
+
+        document.getElementById('update-current-ver').textContent = 'V' + currentVer;
+        document.getElementById('update-latest-ver').textContent = 'V' + latestVer;
+        document.getElementById('update-modal-title').textContent = data.name || '发现新版本';
+
+        // 显示更新日志
+        const body = data.body || '';
+        const notesSection = document.getElementById('release-notes-section');
+        if (body.trim()) {
+            notesSection.style.display = 'block';
+            document.getElementById('release-notes-content').innerHTML = mdToHtml(body);
+        } else {
+            notesSection.style.display = 'none';
+        }
+
+        // 重置弹窗状态
+        document.getElementById('update-progress').style.display = 'none';
+        document.getElementById('update-error').style.display = 'none';
+        document.getElementById('btn-update-confirm').disabled = false;
+        document.getElementById('btn-update-cancel').disabled = false;
+        document.getElementById('btn-update-confirm').textContent = '一键更新';
+
+        document.getElementById('modal-update').classList.add('active');
+    }
+
+    function closeUpdateModal() {
+        document.getElementById('modal-update').classList.remove('active');
+    }
+
+    async function executeUpdate() {
+        const btnConfirm = document.getElementById('btn-update-confirm');
+        const btnCancel = document.getElementById('btn-update-cancel');
+        const progress = document.getElementById('update-progress');
+        const errorDiv = document.getElementById('update-error');
+
+        // 进入加载状态
+        btnConfirm.disabled = true;
+        btnCancel.disabled = true;
+        btnConfirm.textContent = '更新中...';
+        progress.style.display = 'block';
+        errorDiv.style.display = 'none';
+
+        try {
+            const resp = await fetch('./api/update', { method: 'POST' });
+            const data = await resp.json();
+
+            if (data.ok) {
+                btnConfirm.textContent = '更新成功';
+                progress.querySelector('span').textContent = '更新成功，正在重启服务...';
+
+                // 轮询等待服务重启完成
+                let waited = 0;
+                const maxWait = 60000;
+                const interval = 2000;
+                while (waited < maxWait) {
+                    await new Promise(r => setTimeout(r, interval));
+                    waited += interval;
+                    try {
+                        const r = await fetch('./api/status', { signal: AbortSignal.timeout(3000) });
+                        if (r.ok) {
+                            // 服务已重启，刷新页面
+                            window.location.reload();
+                            return;
+                        }
+                    } catch (_) {
+                        // 服务还在重启中，继续等待
+                    }
+                }
+                // 超时后直接刷新
+                window.location.reload();
+            } else {
+                throw new Error(data.error || '未知错误');
+            }
+        } catch (e) {
+            progress.style.display = 'none';
+            errorDiv.style.display = 'flex';
+            errorDiv.innerHTML = `<span style="flex-shrink:0;">&#9888;</span><span>更新失败：${e.message}</span>`;
+            btnConfirm.disabled = false;
+            btnCancel.disabled = false;
+            btnConfirm.textContent = '重试';
+        }
+    }
+
+    function mdToHtml(md) {
+        if (!md) return '';
+        let html = '';
+        let inCodeBlock = false;
+        let inList = false;
+        const lines = md.split('\n');
+
+        for (let i = 0; i < lines.length; i++) {
+            let line = lines[i];
+
+            // 代码块
+            if (line.trimStart().startsWith('```')) {
+                if (inCodeBlock) {
+                    html += '</code></pre>';
+                    inCodeBlock = false;
+                } else {
+                    if (inList) { html += '</ul>'; inList = false; }
+                    html += '<pre><code>';
+                    inCodeBlock = true;
+                }
+                continue;
+            }
+            if (inCodeBlock) {
+                html += line.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '\n';
+                continue;
+            }
+
+            // 标题
+            if (/^### /.test(line)) {
+                if (inList) { html += '</ul>'; inList = false; }
+                html += '<h3>' + inlineMd(line.slice(4)) + '</h3>';
+                continue;
+            }
+            if (/^## /.test(line)) {
+                if (inList) { html += '</ul>'; inList = false; }
+                html += '<h2>' + inlineMd(line.slice(3)) + '</h2>';
+                continue;
+            }
+            if (/^# /.test(line)) {
+                if (inList) { html += '</ul>'; inList = false; }
+                html += '<h1>' + inlineMd(line.slice(2)) + '</h1>';
+                continue;
+            }
+
+            // 分割线
+            if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) {
+                if (inList) { html += '</ul>'; inList = false; }
+                html += '<hr>';
+                continue;
+            }
+
+            // 列表项
+            if (/^\s*[-*+] /.test(line)) {
+                if (!inList) { html += '<ul>'; inList = true; }
+                html += '<li>' + inlineMd(line.replace(/^\s*[-*+] /, '')) + '</li>';
+                continue;
+            }
+
+            // 普通段落
+            if (inList) { html += '</ul>'; inList = false; }
+            const trimmed = line.trim();
+            if (trimmed) {
+                html += '<p>' + inlineMd(trimmed) + '</p>';
+            }
+        }
+        if (inCodeBlock) html += '</code></pre>';
+        if (inList) html += '</ul>';
+        return html;
+    }
+
+    function inlineMd(text) {
+        return text
+            .replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>')
+            .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+            .replace(/__(.+?)__/g, '<strong>$1</strong>')
+            .replace(/\*(.+?)\*/g, '<em>$1</em>')
+            .replace(/_(.+?)_/g, '<em>$1</em>')
+            .replace(/`([^`]+)`/g, '<code>$1</code>');
+    }
+
+    // ========== 一键更新功能 END ==========
+
+    function updateStatusBar(data) {
+        const bar = document.getElementById('status-bar');
+        const text = document.getElementById('status-text');
+
+        if (data.dlna_running) {
+            bar.className = 'status-bar status-running';
+            text.textContent = `服务运行中 · ${data.renderers_count} 个渲染器正活跃`;
+        } else if (!data.has_account) {
+            bar.className = 'status-bar status-stopped';
+            text.textContent = '等待配置小米账号';
+        } else if (!data.mi_did) {
+            bar.className = 'status-bar status-stopped';
+            text.textContent = '已登录，请选择设备';
+        } else {
+            bar.className = 'status-bar status-stopped';
+            text.textContent = '服务已就绪...';
+        }
+    }
+
+    const deviceModelMap = {
+        'L06A': { model: '小爱音箱', image: 'L06A.webp' },
+        'L07A': { model: 'Redmi小爱音箱 Play', image: 'L07A.webp' },
+        'S12': { model: '小米AI音箱', image: 'S12_S12A_MDZ-25-DA.webp' },
+        'S12A': { model: '小米AI音箱', image: 'S12_S12A_MDZ-25-DA.webp' },
+        'MDZ-25-DA': { model: '小米AI音箱', image: 'S12_S12A_MDZ-25-DA.webp' },
+        'LX5A': { model: '小爱音箱 万能遥控版', image: 'LX5A.webp' },
+        'LX05': { model: '小爱音箱Play (2019款)', image: 'LX05.webp' },
+        'L15A': { model: '小米AI音箱（第二代）', image: 'L15A.webp' },
+        'L16A': { model: 'Xiaomi Sound', image: 'L16A.webp' },
+        'L17A': { model: 'Xiaomi Sound Pro', image: 'L17A.webp' },
+        'LX06': { model: '小爱音箱Pro', image: 'LX06.webp' },
+        'LX01': { model: '小爱音箱mini', image: 'LX01.webp' },
+        'L05B': { model: '小爱音箱Play', image: 'L05B.webp' },
+        'L05C': { model: '小爱音箱Play 增强版', image: 'L05C.webp' },
+        'L09A': { model: '小爱音箱Art', image: 'L09A.webp' },
+        'LX04': { model: '小爱触屏音箱', image: 'LX04_X10A_X08A.webp' },
+        'X10A': { model: '小爱触屏音箱', image: 'LX04_X10A_X08A.webp' },
+        'X08A': { model: '小爱触屏音箱', image: 'LX04_X10A_X08A.webp' },
+        'X08C': { model: '小米触屏音箱', image: 'X08C_X08E_X8F.webp' },
+        'X08E': { model: '小米触屏音箱', image: 'X08C_X08E_X8F.webp' },
+        'X8F': { model: '小米触屏音箱', image: 'X08C_X08E_X8F.webp' },
+        'M01': { model: '小爱音箱HD', image: 'L05B.webp' },
+        'XMYX01JY': { model: '小爱音箱HD', image: 'L05B.webp' },
+        'OH2P': { model: 'Xiaomi 智能音箱 Pro', image: 'OH2P.webp' },
+        'OH2': { model: 'Xiaomi 智能音箱', image: 'OH2.webp' }
+    };
+
+    function getDeviceInfo(hardware) {
+        const h = hardware || '';
+        for (const key in deviceModelMap) {
+            if (h.includes(key)) return deviceModelMap[key];
+        }
+        return { model: h || '未知音箱', image: 'L05B.webp' };
+    }
+
+    function renderDeviceList(devices, selectedDids) {
+        const container = document.getElementById('device-list');
+        const selectedList = selectedDids ? selectedDids.split(',') : [];
+
+        if (!devices.length) {
+            container.innerHTML = '<div style="text-align:center; padding:20px; color:var(--text-muted);">未发现任何设备，请检查账号是否配置正确</div>';
+            return;
+        }
+
+        let html = '';
+        devices.forEach(dev => {
+            const did = dev.miotDID;
+            const isSelected = selectedList.includes(did);
+            const info = getDeviceInfo(dev.hardware);
+            const displayName = (currentSetting.speakers && currentSetting.speakers[did])
+                ? currentSetting.speakers[did].dlna_name : dev.name;
+            const inNeedList = currentSetting.need_use_play_music_api && currentSetting.need_use_play_music_api.some(model => dev.hardware.includes(model));
+            const isCompatibilityMode = (currentSetting.speakers && currentSetting.speakers[did] && currentSetting.speakers[did].compatibility_mode !== null)
+                ? !!currentSetting.speakers[did].compatibility_mode : !inNeedList;
+
+            html += `
+            <div class="device-item ${isSelected ? 'selected' : ''}" onclick="toggleDevice(this, '${did}')">
+                <img src="./static/devicespic/${info.image}" class="device-img" onerror="this.src='./static/devicespic/L05B.webp'">
+                <div class="device-body">
+                    <input type="text" class="device-name-input" value="${displayName}" 
+                        onclick="event.stopPropagation()" onblur="renameDevice('${did}', this.value)">
+                    <div class="device-meta">
+                        <span>${info.model} · ${dev.hardware}</span>
+                        <label class="compatibility-label" onclick="event.stopPropagation()">
+                            <input type="checkbox" class="compatibility-checkbox" data-did="${did}" ${isCompatibilityMode ? 'checked' : ''}>
+                            <span style="font-size: 11px; color: var(--text-secondary);">兼容模式</span>
+                        </label>
+                    </div>
+                </div>
+                <div class="device-checkbox">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${isSelected ? 'var(--accent)' : 'var(--text-muted)'}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="20 6 9 17 4 12"></polyline>
+                    </svg>
+                </div>
+            </div>`;
+        });
+        container.innerHTML = html;
+        document.getElementById('btn-save').disabled = false;
+
+        // 记录初始选中状态和设备名，用于变更检测
+        _initialSelectedDids = selectedList.filter(Boolean).sort().join(',');
+        _initialDeviceNames = {};
+        _initialCompatibilityModes = {};
+        devices.forEach(dev => {
+            const did = dev.miotDID;
+            _initialDeviceNames[did] = (currentSetting.speakers && currentSetting.speakers[did])
+                ? currentSetting.speakers[did].dlna_name : dev.name;
+            const inNeedList = currentSetting.need_use_play_music_api && currentSetting.need_use_play_music_api.some(model => dev.hardware.includes(model));
+            _initialCompatibilityModes[did] = (currentSetting.speakers && currentSetting.speakers[did] && currentSetting.speakers[did].compatibility_mode !== null)
+                ? !!currentSetting.speakers[did].compatibility_mode : !inNeedList;
+        });
+    }
+
+    function toggleDevice(el, did) {
+        el.classList.toggle('selected');
+        const svg = el.querySelector('.device-checkbox svg');
+        if (el.classList.contains('selected')) {
+            svg.setAttribute('stroke', 'var(--accent)');
+        } else {
+            svg.setAttribute('stroke', 'var(--text-muted)');
+        }
+    }
+
+    async function saveSelection() {
+        const btn = document.getElementById('btn-save');
+        const selected = Array.from(document.querySelectorAll('.device-item.selected'))
+            .map(item => item.querySelector('input').getAttribute('onblur').match(/'([^']+)'/)[1]);
+
+        // 检查是否有变更（选中列表 + 设备名称 + 兼容模式）
+        const currentDids = selected.sort().join(',');
+        let namesChanged = false;
+        if (_initialDeviceNames) {
+            document.querySelectorAll('.device-name-input').forEach(input => {
+                const did = input.getAttribute('onblur').match(/'([^']+)'/)[1];
+                if (_initialDeviceNames[did] !== undefined && input.value !== _initialDeviceNames[did]) {
+                    namesChanged = true;
+                }
+            });
+        }
+
+        let compatibilityChanged = false;
+        if (_initialCompatibilityModes) {
+            document.querySelectorAll('.compatibility-checkbox').forEach(chk => {
+                const did = chk.getAttribute('data-did');
+                if (_initialCompatibilityModes[did] !== undefined && chk.checked !== _initialCompatibilityModes[did]) {
+                    compatibilityChanged = true;
+                }
+            });
+        }
+
+        if (!namesChanged && !compatibilityChanged && _initialSelectedDids !== null && currentDids === _initialSelectedDids) {
+            showTip(document.getElementById('tip-save'), '没有变更的设置项', 'error');
+            return;
+        }
+
+        const speakersData = {};
+        document.querySelectorAll('.device-name-input').forEach(input => {
+            const did = input.getAttribute('onblur').match(/'([^']+)'/)[1];
+            const dlnaName = input.value;
+            const compatibilityCheckbox = document.querySelector(`.compatibility-checkbox[data-did="${did}"]`);
+            const compatibilityMode = compatibilityCheckbox ? compatibilityCheckbox.checked : false;
+            speakersData[did] = {
+                dlna_name: dlnaName,
+                compatibility_mode: compatibilityMode
+            };
+        });
+
+        showLoading(btn, true, '正在保存');
+        try {
+            await fetch('./api/setting', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    mi_did: selected.join(','),
+                    speakers: speakersData
+                }),
+            });
+            showLoading(btn, true, '正在同步');
+            setTimeout(() => location.reload(), 3000);
+        } catch (e) {
+            showLoading(btn, true, '正在同步');
+            setTimeout(() => location.reload(), 4000);
+        }
+    }
+
+    async function loginXiaomi() {
+        const btn = document.getElementById('btn-login');
+        const tip = document.getElementById('tip-account');
+        const uid = document.getElementById('input-userId').value.trim();
+        const token = document.getElementById('input-passToken').value.trim();
+
+        if (!uid || !token) {
+            showTip(tip, '请输入完整的信息', 'error');
+            return;
+        }
+
+        showLoading(btn, true, '正在保存');
+        try {
+            await fetch('./api/setting', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ cookie: `userId=${uid}; passToken=${token}` }),
+            });
+            showLoading(btn, true, '正在同步');
+            setTimeout(() => location.reload(), 3000);
+        } catch (e) {
+            showLoading(btn, true, '正在同步');
+            setTimeout(() => location.reload(), 4000);
+        }
+    }
+
+    async function saveExperimental() {
+        const btn = document.getElementById('btn-save-experimental');
+        const data = {
+            auto_resume_on_interrupt: document.getElementById('chk-auto-resume').checked,
+            resume_delay_seconds: parseInt(document.getElementById('input-resume-delay').value),
+            default_volume: parseInt(document.getElementById('input-default-volume').value),
+            follow_device_volume: document.getElementById('chk-follow-volume').checked,
+            auto_restart: document.getElementById('chk-auto-restart').checked,
+            dlna_port: parseInt(document.getElementById('input-dlna-port').value),
+            web_port: parseInt(document.getElementById('input-web-port').value),
+            airplay_mode: document.getElementById('input-airplay-mode').value,
+            airplay2_latency_offset: parseFloat(document.getElementById('input-airplay2-offset').value) || 0,
+        };
+
+        // 检查是否有变更
+        if (_initialFormValues) {
+            const changed = Object.keys(data).some(key => data[key] !== _initialFormValues[key]);
+            if (!changed) {
+                const tip = document.getElementById('tip-experimental');
+                showTip(tip, '没有变更的设置项', 'error');
+                return;
+            }
+        }
+
+        showLoading(btn, true, '正在保存');
+        try {
+            await fetch('./api/setting', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(data),
+            });
+            showLoading(btn, true, '正在同步');
+            setTimeout(() => location.reload(), 3000);
+        } catch (e) {
+            showLoading(btn, true, '正在同步');
+            setTimeout(() => location.reload(), 4000);
+        }
+    }
+
+    async function renameDevice(did, name) {
+        if (!name) return;
+        try {
+            await fetch(`./api/speakers/${did}/rename`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ dlna_name: name }),
+            });
+        } catch (e) { console.error('Rename failed:', e); }
+    }
+
+    async function fetchRenderers() {
+        try {
+            const resp = await fetch('./api/speakers');
+            const speakers = await resp.json();
+            renderRenderers(speakers);
+        } catch (e) { }
+    }
+
+    function renderRenderers(speakers) {
+        const container = document.getElementById('renderers-list');
+        if (!speakers.length) {
+            container.innerHTML = '<div style="text-align:center; padding:30px; color:var(--text-muted); font-size:14px;">暂无媒体</div>';
+            return;
+        }
+
+        const stateMap = {
+            'NO_MEDIA_PRESENT': '空闲',
+            'STOPPED': '已停止',
+            'PLAYING': '播放中',
+            'PAUSED_PLAYBACK': '已暂停',
+            'TRANSITIONING': '加载中'
+        };
+
+        let html = '';
+        speakers.forEach(s => {
+            const isPlaying = s.airplay_active || s.transport_state === 'PLAYING';
+            // 只有在非空闲（有媒体、播放中、暂停等）时才显示标签
+            const showBadge = s.airplay_active || (s.current_uri && s.transport_state !== 'NO_MEDIA_PRESENT');
+
+            const info = getDeviceInfo(s.hardware);
+            let source = s.airplay_active ? (s.airplay_client || '苹果设备') : formatSource(s.current_uri);
+
+            html += `
+            <div class="speaker-item">
+                <div class="speaker-info">
+                    <div class="speaker-header">
+                        <span class="speaker-name">${s.dlna_name}</span>
+                        ${showBadge ? `<span class="badge ${s.airplay_active ? 'badge-airplay' : 'badge-dlna'}">${s.airplay_active ? 'AirPlay' : 'DLNA'}</span>` : ''}
+                    </div>
+                    <div class="speaker-meta">${info.model} · ${source ? '来自 ' + source : '暂无媒体'}</div>
+                </div>
+                <div class="speaker-status ${isPlaying ? 'playing' : ''}">
+                    ${isPlaying ? '正在播放' : (stateMap[s.transport_state] || '待机')}
+                </div>
+            </div>`;
+        });
+        container.innerHTML = html;
+    }
+
+    function formatSource(uri) {
+        if (!uri) return '';
+        try {
+            const host = new URL(uri).hostname;
+            if (host.includes('qq.com')) return 'QQ音乐';
+            if (host.includes('music.126.net') || host.includes('163.com')) return '网易云音乐';
+            if (host.includes('kugou.com')) return '酷狗音乐';
+            return host;
+        } catch { return '外部音频'; }
+    }
+
+    // 扫码登录：拿二维码 → 长轮询（每次最多约 35 秒）直到确认 / 过期
+    let _qrSid = null;
+    async function startQrLogin() {
+        const box = document.getElementById('qr-box');
+        const status = document.getElementById('qr-status');
+        _qrSid = null;
+        box.innerHTML = '<div class="loading-spinner"></div>';
+        status.textContent = '正在获取二维码...';
+        try {
+            const resp = await fetch('./api/qr/start', { method: 'POST' });
+            const data = await resp.json();
+            if (!data.ok) throw new Error(data.error || '获取二维码失败');
+            _qrSid = data.sid;
+            box.innerHTML = '';
+            const img = document.createElement('img');
+            img.alt = '小米登录二维码';
+            img.src = data.image + '&t=' + Date.now();
+            box.appendChild(img);
+            status.textContent = '打开米家 App 扫一扫，在手机上确认';
+            pollQrLogin(data.sid);
+        } catch (e) {
+            qrRetry(e.message || '获取二维码失败');
+        }
+    }
+
+    function qrRetry(msg) {
+        const box = document.getElementById('qr-box');
+        box.innerHTML = '<button class="btn btn-primary" onclick="startQrLogin()">重新获取</button>';
+        document.getElementById('qr-status').textContent = msg;
+    }
+
+    async function pollQrLogin(sid) {
+        const status = document.getElementById('qr-status');
+        while (_qrSid === sid && document.getElementById('modal-account').classList.contains('active')) {
+            let data;
+            try {
+                const resp = await fetch('./api/qr/poll', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sid }),
+                });
+                data = await resp.json();
+            } catch (e) {
+                await new Promise(r => setTimeout(r, 2000));
+                continue;
+            }
+            if (_qrSid !== sid) return;
+            if (data.state === 'confirmed') {
+                status.textContent = '登录成功，正在重启服务...';
+                setTimeout(() => location.reload(), 6000);
+                return;
+            }
+            if (data.state === 'expired' || data.state === 'failed') {
+                _qrSid = null;
+                qrRetry((data.message || '二维码已失效') + '，请重新获取');
+                return;
+            }
+            status.textContent = data.message || '等待扫码';
+        }
+    }
+
+    // UI Utils
+    function openAccountModal() { document.getElementById('modal-account').classList.add('active'); }
+    function closeAccountModal() {
+        _qrSid = null;
+        document.getElementById('modal-account').classList.remove('active');
+    }
+
+    function showTip(el, msg, type, duration = 5000) {
+        el.textContent = msg;
+        el.className = `tip active tip-${type}`;
+        if (duration) setTimeout(() => el.classList.remove('active'), duration);
+    }
+
+    function showLoading(btn, loading, text) {
+        if (loading) {
+            btn.disabled = true;
+            btn.dataset.original = btn.innerHTML;
+            btn.innerHTML = `<div class="loading-spinner"></div> <span>${text}...</span>`;
+        } else {
+            btn.disabled = false;
+            btn.innerHTML = btn.dataset.original || text;
+        }
+    }

@@ -13,6 +13,7 @@ from miair.dlna.renderer import DLNARenderer
 from miair.dlna.audio_seek import AudioSeekMixin
 from miair.dlna.media_proxy import MediaProxyMixin
 from miair.dlna.speaker_sync import SpeakerSyncMixin
+from miair.dlna.transcode import TranscodeMixin
 from miair.dlna.upnp_handlers import UpnpHandlersMixin
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("miair")
 
 
-class DeviceServer(MediaProxyMixin, AudioSeekMixin, UpnpHandlersMixin, SpeakerSyncMixin):
+class DeviceServer(MediaProxyMixin, TranscodeMixin, AudioSeekMixin, UpnpHandlersMixin, SpeakerSyncMixin):
     """DLNA HTTP 服务器"""
 
     def __init__(self, hostname: str, dlna_port: int, config: "Config | None" = None):

@@ -1,5 +1,6 @@
 """Web 管理界面 API"""
 
+import hashlib
 import logging
 import os
 import sys
@@ -202,18 +203,40 @@ def _restart_process():
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
+_STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+_index_cache: tuple[float, str] | None = None
+
+
+def _render_index() -> str | None:
+    """index.html 里的 __ASSET_VER__ 换成 app.css + app.js 内容的哈希；文件没改就用缓存"""
+    global _index_cache
+    paths = [os.path.join(_STATIC_DIR, n) for n in ("index.html", "app.css", "app.js")]
+    try:
+        stamp = max(os.path.getmtime(p) for p in paths)
+    except OSError:
+        return None
+    if _index_cache and _index_cache[0] == stamp:
+        return _index_cache[1]
+    h = hashlib.sha1()
+    for p in paths[1:]:
+        with open(p, "rb") as f:
+            h.update(f.read())
+    with open(paths[0], encoding="utf-8") as f:
+        html = f.read().replace("__ASSET_VER__", h.hexdigest()[:10])
+    _index_cache = (stamp, html)
+    return html
+
+
 def create_web_app(config: Config, app_instance) -> web.Application:
     """创建 Web 管理应用"""
     web_app = web.Application()
 
     async def handle_index(request):
-        """主页"""
-        import os
-        static_dir = os.path.join(os.path.dirname(__file__), "static")
-        index_path = os.path.join(static_dir, "index.html")
-        if os.path.exists(index_path):
-            return web.FileResponse(index_path)
-        return web.Response(text="MiAir Web UI", content_type="text/html")
+        """主页：CSS / JS 地址带上内容版本号，换了镜像浏览器就会重新拉，不用旧缓存"""
+        html = _render_index()
+        if html is None:
+            return web.Response(text="MiAir Web UI", content_type="text/html")
+        return web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-cache"})
 
     async def handle_get_setting(request):
         """获取当前设置和设备列表 (类似 xiaomusic /getsetting)"""
