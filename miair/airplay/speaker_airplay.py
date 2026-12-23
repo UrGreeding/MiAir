@@ -10,7 +10,8 @@ import time
 
 from zeroconf import Zeroconf, IPVersion
 
-from miair.airplay.server import AirPlayServer, _alloc_port_slot
+from miair.airplay.ports import alloc_port_slot
+from miair.airplay.server import AirPlayServer
 from miair.airplay.shairport import ShairportAirPlayServer, shairport_available
 from miair.speaker import SpeakerController
 
@@ -61,7 +62,7 @@ class SpeakerAirPlay:
                 hw = self.speaker.hardware or ""
                 self.airplay_server = ShairportAirPlayServer(
                     self.hostname, self.device_name,
-                    port=_alloc_port_slot(self.device_name) or 0,
+                    port=alloc_port_slot(self.device_name) or 0,
                     latency_offset=offset,
                     model=f"Xiaomi {hw}" if hw else "",
                 )

@@ -19,6 +19,7 @@ import aiohttp  # noqa: E402
 
 from miair.airplay import shairport as sp  # noqa: E402
 from miair.airplay import server as srvmod  # noqa: E402
+from miair.airplay import ports  # noqa: E402
 
 
 FAKE_SHAIRPORT = r'''
@@ -219,21 +220,21 @@ def test_nqptp_running_by_process():
 
 
 def test_port_slot_stable_per_name():
-    old_base, old_slots = srvmod._PORT_BASE, dict(srvmod._slots)
+    old_base, old_slots = ports._PORT_BASE, dict(ports._slots)
     try:
-        srvmod._PORT_BASE = 5010
-        srvmod._slots.clear()
-        a = srvmod._alloc_port_slot("音箱A")
-        b = srvmod._alloc_port_slot("音箱B")
+        ports._PORT_BASE = 5010
+        ports._slots.clear()
+        a = ports.alloc_port_slot("音箱A")
+        b = ports.alloc_port_slot("音箱B")
         assert (a, b) == (5010, 5020)
         # 重启服务（restart_for_speakers）再要一次：还是原来的端口
-        assert srvmod._alloc_port_slot("音箱A") == 5010
-        assert srvmod._alloc_port_slot("音箱B") == 5020
-        assert srvmod._alloc_port_slot("音箱C") == 5030
+        assert ports.alloc_port_slot("音箱A") == 5010
+        assert ports.alloc_port_slot("音箱B") == 5020
+        assert ports.alloc_port_slot("音箱C") == 5030
     finally:
-        srvmod._PORT_BASE = old_base
-        srvmod._slots.clear()
-        srvmod._slots.update(old_slots)
+        ports._PORT_BASE = old_base
+        ports._slots.clear()
+        ports._slots.update(old_slots)
 
 
 def test_resolve_mode_and_config_clamp():

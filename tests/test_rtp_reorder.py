@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from miair.airplay.server import JitterBuffer, RtpReorderer  # noqa: E402
+from miair.airplay.rtp import JitterBuffer, RtpReorderer  # noqa: E402
 
 SILENCE = b"\x00" * 8
 
