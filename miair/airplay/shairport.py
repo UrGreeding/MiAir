@@ -569,31 +569,48 @@ class ShairportAirPlayServer:
                 log.error(f"on_play_stop error: {e}")
 
 
+def _avahi_alive() -> bool:
+    try:
+        return subprocess.run(["avahi-daemon", "--check"], capture_output=True, timeout=3).returncode == 0
+    except Exception:
+        return False
+
+
 def _restart_avahi() -> bool:
-    """重启容器里的 avahi-daemon（和 docker/entrypoint.sh 一样的起法）；不在容器里 / 没权限就返回 False"""
+    """重启容器里的 avahi-daemon（和 docker/entrypoint.sh 一样的起法）；不在容器里 / 没权限就返回 False。
+
+    不用 `avahi-daemon -k`：.10 上实测它会卡住不返回（进程其实已经退了），
+    卡住就走不到重新启动这一步，广播反而没了。直接按 pid 发 SIGTERM，不管结束得顺不顺都接着启动。
+    """
     if not shutil.which("avahi-daemon") or not os.path.exists("/.dockerenv"):
         return False
+    import signal
     try:
-        subprocess.run(["avahi-daemon", "-k"], timeout=5, capture_output=True)
-        for _ in range(20):
-            if subprocess.run(["avahi-daemon", "--check"], capture_output=True).returncode != 0:
-                break
-            time.sleep(0.25)
-        for f in ("/run/avahi-daemon/pid", "/run/avahi-daemon/socket"):
-            try:
-                os.unlink(f)
-            except OSError:
-                pass
+        with open("/run/avahi-daemon/pid") as f:
+            os.kill(int(f.read().strip()), signal.SIGTERM)
+    except Exception:
+        pass
+    for _ in range(20):
+        if not _avahi_alive():
+            break
+        time.sleep(0.25)
+    for f in ("/run/avahi-daemon/pid", "/run/avahi-daemon/socket"):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    try:
         with open("/tmp/avahi.log", "ab") as logf:
             subprocess.Popen(["avahi-daemon", "--no-chroot", "--no-drop-root"],
                              stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
                              start_new_session=True)
-        for _ in range(20):
-            if subprocess.run(["avahi-daemon", "--check"], capture_output=True).returncode == 0:
-                return True
-            time.sleep(0.25)
     except Exception as e:
-        log.warning(f"重启 avahi-daemon 出错: {e}")
+        log.warning(f"启动 avahi-daemon 出错: {e}")
+        return False
+    for _ in range(20):
+        if _avahi_alive():
+            return True
+        time.sleep(0.25)
     return False
 
 
