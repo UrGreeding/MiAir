@@ -19,6 +19,9 @@
   重排 / 节奏 / 对时在 `rtp.py`、端口在 `ports.py`；`dlna/device_server.py` 拆成 `media_proxy.py`、`transcode.py`、`audio_seek.py`、
   `upnp_handlers.py`、`speaker_sync.py`（都是 mixin，方法原样搬）；网页拆成 `index.html` / `app.css` / `app.js`。删掉了加载不到的旧模块。
 - 性能：`tests/perf_e2e.sh` + `tests/e2e_airplay.py --puller proc --sample` 量服务端 CPU；编译缓存写在配置目录 `.pycache`。
+- **网页登录**：环境变量 `MIAIR_ADMIN_USER`（默认 admin）/ `MIAIR_ADMIN_PASSWORD` 设了密码就要先登录，连错 5 次锁 2 分钟，改密码后旧登录失效；不设密码和以前一样不用登录。
+- **AirPlay 2 提前量**限制在 -0.5～0 秒：B 站等视频 App 只比画面提前约 0.7 秒发声音，提前更多会被整块扔掉、完全没声音。
+- 开了“跟随设备当前音量”时，开始播放 / 切歌头 3 秒 iPhone 发来的音量（它记着的旧值）不用，音箱保持原来的音量。
 - Docker 部署不支持网页里的在线更新（会拿上游源码覆盖），换新镜像即可。
 
 ## 快速开始

@@ -13,7 +13,8 @@ from aiohttp import web
 
 import asyncio
 
-from miair.config import Config
+from miair.config import Config, clamp_airplay2_offset
+from miair.web.login import WebLogin
 from miair.const import VERSION
 
 
@@ -227,9 +228,11 @@ def _render_index() -> str | None:
     return html
 
 
-def create_web_app(config: Config, app_instance) -> web.Application:
+def create_web_app(config: Config, app_instance, login: WebLogin | None = None) -> web.Application:
     """创建 Web 管理应用"""
     web_app = web.Application()
+    login = login or WebLogin(config.conf_path)
+    login.setup(web_app)
 
     async def handle_index(request):
         """主页：CSS / JS 地址带上内容版本号，换了镜像浏览器就会重新拉，不用旧缓存"""
@@ -264,6 +267,7 @@ def create_web_app(config: Config, app_instance) -> web.Application:
             "airplay2_latency_offset": config.airplay2_latency_offset,
             "airplay2_available": _airplay2_available(),
             "in_docker": _is_docker(),
+            "login_enabled": login.enabled,
         }
 
         # 返回已配置的 speakers 信息
@@ -330,10 +334,7 @@ def create_web_app(config: Config, app_instance) -> web.Application:
         if data.get("airplay_mode") in ("auto", "ap2", "ap1"):
             config.airplay_mode = data["airplay_mode"]
         if "airplay2_latency_offset" in data:
-            try:
-                config.airplay2_latency_offset = max(-1.6, min(2.0, float(data["airplay2_latency_offset"])))
-            except (TypeError, ValueError):
-                pass
+            config.airplay2_latency_offset = clamp_airplay2_offset(data["airplay2_latency_offset"])
 
         # 更新 speaker 名称和兼容模式
         if "speakers" in data:

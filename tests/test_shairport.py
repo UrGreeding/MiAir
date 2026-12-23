@@ -67,18 +67,18 @@ def _write_fake(tmp: str) -> str:
 
 def test_build_config():
     conf = sp.build_config(name='小爱音箱"Play', device_id="AA:BB:CC:DD:EE:01", port=5010,
-                           udp_port_base=5012, metadata_pipe="/tmp/x.meta", latency_offset=-1.5)
+                           udp_port_base=5012, metadata_pipe="/tmp/x.meta", latency_offset=-0.4)
     assert 'name = "小爱音箱\\"Play";' in conf
     assert 'output_backend = "stdout";' in conf
     assert "port = 5010;" in conf and "udp_port_base = 5012;" in conf
     assert "airplay_device_id = 0xAABBCCDDEE01L;" in conf
     assert 'ignore_volume_control = "yes";' in conf          # 不做软件音量（底噪）
-    assert "audio_backend_latency_offset_in_seconds = -1.500;" in conf
+    assert "audio_backend_latency_offset_in_seconds = -0.400;" in conf
     assert "audio_backend_buffer_desired_length_in_seconds = 0.2;" in conf
     # 超出 shairport 能接受的范围（.10 上 -3 被它直接当 0）就夹到边上
     conf3 = sp.build_config(name="x", device_id="AA:BB:CC:DD:EE:01", port=1, udp_port_base=3,
                             metadata_pipe="/tmp/x", latency_offset=-3)
-    assert "audio_backend_latency_offset_in_seconds = -1.600;" in conf3
+    assert "audio_backend_latency_offset_in_seconds = -0.500;" in conf3
     assert "output_rate = 44100;" in conf and 'output_format = "S16_LE";' in conf
     assert 'pipe_name = "/tmp/x.meta";' in conf
     assert "socket_address" not in conf          # 5.x 不走 UDP
@@ -260,11 +260,11 @@ def test_resolve_mode_and_config_clamp():
 
     with tempfile.TemporaryDirectory() as d:
         c = Config(conf_path=d, airplay_mode="bogus", airplay2_latency_offset=-99)
-        assert c.airplay_mode == "auto" and c.airplay2_latency_offset == -1.6
-        c.airplay2_latency_offset = -1.2
+        assert c.airplay_mode == "auto" and c.airplay2_latency_offset == -0.5
+        c.airplay2_latency_offset = -0.3
         c.save()
         c2 = Config.load(d)
-        assert c2.airplay2_latency_offset == -1.2 and c2.airplay_mode == "auto"
+        assert c2.airplay2_latency_offset == -0.3 and c2.airplay_mode == "auto"
 
 
 def test_fake_shairport_end_to_end():
@@ -389,3 +389,26 @@ def test_quiet_stderr_still_logged():
     finally:
         sp.log.removeHandler(h)
     assert seen == ["[shairport] warning: something"], seen
+
+
+def test_offset_range_for_video_apps():
+    """B 站缓冲模式只提前约 0.7 秒发声音：-1.6 全被扔掉；超出 -0.5～0 的都夹回来"""
+    from miair.config import clamp_airplay2_offset
+    assert clamp_airplay2_offset(-1.6) == -0.5
+    assert clamp_airplay2_offset(1.0) == 0.0
+    assert clamp_airplay2_offset("x") == 0.0
+    assert sp.clamp_offset(-1.6) == -0.5 and sp.clamp_offset(0.5) == 0.0
+
+
+def test_pbeg_records_begin_time():
+    s = sp.ShairportAirPlayServer.__new__(sp.ShairportAirPlayServer)
+    s.last_begin_at = 0.0
+    s._meta_seen = False
+    s._pending_end = None
+    s._playing = True
+    s.on_volume_change = None
+    s.device_name = "x"
+    import threading
+    s._lock = threading.Lock()
+    s.handle_metadata("ssnc", "pbeg", b"")
+    assert time.time() - s.last_begin_at < 1

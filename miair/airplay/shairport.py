@@ -61,7 +61,10 @@ END_GRACE_SEC = 2.0
 # 实测 QQ 音乐走 AirPlay 2 的流延迟只有 2 秒；输出缓冲设 0.2 秒，再留点余量 → 最多提前 1.6 秒。
 # 超了 shairport 会直接把提前量当 0（.10 上 -3 秒就是这样被忽略的）。
 BACKEND_BUFFER_SEC = 0.2
-MIN_OFFSET, MAX_OFFSET = -1.6, 2.0
+# B 站这类视频 App 走缓冲模式，只比播放时间提前约 0.7 秒把声音发过来；提前量再往前，
+# 每块到的时候都已经“过时”，被 shairport 整块扔掉，一点声音都没有（2026-12-23 实测 -1.6 全扔、-0.5 能放）。
+# 正数是往后推，只会让声音更晚，也不让设。
+MIN_OFFSET, MAX_OFFSET = -0.5, 0.0
 
 # 有声 / 静音判断：每秒看一次峰值
 SILENT_PEAK = 64
@@ -238,6 +241,7 @@ class ShairportAirPlayServer:
         self.on_play_stop: Callable | None = None
         self.on_volume_change: Callable[[float], None] | None = None
         self._last_volume_db: float = -15.0
+        self.last_begin_at = 0.0      # 最近一次 pbeg（新开始或切歌）的时间，音量那边用
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._proc: subprocess.Popen | None = None
@@ -550,6 +554,8 @@ class ShairportAirPlayServer:
             log.info(f"AirPlay 2 元数据: {code}")
         if code == "snam":
             self.client_name = payload.decode("utf-8", "replace")
+        if code == "pbeg":
+            self.last_begin_at = time.time()
         if code in ("pbeg", "prsm", "pres"):
             if self._pending_end is not None:
                 # pend 后马上又开始：是切歌，音箱接着拉同一条流，不停也不重推

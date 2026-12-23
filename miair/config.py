@@ -14,6 +14,17 @@ from dataclasses import asdict, dataclass, field
 
 log = logging.getLogger("miair")
 
+# AirPlay 2 声音提前量的范围，和 airplay/shairport.py 的 MIN_OFFSET / MAX_OFFSET 一致（原因写在那边）
+AIRPLAY2_OFFSET_MIN, AIRPLAY2_OFFSET_MAX = -0.5, 0.0
+
+
+def clamp_airplay2_offset(v) -> float:
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(AIRPLAY2_OFFSET_MIN, min(AIRPLAY2_OFFSET_MAX, v))
+
 
 @dataclass
 class Speaker:
@@ -112,10 +123,7 @@ class Config:
         self.resume_delay_seconds = max(1, min(15, self.resume_delay_seconds))
         if self.airplay_mode not in ("auto", "ap2", "ap1"):
             self.airplay_mode = "auto"
-        try:
-            self.airplay2_latency_offset = max(-1.6, min(2.0, float(self.airplay2_latency_offset)))
-        except (TypeError, ValueError):
-            self.airplay2_latency_offset = 0.0
+        self.airplay2_latency_offset = clamp_airplay2_offset(self.airplay2_latency_offset)
         if not self.account:
             self.account = os.getenv("MI_USER", "")
         if not self.password:

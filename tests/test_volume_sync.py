@@ -100,3 +100,38 @@ def test_failed_volume_retried():
             sa.VOLUME_RETRY_WAIT = old
         return ctrl.sent
     assert asyncio.run(run()) == [40, 40], "设音量失败（101）后没有重试"
+
+
+class FakeServer:
+    def __init__(self, began_ago):
+        import time as _t
+        self.last_begin_at = _t.time() - began_ago
+
+
+class FollowCfg(Cfg):
+    follow_device_volume = True
+
+
+def _run_with(cfg, began_ago, pcts, wait=0.4):
+    async def run():
+        ctrl = FakeController()
+        s = sa.SpeakerAirPlay("127.0.0.1", ctrl, config=cfg())
+        s._loop = asyncio.get_running_loop()
+        s.airplay_server = FakeServer(began_ago)
+        await asyncio.to_thread(_drag, s, pcts)
+        await asyncio.sleep(wait)
+        return ctrl.sent
+    return asyncio.run(run())
+
+
+def test_start_volume_ignored_when_following_device():
+    """23:16 实测：开始播放时 iPhone 发来它记着的 19%，把音箱从 44 拉到 19"""
+    assert _run_with(FollowCfg, 0.5, [19]) == []
+
+
+def test_drag_after_start_still_sent_when_following_device():
+    assert _run_with(FollowCfg, 10, [44]) == [44]
+
+
+def test_start_volume_sent_when_not_following():
+    assert _run_with(Cfg, 0.5, [19]) == [19]

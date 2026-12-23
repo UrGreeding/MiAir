@@ -32,6 +32,9 @@
                         </svg>
                         管理账号
                     </button>
+                    <button class="btn btn-secondary" id="btn-logout" style="display:none" onclick="logout()">
+                        退出
+                    </button>
                 </div>
             </div>
             <div class="tagline">为小爱音箱添加 DLNA / AirPlay 投送支持</div>
@@ -160,8 +163,8 @@
                     </div>
                     <div class="form-group">
                         <label class="form-label">AirPlay 2 声音提前量（秒）</label>
-                        <input type="number" class="form-input" id="input-airplay2-offset" step="0.1" min="-1.6" max="2" value="0">
-                        <div class="toggle-desc" style="margin-top: 6px;">看视频时声音比画面晚就往负数调（最多 -1.6，再多 AirPlay 2 放不了），音箱会提前这么多出声；只对 AirPlay 2 有效</div>
+                        <input type="number" class="form-input" id="input-airplay2-offset" step="0.1" min="-0.5" max="0" value="0">
+                        <div class="toggle-desc" style="margin-top: 6px;">看视频时声音比画面晚就往负数调，音箱会提前这么多出声，范围 -0.5 到 0。不能再往前：B 站等视频 App 只比画面提前约 0.7 秒把声音发过来，设得更大会完全没声音。听歌不受影响；只对 AirPlay 2 有效</div>
                     </div>
                 </div>
 

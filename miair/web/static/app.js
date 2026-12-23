@@ -8,6 +8,22 @@
 
     document.addEventListener('DOMContentLoaded', init);
 
+    // 开了网页登录：登录过期（换了密码 / Cookie 没了）时接口回 401，回登录页
+    const _fetch = window.fetch.bind(window);
+    window.fetch = async function (...args) {
+        const resp = await _fetch(...args);
+        if (resp.status === 401 && !location.pathname.endsWith('/login')) {
+            location.href = './login';
+        }
+        return resp;
+    };
+
+    async function logout() {
+        try { await _fetch('./api/logout', { method: 'POST' }); } catch (e) { /* 照样回登录页 */ }
+        location.href = './login';
+    }
+    window.logout = logout;
+
     async function init() {
         await fetchSetting(true);
         let devicesLoaded = currentSetting.renderers_count > 0;
@@ -27,6 +43,8 @@
             const resp = await fetch(url);
             const data = await resp.json();
             currentSetting = data;
+            const btnLogout = document.getElementById('btn-logout');
+            if (btnLogout) btnLogout.style.display = data.login_enabled ? '' : 'none';
 
             updateStatusBar(data);
 

@@ -23,6 +23,9 @@ PLAY_RETRY_WAIT = 1.5
 # 控制中心拖音量条一秒能发来十来次：同一时间只发一个设音量请求，没发完时来的只留最新的，
 # 两次之间至少隔 VOLUME_MIN_GAP 秒；失败（101 远程控制超时）且没有更新的音量时再试一次
 VOLUME_MIN_GAP = 0.3
+# 开了“跟随设备当前音量”时，开始播放 / 切歌后这么久内 iPhone 发来的音量不管：
+# 那是 iPhone 记着的上次 AirPlay 音量，不是你刚调的；照着设会把音箱从 44 拉到 19（2026-12-23 23:16 实测）
+START_VOLUME_IGNORE_SEC = 3.0
 VOLUME_RETRY_WAIT = 1.0
 
 
@@ -322,9 +325,18 @@ class SpeakerAirPlay:
             if volume == 0 and vol_db > -144:
                 volume = 1
 
+        if self._ignore_start_volume():
+            log.info(f"AirPlay 刚开始播放，跟随音箱当前音量，不用 iPhone 记着的 {volume}%")
+            return
         log.info(f"AirPlay 音量同步到 {self.device_name}: {vol_db} dB -> {volume}%")
         if self._loop and self._loop.is_running():
             self._loop.call_soon_threadsafe(self._queue_volume, volume)
+
+    def _ignore_start_volume(self) -> bool:
+        if not (self.config and getattr(self.config, "follow_device_volume", False)):
+            return False
+        began = getattr(self.airplay_server, "last_begin_at", 0.0) or 0.0
+        return began > 0 and time.time() - began < START_VOLUME_IGNORE_SEC
 
     def _queue_volume(self, volume: int):
         """（事件循环里）记下最新音量；没有在发的就开始发"""
