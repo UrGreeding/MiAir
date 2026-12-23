@@ -15,6 +15,10 @@
 - 可选固定端口：环境变量 `MIAIR_AIRPLAY_PORT_BASE`（如 5010，第 i 台音箱用 base+10i 起的几个端口）。
 - 排查用：环境变量 `MIAIR_SHAIRPORT_VERBOSITY`（0–3，默认 0）打开 shairport-sync 自己的日志，2 能看到冲掉旧数据、暂停 / 继续、缺包补静音。
 - 暂停后继续（`pres`）会重新开始播放；因为 30 秒没声音结束的会话，再有声音会自动接上（`pend` 之后的不算）。
+- 代码结构（2026-12 整理）：`airplay/server.py` 只留启动 / 停止，RTSP 指令在 `rtsp_handler.py`、收包解码在 `rtp_receiver.py`、
+  重排 / 节奏 / 对时在 `rtp.py`、端口在 `ports.py`；`dlna/device_server.py` 拆成 `media_proxy.py`、`transcode.py`、`audio_seek.py`、
+  `upnp_handlers.py`、`speaker_sync.py`（都是 mixin，方法原样搬）；网页拆成 `index.html` / `app.css` / `app.js`。删掉了加载不到的旧模块。
+- 性能：`tests/perf_e2e.sh` + `tests/e2e_airplay.py --puller proc --sample` 量服务端 CPU；编译缓存写在配置目录 `.pycache`。
 - Docker 部署不支持网页里的在线更新（会拿上游源码覆盖），换新镜像即可。
 
 ## 快速开始
