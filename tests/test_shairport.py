@@ -333,3 +333,59 @@ async def _run_fake(tmp: str):
     assert worst < 44100 * 0.002, worst
     # 是 440Hz 的正弦：相邻采样差不会太大（没有被截断拼接）
     assert max(abs(seg[i + 1] - seg[i]) for i in range(len(seg) - 1)) < 8000 * 2 * math.pi * 440 / 44100 * 1.5
+
+
+class _FakeProc:
+    def __init__(self, data: bytes):
+        import io as _io
+        self.stderr = _io.BytesIO(data)
+
+
+def _bare_service(verbosity):
+    s = sp.ShairportAirPlayServer.__new__(sp.ShairportAirPlayServer)
+    s._verbosity = verbosity
+    return s
+
+
+def test_verbose_stderr_goes_to_file_not_log():
+    """详细日志（>=2）整块写文件，不逐行进 Python 日志（22:43 一分钟两万行把 CPU 吃满）"""
+    import logging
+    seen = []
+    h = logging.Handler(); h.emit = lambda r: seen.append(r.getMessage())
+    sp.log.addHandler(h)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sps.log")
+            old = sp.DEBUG_LOG_PATH
+            sp.DEBUG_LOG_PATH = path
+            try:
+                lines = b"".join(b"line %d lead time -1.1\n" % i for i in range(2000))
+                _bare_service(3)._stderr_loop(_FakeProc(lines))
+            finally:
+                sp.DEBUG_LOG_PATH = old
+            assert open(path, "rb").read() == lines
+        assert not [m for m in seen if m.startswith("[shairport]")], seen[:3]
+    finally:
+        sp.log.removeHandler(h)
+
+
+def test_verbose_stderr_file_capped():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "sps.log")
+        import io as _io
+        data = b"x" * 1000 + b"\n"
+        reader = _io.BufferedReader(_io.BytesIO(data * 50), 1024)
+        _bare_service(3)._stderr_to_file(reader, path=path, max_bytes=4096)
+        assert 0 < os.path.getsize(path) <= 4096
+
+
+def test_quiet_stderr_still_logged():
+    import logging
+    seen = []
+    h = logging.Handler(); h.emit = lambda r: seen.append(r.getMessage())
+    sp.log.addHandler(h)
+    try:
+        _bare_service(0)._stderr_loop(_FakeProc(b"warning: something\n\n"))
+    finally:
+        sp.log.removeHandler(h)
+    assert seen == ["[shairport] warning: something"], seen

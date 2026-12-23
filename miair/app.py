@@ -272,6 +272,8 @@ class MiAir:
         """配置日志"""
         logger = logging.getLogger("miair")
         logger.setLevel(logging.DEBUG if self.config.verbose else logging.INFO)
+        # airplay/utils.py 给根日志也挂了控制台输出；不断开的话每行打两遍（带 "[miair]:" 那份）
+        logger.propagate = False
 
         # 抑制 asyncio / aiohttp 内部的连接断开噪音日志
         logging.getLogger("asyncio").setLevel(logging.CRITICAL)

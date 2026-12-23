@@ -73,6 +73,12 @@ MDNS_RETRY_SEC = 10.0
 MDNS_CHECK_EVERY_SEC = 300.0
 MDNS_QUERY_TIMEOUT_MS = 3000
 
+# shairport 详细日志（log_verbosity >= 2）一分钟两万多行；走 Python 日志 + docker 日志
+# 会把 .10 的 CPU 吃满，shairport 写 stderr 被堵住，播放跟着卡（2026-12-23 22:43 实测）。
+# 详细时原样写进单独的文件，超过上限清空重写。
+DEBUG_LOG_PATH = os.getenv("MIAIR_SHAIRPORT_DEBUG_LOG", "/tmp/shairport-debug.log")
+DEBUG_LOG_MAX_BYTES = 64 * 1024 * 1024
+
 
 def shairport_available() -> bool:
     """镜像里带了 AirPlay 2 版 shairport-sync 才能用"""
@@ -303,12 +309,13 @@ class ShairportAirPlayServer:
         return os.path.join(self._conf_dir, f"miair-sps-{self.device_id.replace(':', '')}.conf")
 
     def _spawn(self):
+        self._verbosity = _clamp_verbosity(os.environ.get("MIAIR_SHAIRPORT_VERBOSITY", 0))
         conf = build_config(
             name=self.device_name, device_id=self.device_id, port=self.rtsp_port,
             udp_port_base=(self.rtsp_port + 2) if self.rtsp_port else 6001,
             metadata_pipe=self._meta_pipe,
             latency_offset=self.latency_offset,
-            verbosity=os.environ.get("MIAIR_SHAIRPORT_VERBOSITY", 0),
+            verbosity=self._verbosity,
         )
         path = self._conf_path()
         with open(path, "w", encoding="utf-8") as f:
@@ -433,10 +440,43 @@ class ShairportAirPlayServer:
 
     def _stderr_loop(self, proc: subprocess.Popen):
         # 管道是无缓冲打开的，readline 会一个字节一次系统调用；包一层缓冲
-        for raw in iter(io.BufferedReader(proc.stderr, 8192).readline, b""):
+        reader = io.BufferedReader(proc.stderr, 8192)
+        if getattr(self, "_verbosity", 0) >= 2:
+            self._stderr_to_file(reader)
+            return
+        for raw in iter(reader.readline, b""):
             line = raw.decode("utf-8", "replace").rstrip()
             if line:
                 log.info(f"[shairport] {line}")
+
+    def _stderr_to_file(self, reader, path: str | None = None,
+                        max_bytes: int | None = None):
+        """详细日志原样整块写文件，不逐行过 Python 日志；超过上限清空重写。"""
+        path = path or DEBUG_LOG_PATH
+        max_bytes = max_bytes or DEBUG_LOG_MAX_BYTES
+        log.info(f"shairport 详细日志写到 {path}（上限 {max_bytes // 1024 // 1024}MB）")
+        try:
+            f = open(path, "ab")
+        except OSError as e:
+            log.warning(f"打不开 {path}: {e}，详细日志丢弃")
+            f = None
+        try:
+            while True:
+                chunk = reader.read1(65536)
+                if not chunk:
+                    break
+                if f is None:
+                    continue
+                if len(chunk) > max_bytes:
+                    chunk = chunk[-max_bytes:]
+                if f.tell() + len(chunk) > max_bytes:
+                    f.seek(0)
+                    f.truncate()
+                f.write(chunk)
+                f.flush()
+        finally:
+            if f:
+                f.close()
 
     def _pcm_loop(self, proc: subprocess.Popen):
         """stdout 是按播放节奏吐出来的 PCM，直接交给音箱的直播流。
