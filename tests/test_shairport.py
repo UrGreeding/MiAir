@@ -131,6 +131,57 @@ def test_handle_metadata_begin_end_volume():
     assert "/airplay/stream.wav" in events[1][1]
 
 
+def _tone(ms: int = 100, amp: int = 8000) -> bytes:
+    n = 44100 * ms // 1000
+    return b"".join(struct.pack("<hh", v, v) for v in
+                    (int(amp * math.sin(2 * math.pi * 440 * i / 44100)) for i in range(n)))
+
+
+def test_pause_resume_after_idle_stop():
+    """暂停超过 30 秒：shairport 不出数据，会话被当成没声音结束；再按继续（pres）要重新开始。
+    .10 上 08:48 那次就是这样：结束之后再也没起来。"""
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    events = []
+    srv.on_play_start = lambda url: events.append("start")
+    srv.on_play_stop = lambda: events.append("stop")
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv.handle_metadata("ssnc", "paus", b"")      # 暂停本身不结束
+    assert srv.is_playing
+    srv._idle_check(time.time() + sp.IDLE_STOP_SEC + 1)
+    assert not srv.is_playing
+    srv.handle_metadata("ssnc", "pres", b"")      # 继续
+    assert srv.is_playing, "暂停很久后按继续，没有重新开始"
+    assert events == ["start", "stop", "start"], events
+
+
+def test_sound_after_idle_stop_restarts():
+    """切歌后 shairport 停了一阵又出声、但没发任何元数据：有声音就重新开始；静音和 pend 之后的不算"""
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    events = []
+    srv.on_play_start = lambda url: events.append("start")
+    srv.on_play_stop = lambda: events.append("stop")
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv._idle_check(time.time() + sp.IDLE_STOP_SEC + 1)
+    assert not srv.is_playing
+    srv._on_pcm(b"\x00\x00" * 2000, time.time())          # 静音不算
+    assert not srv.is_playing
+    srv._on_pcm(_tone(), time.time())
+    assert srv.is_playing, "没声音结束后又有声音，没有重新开始"
+    srv.handle_metadata("ssnc", "pend", b"")             # 发送端明确结束
+    srv._on_pcm(_tone(), time.time())
+    assert not srv.is_playing, "pend 之后的声音不该把播放拉起来"
+    assert events == ["start", "stop", "start", "stop"], events
+
+
+def test_build_config_verbosity():
+    kw = dict(name="x", device_id="AA:BB:CC:DD:EE:01", port=1, udp_port_base=3, metadata_pipe="/tmp/x",
+              latency_offset=0)
+    assert "log_verbosity = 0;" in sp.build_config(**kw)
+    assert "log_verbosity = 2;" in sp.build_config(**kw, verbosity=2)
+    assert "log_verbosity = 3;" in sp.build_config(**kw, verbosity=9)
+    assert "log_verbosity = 0;" in sp.build_config(**kw, verbosity="junk")
+
+
 def test_same_interface_as_builtin():
     """代码里所有 xxx.airplay_server.<属性> 的用法，两种接收器都得有（网页状态接口就因缺 client_name 报过错）"""
     import re

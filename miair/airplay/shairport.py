@@ -93,7 +93,7 @@ def _conf_str(s: str) -> str:
 
 
 def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
-                 metadata_pipe: str, latency_offset: float) -> str:
+                 metadata_pipe: str, latency_offset: float, verbosity=0) -> str:
     """生成 shairport-sync 的配置文件内容（libconfig 格式）"""
     dev_hex = device_id.replace(":", "")
     lines = [
@@ -121,10 +121,18 @@ def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
         f"  pipe_name = {_conf_str(metadata_pipe)};",
         "};",
         "diagnostics = {",
-        "  log_verbosity = 0;",
+        f"  log_verbosity = {_clamp_verbosity(verbosity)};",
         "};",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _clamp_verbosity(v) -> int:
+    """shairport 的日志级别 0–3；2 能看到冲掉旧数据、暂停 / 继续、缺包补静音这些，排查切歌问题用"""
+    try:
+        return max(0, min(3, int(v)))
+    except (TypeError, ValueError):
+        return 0
 
 
 _ITEM_RE = re.compile(
@@ -213,6 +221,10 @@ class ShairportAirPlayServer:
         self._playing = False
         self._last_pcm = 0.0
         self._meta_seen = False       # 收到过元数据后，开始 / 结束只听元数据的
+        self._idle_stopped = False    # 上一次是因为太久没声音结束的：再有声音就重新开始
+        # 每秒统计一次有没有声音（诊断日志用）
+        self._sec_start, self._sec_peak, self._sec_bytes = time.time(), 0, 0
+        self._silent_since: float | None = None
         self.client_name = ""         # 发送端设备名（元数据 snam），网页状态里显示
         self._lock = threading.Lock()
         self._restart_count = 0
@@ -272,6 +284,7 @@ class ShairportAirPlayServer:
             udp_port_base=(self.rtsp_port + 2) if self.rtsp_port else 6001,
             metadata_pipe=self._meta_pipe,
             latency_offset=self.latency_offset,
+            verbosity=os.environ.get("MIAIR_SHAIRPORT_VERBOSITY", 0),
         )
         path = self._conf_path()
         with open(path, "w", encoding="utf-8") as f:
@@ -312,8 +325,11 @@ class ShairportAirPlayServer:
                 if self._running:
                     self._spawn()
                 continue
-            if self._playing and time.time() - self._last_pcm > IDLE_STOP_SEC:
-                self._end_session(f"{IDLE_STOP_SEC:.0f}s 没有声音")
+            self._idle_check(time.time())
+
+    def _idle_check(self, now: float):
+        if self._playing and now - self._last_pcm > IDLE_STOP_SEC:
+            self._end_session(f"{IDLE_STOP_SEC:.0f}s 没有声音", idle=True)
 
     def _stderr_loop(self, proc: subprocess.Popen):
         for raw in iter(proc.stderr.readline, b""):
@@ -324,8 +340,7 @@ class ShairportAirPlayServer:
     def _pcm_loop(self, proc: subprocess.Popen):
         """stdout 是按播放节奏吐出来的 PCM，直接交给音箱的直播流"""
         out = proc.stdout
-        sec_start, sec_peak, sec_bytes = time.time(), 0, 0
-        silent_since: float | None = None
+        self._sec_start, self._sec_peak, self._sec_bytes = time.time(), 0, 0
         while True:
             try:
                 chunk = out.read(READ_BYTES)
@@ -333,29 +348,36 @@ class ShairportAirPlayServer:
                 break
             if not chunk:
                 break
-            now = time.time()
-            self._last_pcm = now
-            # 诊断：有声 ↔ 静音 切换时记一笔（切歌后没声音这类问题靠它定位）
-            sec_peak = max(sec_peak, pcm_peak(chunk))
-            sec_bytes += len(chunk)
-            if now - sec_start >= 1.0:
-                if self._playing:
-                    if sec_peak < SILENT_PEAK:
-                        if silent_since is None:
-                            silent_since = sec_start
-                        elif now - silent_since >= 3.0 and silent_since > 0:
-                            log.info(f"AirPlay 2: shairport 在出静音（{now - silent_since:.0f}s），"
-                                     f"{sec_bytes / (now - sec_start) / 1024:.0f}KB/s")
-                            silent_since = -1.0   # 记过了，恢复前不再记
-                    else:
-                        if silent_since == -1.0:
-                            log.info("AirPlay 2: 恢复有声音")
-                        silent_since = None
-                sec_start, sec_peak, sec_bytes = now, 0, 0
-            if not self._playing and not self._meta_seen:
+            self._on_pcm(chunk, time.time())
+
+    def _on_pcm(self, chunk: bytes, now: float):
+        self._last_pcm = now
+        peak = pcm_peak(chunk)
+        # 诊断：有声 ↔ 静音 切换时记一笔（切歌后没声音这类问题靠它定位）
+        self._sec_peak = max(self._sec_peak, peak)
+        self._sec_bytes += len(chunk)
+        if now - self._sec_start >= 1.0:
+            if self._playing:
+                if self._sec_peak < SILENT_PEAK:
+                    if self._silent_since is None:
+                        self._silent_since = self._sec_start
+                    elif now - self._silent_since >= 3.0 and self._silent_since > 0:
+                        log.info(f"AirPlay 2: shairport 在出静音（{now - self._silent_since:.0f}s），"
+                                 f"{self._sec_bytes / (now - self._sec_start) / 1024:.0f}KB/s")
+                        self._silent_since = -1.0   # 记过了，恢复前不再记
+                else:
+                    if self._silent_since == -1.0:
+                        log.info("AirPlay 2: 恢复有声音")
+                    self._silent_since = None
+            self._sec_start, self._sec_peak, self._sec_bytes = now, 0, 0
+        if not self._playing:
+            if not self._meta_seen:
                 # 元数据管道不通时的退路：有声音就当开始
                 self._begin_session("有声音了")
-            self._stream_server.write_pcm(chunk)
+            elif self._idle_stopped and peak >= SILENT_PEAK:
+                # 因为太久没声音结束的（暂停很久、切歌卡住），又有声音了：不等元数据，直接接上
+                self._begin_session("又有声音了")
+        self._stream_server.write_pcm(chunk)
 
     # ---- 元数据：开始 / 结束 / 音量 ----
 
@@ -383,7 +405,8 @@ class ShairportAirPlayServer:
             log.info(f"AirPlay 2 元数据: {code}")
         if code == "snam":
             self.client_name = payload.decode("utf-8", "replace")
-        if code in ("pbeg", "prsm"):
+        if code in ("pbeg", "prsm", "pres"):
+            # pres：暂停后继续。暂停超过 30 秒会话已经因为没声音结束了，这里要重新开始
             self._begin_session(code)
         elif code == "pend":
             self._end_session(code)
@@ -402,6 +425,7 @@ class ShairportAirPlayServer:
             if self._playing:
                 return
             self._playing = True
+            self._idle_stopped = False
             self._last_pcm = time.time()
         log.info(f"AirPlay 2: 开始播放 ({why}) → {self.device_name}")
         self._stream_server.start_streaming()
@@ -411,11 +435,14 @@ class ShairportAirPlayServer:
             except Exception as e:
                 log.error(f"on_play_start error: {e}")
 
-    def _end_session(self, why: str):
+    def _end_session(self, why: str, idle: bool = False):
         with self._lock:
             if not self._playing:
+                if not idle:
+                    self._idle_stopped = False   # 发送端明确结束了（pend 等），之后的声音不再接
                 return
             self._playing = False
+            self._idle_stopped = idle
         log.info(f"AirPlay 2: 停止播放 ({why}) → {self.device_name}")
         self._stream_server.stop_streaming()
         if self.on_play_stop:

@@ -13,6 +13,8 @@
 - **DLNA 投视频**：B 站等投来的视频地址只取声音播放。
 - **精简镜像**：只编用得到的 ffmpeg 组件，arm64 镜像下载约 56MB。推送 main 自动在 GitHub Actions 编译（ghcr.io/urgreeding/miair）。
 - 可选固定端口：环境变量 `MIAIR_AIRPLAY_PORT_BASE`（如 5010，第 i 台音箱用 base+10i 起的几个端口）。
+- 排查用：环境变量 `MIAIR_SHAIRPORT_VERBOSITY`（0–3，默认 0）打开 shairport-sync 自己的日志，2 能看到冲掉旧数据、暂停 / 继续、缺包补静音。
+- 暂停后继续（`pres`）会重新开始播放；因为 30 秒没声音结束的会话，再有声音会自动接上（`pend` 之后的不算）。
 - Docker 部署不支持网页里的在线更新（会拿上游源码覆盖），换新镜像即可。
 
 ## 快速开始
