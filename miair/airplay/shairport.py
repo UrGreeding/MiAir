@@ -22,7 +22,9 @@ rtsp_port / start / stop），SpeakerAirPlay 不用关心底下是哪一种。
 
 from __future__ import annotations
 
+import array
 import asyncio
+import io
 import base64
 import hashlib
 import logging
@@ -45,7 +47,9 @@ SHAIRPORT_BIN = os.getenv("MIAIR_SHAIRPORT_BIN", "shairport-sync")
 SAMPLE_RATE = 44100
 CHANNELS = 2
 FRAME_BYTES = 4
-READ_BYTES = 352 * FRAME_BYTES
+# 一次从 shairport 读 32ms：原来 8ms 一读，读 / 判静音 / 进队列 / 唤醒发送一秒要 125 回，
+# .10 上光这条路就占单核一成多；多 24ms 延迟相对整条 2 秒的链路可以忽略
+READ_BYTES = 4 * 352 * FRAME_BYTES
 
 # 这么久没有新 PCM 就当这一段放完了（手机暂停时 shairport 不再出数据）
 IDLE_STOP_SEC = 30.0
@@ -174,13 +178,19 @@ def clamp_offset(v) -> float:
 
 
 def pcm_peak(chunk: bytes) -> int:
-    """16 位 PCM 的峰值（抽样看，省 CPU）"""
-    import array
+    """16 位 PCM 的（抽样）峰值，只用来判断有没有声音。
+
+    .10 那种慢 ARM 上 Python 逐个采样要 0.24µs，整块算一遍 32ms 的数据就要 1ms 多。
+    所以：全零（shairport 出的静音就是全零）在 C 里一步判断；否则用 C 层切片每 15 个
+    采样取一个（奇数步长，左右声道都取得到）再求最大。
+    """
+    if not chunk.strip(b"\x00"):
+        return 0
     a = array.array("h")
     a.frombytes(chunk[: len(chunk) - len(chunk) % 2])
-    if not a:
-        return 0
-    return max(abs(x) for x in a[::7])
+    if len(a) > 64:
+        a = a[::15]
+    return max(max(a), -min(a))
 
 
 def parse_volume(payload: bytes) -> float | None:
@@ -332,14 +342,19 @@ class ShairportAirPlayServer:
             self._end_session(f"{IDLE_STOP_SEC:.0f}s 没有声音", idle=True)
 
     def _stderr_loop(self, proc: subprocess.Popen):
-        for raw in iter(proc.stderr.readline, b""):
+        # 管道是无缓冲打开的，readline 会一个字节一次系统调用；包一层缓冲
+        for raw in iter(io.BufferedReader(proc.stderr, 8192).readline, b""):
             line = raw.decode("utf-8", "replace").rstrip()
             if line:
                 log.info(f"[shairport] {line}")
 
     def _pcm_loop(self, proc: subprocess.Popen):
-        """stdout 是按播放节奏吐出来的 PCM，直接交给音箱的直播流"""
-        out = proc.stdout
+        """stdout 是按播放节奏吐出来的 PCM，直接交给音箱的直播流。
+
+        管道是无缓冲打开的（bufsize=0），直接 read 只返回眼下有的（实测平均 1.4KB）；
+        包一层 BufferedReader，read(READ_BYTES) 才会凑满 32ms 再返回。
+        """
+        out = io.BufferedReader(proc.stdout, READ_BYTES * 4)
         self._sec_start, self._sec_peak, self._sec_bytes = time.time(), 0, 0
         while True:
             try:

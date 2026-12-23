@@ -47,4 +47,9 @@ if [ "${MIAIR_AIRPLAY2:-1}" = "1" ] && command -v shairport-sync >/dev/null 2>&1
     fi
 fi
 
+# 编译缓存放到配置目录（映射在宿主上，重启、换镜像都还在）：镜像里不带 .pyc 省空间，
+# 不缓存的话每次启动都要重新编译，.10 上要多花 6 秒多 CPU。换了镜像源文件变了会自动重编。
+export PYTHONPYCACHEPREFIX="${MIAIR_PYCACHE:-$CONF/.pycache}"
+unset PYTHONDONTWRITEBYTECODE
+
 exec python /app/miair.py --conf-path "$CONF"

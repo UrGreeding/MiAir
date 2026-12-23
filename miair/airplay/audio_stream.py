@@ -7,6 +7,7 @@
 """
 
 import asyncio
+from collections import deque
 import logging
 import queue
 import struct
@@ -19,11 +20,71 @@ from aiohttp import web
 log = logging.getLogger("miair")
 
 # --- 队列参数 ---
-# 每个 ALAC 包约 8ms (352 samples @ 44100Hz)
-# 400 个包 ≈ 3.2s 的缓冲上限。原来只有 100（0.8s）：音箱那边 Wi-Fi 一卡、
-# 拉流慢了不到一秒，就一次扔掉 0.2s 声音，听起来就是「卡一下」。
-# 平时队列是空的（音箱拉得比实时快），加大上限不增加正常延迟。
-_QUEUE_MAXSIZE = 400
+# 上限 3.2 秒的声音。原来只有 0.8s：音箱那边 Wi-Fi 一卡、拉流慢了不到一秒，
+# 就一次扔掉 0.2s 声音，听起来就是「卡一下」。平时队列是空的（音箱拉得比实时快），
+# 加大上限不增加正常延迟。按字节（时长）算，不按块数：AirPlay 1 一块 8ms，
+# shairport 那边一次读 32ms，按块数的话同一个上限时长差 4 倍。
+_QUEUE_MAX_SEC = 3.2
+
+
+class PcmQueue:
+    """按字节数封顶的 PCM 队列（线程安全）。满了从最旧的扔，扔到 3/4 以下，最新的总能放进去。
+
+    方法名和 queue.Queue 一样（get / get_nowait / put_nowait），None 是结束标记，不占字节。
+    """
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.queued_bytes = 0
+        self._dq: deque[bytes | None] = deque()
+        self._cv = threading.Condition()
+
+    def put_nowait(self, item: bytes | None) -> None:
+        with self._cv:
+            self._dq.append(item)
+            if item:
+                self.queued_bytes += len(item)
+            self._cv.notify()
+
+    def put_pcm(self, data: bytes) -> int:
+        """放一块 PCM，返回因为超上限扔掉的字节数"""
+        dropped = 0
+        with self._cv:
+            if self.queued_bytes + len(data) > self.max_bytes:
+                target = self.max_bytes * 3 // 4 - len(data)
+                while self._dq and self.queued_bytes > target and self._dq[0] is not None:
+                    old = self._dq.popleft()
+                    self.queued_bytes -= len(old)
+                    dropped += len(old)
+            self._dq.append(data)
+            self.queued_bytes += len(data)
+            self._cv.notify()
+        return dropped
+
+    def _pop(self) -> bytes | None:
+        item = self._dq.popleft()
+        if item:
+            self.queued_bytes -= len(item)
+        return item
+
+    def get(self, timeout: float | None = None) -> bytes | None:
+        with self._cv:
+            if not self._dq:
+                self._cv.wait(timeout)
+                if not self._dq:
+                    raise queue.Empty
+            return self._pop()
+
+    def get_nowait(self) -> bytes | None:
+        with self._cv:
+            if not self._dq:
+                raise queue.Empty
+            return self._pop()
+
+    def clear(self) -> None:
+        with self._cv:
+            self._dq.clear()
+            self.queued_bytes = 0
 
 
 class AudioStreamServer:
@@ -37,16 +98,15 @@ class AudioStreamServer:
         self.hostname = hostname
         self.port = port
         self._audio_format = audio_format  # "mp3" or "wav"
-        self._dropped_total = 0
+        self._dropped_ms = 0
         self._app = web.Application()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
 
-        # 音频数据队列 - 小队列 = 低延迟
-        self._audio_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._sample_rate = 44100
         self._channels = 2
         self._sample_width = 2  # 16-bit
+        self._audio_queue = PcmQueue(self._queue_max_bytes())
         self._active = False
         self._abort = False
         self._session_id = int(time.time())
@@ -84,10 +144,7 @@ class AudioStreamServer:
 
     async def stop(self):
         self._active = False
-        try:
-            self._audio_queue.put_nowait(None)
-        except queue.Full:
-            pass
+        self._audio_queue.put_nowait(None)
         if self._runner:
             await self._runner.cleanup()
 
@@ -95,55 +152,37 @@ class AudioStreamServer:
         self._sample_rate = sample_rate
         self._channels = channels
         self._sample_width = sample_width
+        self._audio_queue.max_bytes = self._queue_max_bytes()
+
+    def _bytes_per_sec(self) -> int:
+        return self._sample_rate * self._channels * self._sample_width
+
+    def _queue_max_bytes(self) -> int:
+        return int(_QUEUE_MAX_SEC * self._bytes_per_sec())
 
     def start_streaming(self):
         self._active = True
         self._abort = False
         self._session_id = int(time.time())
-        # 快速清空队列
-        while True:
-            try:
-                self._audio_queue.get_nowait()
-            except queue.Empty:
-                break
+        self._audio_queue.clear()
         log.info(f"音频流: 开始接收 PCM 数据 (格式: {self._audio_format})")
 
     def stop_streaming(self):
         self._active = False
         self._abort = True
-        while True:
-            try:
-                self._audio_queue.get_nowait()
-            except queue.Empty:
-                break
-        try:
-            self._audio_queue.put_nowait(None)
-        except queue.Full:
-            pass
+        self._audio_queue.clear()
+        self._audio_queue.put_nowait(None)
         log.info("音频流: 停止接收 PCM 数据")
 
     def write_pcm(self, data: bytes):
         """写入 PCM 音频数据 — 非阻塞，队列满时批量丢弃旧数据腾出空间"""
         if not self._active:
             return
-        try:
-            self._audio_queue.put_nowait(data)
-        except queue.Full:
-            # 批量丢弃旧数据，一次性腾出足够空间，避免反复 put/get 开销
-            dropped = 0
-            target = _QUEUE_MAXSIZE // 4  # 丢弃 25% 腾出充裕空间
-            try:
-                for _ in range(target):
-                    self._audio_queue.get_nowait()
-                    dropped += 1
-            except queue.Empty:
-                pass
-            try:
-                self._audio_queue.put_nowait(data)
-            except queue.Full:
-                pass
-            self._dropped_total += dropped
-            log.warning(f"音频流: 音箱拉流跟不上，丢弃 {dropped} 包（约 {dropped * 8}ms，累计 {self._dropped_total}）")
+        dropped = self._audio_queue.put_pcm(data)
+        if dropped:
+            ms = dropped * 1000 // self._bytes_per_sec()
+            self._dropped_ms += ms
+            log.warning(f"音频流: 音箱拉流跟不上，丢弃约 {ms}ms（累计 {self._dropped_ms}ms）")
 
     # ============================================================
     # WAV 模式 — 直接输出 PCM，零编码延迟

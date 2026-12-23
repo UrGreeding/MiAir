@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import math
 import os
+import resource
 import struct
 import sys
 import time
@@ -67,8 +68,108 @@ def analyze(pcm: bytes, amp: int = 12000, freq: float = 440.0) -> dict:
             "gap_ms": round(gap_samples * 1000 / RATE, 1), "jumps": jumps}
 
 
+PULL_SCRIPT = r"""
+import sys, time, urllib.request
+url, secs, out = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+end = time.time() + secs
+with urllib.request.urlopen(url, timeout=5) as r, open(out, "wb") as f:
+    while time.time() < end:
+        b = r.read(65536)
+        if not b:
+            break
+        f.write(b)
+"""
+
+
+class _null:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *a):
+        return False
+
+
+def start_sampler(interval: float = 0.005):
+    """穷人版采样分析：每 5ms 看一眼各线程正在跑哪个函数，结束时打印最多的"""
+    import collections
+    import threading
+    counts: collections.Counter = collections.Counter()
+    stop = threading.Event()
+
+    def loop():
+        me = threading.get_ident()      # 只排除采样线程自己
+        while not stop.is_set():
+            for tid, frame in sys._current_frames().items():
+                if tid == me:
+                    continue
+                f, own = frame, None
+                if frame.f_code.co_name in ("wait", "select", "_worker", "readline", "read", "get") and \
+                        frame.f_code.co_filename.endswith(("threading.py", "selectors.py", "queue.py")):
+                    counts["(空闲等待)"] += 1
+                    continue
+                while f is not None:     # 找最里层、属于 miair 的那一帧
+                    if "/miair/" in f.f_code.co_filename:
+                        own = f"{os.path.basename(f.f_code.co_filename)}:{f.f_code.co_name}:{f.f_lineno}"
+                        break
+                    f = f.f_back
+                top = f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_code.co_name}"
+                counts[f"{top}  ←  {own}"] += 1
+            thread_cpu()
+            time.sleep(interval)
+
+    tick = os.sysconf("SC_CLK_TCK")
+    seen: dict[int, tuple[str, float]] = {}
+
+    def thread_cpu():
+        """各线程用掉的 CPU 秒数（/proc/self/task），线程结束前记下来"""
+        for th in threading.enumerate():
+            try:
+                with open(f"/proc/self/task/{th.native_id}/stat") as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                seen[th.native_id] = (th.name, (int(fields[11]) + int(fields[12])) / tick)
+            except (OSError, TypeError, IndexError):
+                pass
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+
+    def report():
+        stop.set()
+        thread_cpu()
+        print("== 各线程 CPU 秒数 ==")
+        for name, sec in sorted(seen.values(), key=lambda x: -x[1]):
+            if sec >= 0.05:
+                print(f"{sec:6.2f}s  {name}")
+        total = sum(counts.values()) or 1
+        print("== 采样（各线程合计，前 25）==")
+        for k, v in counts.most_common(25):
+            print(f"{v * 100 / total:5.1f}%  {k}")
+    return report
+
+
+def _cpu() -> float:
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    return ru.ru_utime + ru.ru_stime
+
+
 async def run(args) -> dict:
+    print(f"[CPU] 启动 + import：{_cpu():.2f}s", flush=True)
     loop = asyncio.get_running_loop()
+    sel_stat = {"calls": 0, "events": 0, "who": {}}
+    if args.sample:
+        # 数事件循环转了多少圈、被谁叫醒
+        orig_select = loop._selector.select
+
+        def counted(timeout=None):
+            r = orig_select(timeout)
+            sel_stat["calls"] += 1
+            sel_stat["events"] += len(r)
+            for key, _ in r:
+                cb = getattr(key.data, "__self__", None) if not isinstance(key.data, tuple) else None
+                name = type(cb).__name__ if cb is not None else repr(key.data)[:60]
+                sel_stat["who"][name] = sel_stat["who"].get(name, 0) + 1
+            return r
+        loop._selector.select = counted
     got = asyncio.Event()
     box: dict = {}
 
@@ -82,6 +183,23 @@ async def run(args) -> dict:
     else:
         srv = AirPlayServer("127.0.0.1", "MiAirE2E", None, speaker_hardware="LX05")
     srv.on_play_start = on_start
+    pcm_stat = {"n": 0, "bytes": 0, "cpu": 0.0, "write_cpu": 0.0}
+    if args.sample and hasattr(srv, "_on_pcm"):
+        orig_on_pcm, orig_write = srv._on_pcm, srv._stream_server.write_pcm
+
+        def timed_write(chunk):
+            t = time.thread_time()
+            orig_write(chunk)
+            pcm_stat["write_cpu"] += time.thread_time() - t
+        srv._stream_server.write_pcm = timed_write
+
+        def counted_on_pcm(chunk, now):
+            t = time.thread_time()
+            orig_on_pcm(chunk, now)
+            pcm_stat["n"] += 1
+            pcm_stat["bytes"] += len(chunk)
+            pcm_stat["cpu"] += time.thread_time() - t
+        srv._on_pcm = counted_on_pcm
     srv.on_play_stop = lambda *a, **k: None
     srv.on_volume_change = lambda *a, **k: None
     await srv.start()
@@ -103,9 +221,19 @@ async def run(args) -> dict:
     try:
         await asyncio.wait_for(got.wait(), timeout=60)
         print("开始拉流:", box["url"], flush=True)
+        cpu_play0 = _cpu()
+        print(f"[CPU] 开始播放前：{cpu_play0:.2f}s", flush=True)
         t_end = time.time() + args.seconds
+        if args.puller == "proc":
+            # 单独进程拉流写文件：本进程的 CPU 就只是服务端的
+            pull = await asyncio.create_subprocess_exec(sys.executable, "-c", PULL_SCRIPT, box["url"],
+                                                        str(args.seconds), "/tmp/e2e/pulled.raw")
+            await pull.wait()
+            with open("/tmp/e2e/pulled.raw", "rb") as f:
+                data += f.read()
+            t_end = 0
         async with aiohttp.ClientSession() as s:
-            async with s.get(box["url"], timeout=aiohttp.ClientTimeout(total=None)) as r:
+            async with (s.get(box["url"], timeout=aiohttp.ClientTimeout(total=None)) if t_end else _null()) as r:
                 while time.time() < t_end:
                     try:
                         chunk = await asyncio.wait_for(r.content.read(65536), timeout=1.0)
@@ -122,6 +250,16 @@ async def run(args) -> dict:
             out = (await sender.stdout.read()).decode("utf-8", "ignore")
             await sender.wait()
         await srv.stop()
+    # 到这里为止的 CPU（服务端 + 轻量的拉流），不含下面的分析；比较性能用
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    cpu_sec = round(ru.ru_utime + ru.ru_stime, 2)
+    print(f"[CPU] 播放这段：{cpu_sec - cpu_play0:.2f}s", flush=True)
+    if args.sample and pcm_stat["n"]:
+        print(f"[CPU] _on_pcm {pcm_stat['n']} 次，平均每块 {pcm_stat['bytes'] // pcm_stat['n']} 字节，"
+              f"共 {pcm_stat['cpu']:.2f}s（其中 write_pcm {pcm_stat['write_cpu']:.2f}s）", flush=True)
+    if args.sample:
+        print(f"[CPU] 事件循环 select {sel_stat['calls']} 次，事件 {sel_stat['events']}："
+              f"{sorted(sel_stat['who'].items(), key=lambda x: -x[1])[:6]}", flush=True)
     if "rror" in out:
         print("pyatv 输出:", out[-600:])
     if args.dump:
@@ -130,6 +268,7 @@ async def run(args) -> dict:
     pcm = bytes(data[44:]) if data[:4] == b"RIFF" else bytes(data)
     res = analyze(pcm)
     res["bytes"] = len(data)
+    res["cpu_sec"] = cpu_sec
     return res
 
 
@@ -142,11 +281,17 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=40)
     ap.add_argument("--tone-sec", type=float, default=30)
     ap.add_argument("--impl", choices=["builtin", "shairport"], default="builtin")
+    ap.add_argument("--puller", choices=["inproc", "proc"], default="inproc",
+                    help="proc = 拉流放到单独进程（量服务端 CPU 用）")
+    ap.add_argument("--sample", action="store_true", help="打印采样分析")
     ap.add_argument("--port", type=int, default=0, help="shairport 用的端口（0 = 随便找一个空的）")
     args = ap.parse_args()
     if not os.path.exists(args.input):
         make_tone(args.input, args.tone_sec)
+    report = start_sampler(0.2) if args.sample else None
     res = asyncio.run(run(args))
+    if report:
+        report()
     print("结果:", res, flush=True)
     return 0
 
