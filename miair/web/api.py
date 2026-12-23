@@ -1,6 +1,5 @@
 """Web 管理界面 API"""
 
-import json
 import logging
 import os
 import sys

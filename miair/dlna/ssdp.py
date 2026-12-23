@@ -7,7 +7,6 @@ import logging
 import random
 import socket
 import struct
-import time
 
 from miair.const import (
     AVTRANSPORT_URN,

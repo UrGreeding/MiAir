@@ -2,13 +2,7 @@
 
 from xml.sax.saxutils import escape
 
-from miair.const import (
-    AVTRANSPORT_URN,
-    CONNECTION_MANAGER_URN,
-    DEVICE_TYPE,
-    RENDERING_CONTROL_URN,
-    SUPPORTED_PROTOCOLS,
-)
+from miair.const import AVTRANSPORT_URN, CONNECTION_MANAGER_URN, DEVICE_TYPE, RENDERING_CONTROL_URN
 
 
 def device_description_xml(udn: str, friendly_name: str, base_url: str) -> str:

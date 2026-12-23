@@ -6,7 +6,7 @@ import logging
 
 from miair.auth import AuthManager
 from miair.config import Config, Speaker
-from miair.const import DEFAULT_AUDIO_ID, NEED_USE_PLAY_MUSIC_API
+from miair.const import DEFAULT_AUDIO_ID
 
 log = logging.getLogger("miair")
 

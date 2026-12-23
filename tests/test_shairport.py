@@ -7,7 +7,6 @@
 import asyncio
 import math
 import os
-import socket
 import struct
 import sys
 import tempfile

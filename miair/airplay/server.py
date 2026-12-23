@@ -15,7 +15,6 @@ from miair.airplay.audio_stream import AudioStreamServer
 from miair.airplay.mdns import AirPlayMDNS
 from miair.airplay.playfair import PlayFair
 from miair.config import Config
-
 from miair.airplay.ports import alloc_port_slot, bind_preferred
 from miair.airplay.rtp import NTPClockSync, PlaybackPacer
 from miair.airplay.rtp_receiver import RtpReceiverMixin

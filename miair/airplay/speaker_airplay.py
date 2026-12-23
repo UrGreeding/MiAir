@@ -149,7 +149,6 @@ class SpeakerAirPlay:
         iOS 步骤 1-16 线性映射: -28.125 dB ~ 0 dB → 音箱 6% ~ 100%
         逆向: dB = (volume - 6) / 94 * 28.125 - 28.125
         """
-        import math
         if volume <= 0:
             return -144.0
         if volume >= 100:
