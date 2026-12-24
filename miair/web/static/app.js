@@ -45,6 +45,7 @@
             currentSetting = data;
             const btnLogout = document.getElementById('btn-logout');
             if (btnLogout) btnLogout.style.display = data.login_enabled ? '' : 'none';
+            renderWebLogin(data);
 
             updateStatusBar(data);
             renderAccountState(data);
@@ -813,6 +814,63 @@
         setAccountView(false);
         document.getElementById('modal-account').classList.add('active');
     }
+    // ---- 网页登录：改用户名密码 ----
+    let _webLogin = { enabled: false, user: '' };
+    function renderWebLogin(data) {
+        _webLogin = { enabled: !!data.login_enabled, user: data.login_user || '' };
+        const desc = document.getElementById('web-login-desc');
+        if (desc) desc.textContent = _webLogin.enabled
+            ? `用户名 ${_webLogin.user}`
+            : '还没设密码，局域网里谁都能打开这个网页';
+    }
+    function openWebLoginModal() {
+        const en = _webLogin.enabled;
+        document.getElementById('fg-web-current').hidden = !en;
+        document.getElementById('web-login-modal-desc').textContent = en
+            ? '改完以后，别的手机、电脑要用新密码重新登录'
+            : '设好以后，打开这个网页要先登录';
+        document.getElementById('input-web-current').value = '';
+        document.getElementById('input-web-user').value = _webLogin.user || 'admin';
+        document.getElementById('input-web-new').value = '';
+        document.getElementById('input-web-new2').value = '';
+        document.getElementById('modal-web-login').classList.add('active');
+        setTimeout(() => document.getElementById(en ? 'input-web-current' : 'input-web-new').focus(), 50);
+    }
+    function closeWebLoginModal() {
+        document.getElementById('modal-web-login').classList.remove('active');
+    }
+    async function saveWebLogin() {
+        const tip = document.getElementById('tip-web-login');
+        const btn = document.getElementById('btn-web-login-save');
+        const user = document.getElementById('input-web-user').value.trim();
+        const pw = document.getElementById('input-web-new').value;
+        if (!user) return showTip(tip, '用户名不能空着', 'error');
+        if (pw.length < 6) return showTip(tip, '新密码至少 6 位', 'error');
+        if (pw !== document.getElementById('input-web-new2').value) return showTip(tip, '两次输的新密码不一样', 'error');
+        showLoading(btn, true, '正在保存');
+        try {
+            const r = await fetch('./api/web-login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    current_password: document.getElementById('input-web-current').value,
+                    username: user, new_password: pw,
+                }),
+            });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok || !d.ok) { showTip(tip, d.error || '没改成功', 'error'); return; }
+            renderWebLogin({ login_enabled: true, login_user: d.user });
+            const lo = document.getElementById('btn-logout');
+            if (lo) lo.style.display = '';
+            showTip(tip, '改好了', 'success');
+            setTimeout(closeWebLoginModal, 800);
+        } catch (e) {
+            showTip(tip, '连不上服务', 'error');
+        } finally {
+            showLoading(btn, false, '保存');
+        }
+    }
+
     function closeAccountModal() {
         _qrSid = null;
         document.getElementById('modal-account').classList.remove('active');

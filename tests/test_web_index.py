@@ -118,3 +118,15 @@ def test_site_icon_reachable_without_login():
     assert "/favicon.ico" in login.OPEN_PATHS and "/static/weblogo.png" in login.OPEN_PATHS
     src = open(login.__file__, encoding="utf-8").read()
     assert 'rel="icon"' in src and 'add_get("/favicon.ico"' in src
+
+
+def test_web_login_change_ui():
+    """管理页有「网页登录」一行和改用户名密码的窗口；接口返回当前用户名"""
+    static = os.path.join(os.path.dirname(__file__), "..", "miair", "web", "static")
+    html = open(os.path.join(static, "index.html"), encoding="utf-8").read()
+    js = open(os.path.join(static, "app.js"), encoding="utf-8").read()
+    for el in ('id="row-web-login"', 'id="modal-web-login"', 'id="input-web-current"', 'id="input-web-new2"'):
+        assert el in html
+    assert "fetch('./api/web-login'" in js and "renderWebLogin(data)" in js
+    api = open(os.path.join(os.path.dirname(__file__), "..", "miair", "web", "api.py"), encoding="utf-8").read()
+    assert '"login_user"' in api

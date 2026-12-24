@@ -268,6 +268,8 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             "airplay2_available": _airplay2_available(),
             "in_docker": _is_docker(),
             "login_enabled": login.enabled,
+            "login_user": login.user if login.enabled else "",
+            "login_source": login.source,          # web=网页上改过 env=.env 里的 none=没设密码
         }
 
         # 返回已配置的 speakers 信息

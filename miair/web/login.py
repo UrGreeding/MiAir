@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -94,6 +95,25 @@ def _fingerprint(user: str, password: str) -> str:
     return hashlib.sha256(f"{user}\0{password}".encode()).hexdigest()
 
 
+CRED_FILE = "web_login.json"     # 网页上改过的用户名密码存这里（只存加盐哈希）；删掉就回到 .env 里的
+PBKDF2_ROUNDS = 200_000
+
+
+def _hash_pw(password: str, salt: bytes) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ROUNDS).hex()
+
+
+def _load_cred(conf_dir: str) -> dict | None:
+    try:
+        with open(os.path.join(conf_dir or ".", CRED_FILE), encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("user") and d.get("salt") and d.get("hash"):
+            return d
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _load_secret(conf_dir: str) -> bytes:
     path = os.path.join(conf_dir or ".", ".web_secret")
     try:
@@ -125,18 +145,34 @@ class WebLogin:
     def __init__(self, conf_dir: str, user: str | None = None, password: str | None = None,
                  trust_loopback: bool = True):
         self.trust_loopback = trust_loopback
+        self.conf_dir = conf_dir
         self.user = (user if user is not None else os.getenv("MIAIR_ADMIN_USER", "")) or "admin"
         self.password = password if password is not None else os.getenv("MIAIR_ADMIN_PASSWORD", "")
-        self.enabled = bool(self.password)
+        self._cred = _load_cred(conf_dir)       # 网页上改过的，优先用
+        if self._cred:
+            self.user = self._cred["user"]
+        self.source = "web" if self._cred else ("env" if self.password else "none")
+        self.enabled = bool(self._cred or self.password)
         self._secret = _load_secret(conf_dir) if self.enabled else b""
         self._fails: dict[str, tuple[int, float]] = {}   # 来源 → (连错次数, 锁到什么时候)
         if not self.enabled:
             log.warning("网页没有设置登录密码（MIAIR_ADMIN_PASSWORD），局域网里谁都能打开管理页面")
 
+    def _check_password(self, password: str) -> bool:
+        if self._cred:
+            got = _hash_pw(password, bytes.fromhex(self._cred["salt"]))
+            return hmac.compare_digest(got, self._cred["hash"])
+        return hmac.compare_digest(password.encode(), self.password.encode())
+
+    def _check(self, user: str, password: str) -> bool:
+        return hmac.compare_digest(user.encode(), self.user.encode()) & self._check_password(password)
+
     # ---- Cookie ----
 
     def _token(self) -> str:
-        mac = hmac.new(self._secret, _fingerprint(self.user, self.password).encode(), hashlib.sha256)
+        # 用户名密码一改，指纹就变，别的设备上的登录随之失效
+        fp = self._cred["hash"] + self.user if self._cred else _fingerprint(self.user, self.password)
+        mac = hmac.new(self._secret, fp.encode(), hashlib.sha256)
         return f"{self.user}:{mac.hexdigest()}"
 
     def is_logged_in(self, request: web.Request) -> bool:
@@ -177,15 +213,61 @@ class WebLogin:
             body = {}
         user = str(body.get("username", ""))
         password = str(body.get("password", ""))
-        ok = hmac.compare_digest(user.encode(), self.user.encode()) & \
-            hmac.compare_digest(password.encode(), self.password.encode())
-        if not ok:
+        if not self._check(user, password):
             self._fail(who)
             log.warning(f"网页登录失败（来自 {who}）")
             return web.json_response({"ok": False, "error": "用户名或密码不对"}, status=401)
         self._fails.pop(who, None)
         resp = web.json_response({"ok": True})
         resp.set_cookie(COOKIE_NAME, self._token(), max_age=COOKIE_MAX_AGE,
+                        httponly=True, samesite="Lax", path="/")
+        return resp
+
+    def set_credentials(self, user: str, password: str):
+        """存网页上改的用户名密码（加盐哈希，文件只有自己能读），立刻生效"""
+        salt = secrets.token_bytes(16)
+        cred = {"user": user, "salt": salt.hex(), "hash": _hash_pw(password, salt)}
+        path = os.path.join(self.conf_dir or ".", CRED_FILE)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cred, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        self._cred, self.user, self.source = cred, user, "web"
+        if not self.enabled:
+            self._secret = _load_secret(self.conf_dir)
+            self.enabled = True
+
+    async def handle_change(self, request: web.Request):
+        """改网页登录的用户名密码。已经有密码时要先输对现在的密码（连错照样会锁）"""
+        who = request.remote or "?"
+        wait = self._locked_for(who)
+        if wait > 0:
+            return web.json_response({"ok": False, "error": f"错太多次了，{int(wait) + 1} 秒后再试"}, status=429)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        current = str(body.get("current_password", ""))
+        user = str(body.get("username", "")).strip()
+        new = str(body.get("new_password", ""))
+        if self.enabled and not self._check_password(current):
+            self._fail(who)
+            log.warning(f"改网页密码时现在的密码不对（来自 {who}）")
+            return web.json_response({"ok": False, "error": "现在的密码不对"}, status=401)
+        if not user or len(user) > 32 or any(c in user for c in ":\r\n"):
+            return web.json_response({"ok": False, "error": "用户名不能空着，最多 32 个字，不能有冒号"}, status=400)
+        if len(new) < 6:
+            return web.json_response({"ok": False, "error": "新密码至少 6 位"}, status=400)
+        self._fails.pop(who, None)
+        try:
+            self.set_credentials(user, new)
+        except OSError as e:
+            return web.json_response({"ok": False, "error": f"存不下来：{e}"}, status=500)
+        log.info(f"网页登录的用户名密码改了（用户名 {user}），别的设备要重新登录")
+        resp = web.json_response({"ok": True, "user": user})
+        resp.set_cookie(COOKIE_NAME, self._token(), max_age=COOKIE_MAX_AGE,   # 自己这台不用重新登录
                         httponly=True, samesite="Lax", path="/")
         return resp
 
@@ -214,4 +296,5 @@ class WebLogin:
         web_app.router.add_get("/login", self.handle_login_page)
         web_app.router.add_post("/api/login", self.handle_login)
         web_app.router.add_post("/api/logout", self.handle_logout)
+        web_app.router.add_post("/api/web-login", self.handle_change)
         web_app.router.add_get("/favicon.ico", self.handle_favicon)

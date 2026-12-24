@@ -134,3 +134,79 @@ def test_site_icon_without_login():
             finally:
                 await runner.cleanup()
     _run(run())
+
+
+def test_change_credentials_from_web():
+    """网页上改用户名密码：要先输对现在的密码；改完新密码能登录、旧的不行，别的设备登录失效，自己这台不掉"""
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            runner, base = await _serve(lg.WebLogin(d, "admin", "pw1", trust_loopback=False))
+            try:
+                me = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+                other = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+                for s in (me, other):
+                    async with s.post(base + "/api/login", json={"username": "admin", "password": "pw1"}) as r:
+                        assert r.status == 200
+                body = {"current_password": "错", "username": "lee", "new_password": "newpass1"}
+                async with me.post(base + "/api/web-login", json=body) as r:
+                    assert r.status == 401
+                async with me.post(base + "/api/web-login", json={**body, "current_password": "pw1", "new_password": "123"}) as r:
+                    assert r.status == 400                      # 太短
+                async with me.post(base + "/api/web-login", json={**body, "current_password": "pw1"}) as r:
+                    assert r.status == 200 and (await r.json())["user"] == "lee"
+                async with me.get(base + "/api/status") as r:
+                    assert r.status == 200                      # 自己这台不用重新登录
+                async with other.get(base + "/api/status") as r:
+                    assert r.status == 401                      # 别的设备要重新登录
+                async with other.post(base + "/api/login", json={"username": "admin", "password": "pw1"}) as r:
+                    assert r.status == 401                      # 旧的不行
+                async with other.post(base + "/api/login", json={"username": "lee", "password": "newpass1"}) as r:
+                    assert r.status == 200
+                await me.close(); await other.close()
+            finally:
+                await runner.cleanup()
+            # 存的是加盐哈希，不是明文；重启后（新建一个）照样用网页上改的
+            raw = open(os.path.join(d, lg.CRED_FILE), encoding="utf-8").read()
+            assert "newpass1" not in raw
+            again = lg.WebLogin(d, "admin", "pw1")
+            assert again.user == "lee" and again.source == "web"
+            assert again._check("lee", "newpass1") and not again._check("admin", "pw1")
+    _run(run())
+
+
+def test_set_password_when_none():
+    """没设密码时可以直接设一个（不用输现在的密码），设完就要登录了"""
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            login = lg.WebLogin(d, "admin", "", trust_loopback=False)
+            runner, base = await _serve(login)
+            try:
+                async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
+                    async with http.post(base + "/api/web-login", json={"username": "admin", "new_password": "abcdef"}) as r:
+                        assert r.status == 200
+                    assert login.enabled
+                async with aiohttp.ClientSession() as fresh:
+                    async with fresh.get(base + "/api/status") as r:
+                        assert r.status == 401
+            finally:
+                await runner.cleanup()
+    _run(run())
+
+
+def test_wrong_current_password_counts_toward_lock():
+    """改密码时连错现在的密码也算次数，错 5 次一样锁"""
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            runner, base = await _serve(lg.WebLogin(d, "admin", "pw1", trust_loopback=False))
+            try:
+                async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
+                    async with http.post(base + "/api/login", json={"username": "admin", "password": "pw1"}) as r:
+                        assert r.status == 200
+                    for _ in range(lg.MAX_FAILS):
+                        async with http.post(base + "/api/web-login", json={"current_password": "x", "username": "a", "new_password": "abcdef"}) as r:
+                            assert r.status == 401
+                    async with http.post(base + "/api/web-login", json={"current_password": "pw1", "username": "a", "new_password": "abcdef"}) as r:
+                        assert r.status == 429
+            finally:
+                await runner.cleanup()
+    _run(run())

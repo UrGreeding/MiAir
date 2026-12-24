@@ -130,6 +130,10 @@ section { margin-top: 20px; }
 .group > * { position: relative; }
 label.row { cursor: pointer; }
 .row[hidden] { display: none; }
+/* 点进去的一行（右边带箭头） */
+.row-link { width: 100%; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.row-link:active { background: var(--surface-hover); }
+.row-link .chevron { color: var(--text-secondary); flex-shrink: 0; opacity: .6; }
 .row-text { min-width: 0; flex: 1; }
 .row-title { font-size: 15px; }
 .row-desc { font-size: 12.5px; color: var(--text-secondary); margin-top: 2px; }
