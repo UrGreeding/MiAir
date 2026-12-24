@@ -136,7 +136,9 @@ class TranscodeMixin:
                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
         if start > 0:
             cmd += ["-ss", f"{start:.3f}"]
-        cmd += ["-i", remote_url, "-vn", "-sn", "-dn",
+        # 地址来自局域网里的 DLNA 控制端，只许网络协议，防止 file:// 之类读本机文件
+        cmd += ["-protocol_whitelist", "http,https,tcp,tls,crypto,hls,httpproxy",
+                "-i", remote_url, "-vn", "-sn", "-dn",
                 "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2",
                 "-id3v2_version", "0", "-f", "mp3", "pipe:1"]
         return cmd

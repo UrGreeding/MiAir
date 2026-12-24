@@ -335,6 +335,7 @@ class ShairportAirPlayServer:
         for target in (self._meta_loop, self._watch_loop, self._mdns_loop):
             t = threading.Thread(target=target, daemon=True)
             t.start()
+            self._threads = [x for x in self._threads if x.is_alive()]
             self._threads.append(t)
 
         if not nqptp_running():
@@ -378,6 +379,7 @@ class ShairportAirPlayServer:
         for target in (self._pcm_loop, self._stderr_loop):
             t = threading.Thread(target=target, args=(self._proc,), daemon=True)
             t.start()
+            self._threads = [x for x in self._threads if x.is_alive()]
             self._threads.append(t)
 
     def _kill(self):

@@ -58,7 +58,10 @@ class SpeakerSyncMixin:
                         idle = True
 
                     if idle:
-                        await renderer.reset_to_idle()
+                        try:
+                            await renderer.reset_to_idle()
+                        except Exception as e:
+                            log.warning(f"[{renderer.friendly_name}] 重置为空闲失败: {e}")
                         renderer._stuck_paused_since = 0.0
                         continue
 
@@ -169,11 +172,16 @@ class SpeakerSyncMixin:
     async def _auto_resume_after_delay(self, udn: str, delay: int):
         """实验性功能：延迟后自动恢复播放"""
         try:
+            scheduled_at = time.time()
             await asyncio.sleep(delay)
             renderer = self.renderers.get(udn)
             if not renderer:
                 return
-            
+            if getattr(renderer, "_last_control_time", 0.0) > scheduled_at:
+                # 等的这几秒里手机自己按过暂停/播放等，以手机为准
+                log.info(f"[{renderer.friendly_name}] 等待期间手机有操作，不自动续播")
+                return
+
             # 检查当前状态是否仍然是PAUSED
             if renderer.transport_state == TRANSPORT_STATE_PAUSED:
                 log.info(f"[{renderer.friendly_name}] 自动恢复播放")

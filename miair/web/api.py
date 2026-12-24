@@ -35,7 +35,7 @@ def _mask_value(key: str, value: str) -> str:
     """
     if not value:
         return value
-    if key == "passToken":
+    if key == "passToken" or any(w in key.lower() for w in ("token", "security", "ssecurity")):
         return MASKED_TOKEN
     if key == "userId":
         if len(value) <= 3:

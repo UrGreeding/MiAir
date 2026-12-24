@@ -10,6 +10,11 @@ import time
 log = logging.getLogger("miair")
 
 
+def rtp_diff(a: int, b: int) -> int:
+    """a - b，按 32 位 RTP 时间戳回绕处理（结果在 ±2^31 之内）"""
+    return ((a - b + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+
+
 @dataclass
 class PacketData:
     """解码队列中的音频包"""
@@ -238,7 +243,7 @@ class PlaybackPacer:
                 self._startup_count = 0
             else:
                 # 后续同步: 计算漂移率
-                audio_elapsed = (play_at_rtp_ts - self._anchor_rtp_ts) / self._sample_rate
+                audio_elapsed = rtp_diff(play_at_rtp_ts, self._anchor_rtp_ts) / self._sample_rate
                 real_elapsed = now_perf - self._anchor_perf
                 if audio_elapsed > 0.5:
                     measured_rate = real_elapsed / audio_elapsed
@@ -283,7 +288,7 @@ class PlaybackPacer:
                 return True
 
             # 计算此帧应该释放的时刻
-            audio_offset = (rtp_timestamp - self._anchor_rtp_ts) / self._sample_rate
+            audio_offset = rtp_diff(rtp_timestamp, self._anchor_rtp_ts) / self._sample_rate
             target_perf = self._anchor_perf + audio_offset * self._drift_rate
 
         now = time.perf_counter()

@@ -33,6 +33,8 @@ class DLNARenderer:
         # 保存did以便快速访问
         self.did = speaker.did
         self._lock = asyncio.Lock()
+        # 每次 设地址/播放/暂停/停止/切歌 加一；还在准备的播放发现它变了就不再叫音箱播放
+        self._op_seq = 0
 
         # 传输状态
         self.transport_state = TRANSPORT_STATE_NO_MEDIA
@@ -129,6 +131,7 @@ class DLNARenderer:
         if is_video:
             log.info(f"[{self.friendly_name}] 视频地址，播放时只取声音: {uri[:80]}...")
 
+        self._op_seq += 1
         async with self._lock:
             self.current_uri = uri
             self.current_uri_metadata = metadata
@@ -177,6 +180,8 @@ class DLNARenderer:
 
         needs_transcode = self._needs_transcode()
         play_url = None
+        self._op_seq += 1
+        my_op = self._op_seq
 
         async with self._lock:
             if not self.current_uri:
@@ -236,6 +241,13 @@ class DLNARenderer:
 
         # 发送实际播放指令
         async with self._lock:
+            if self._op_seq != my_op:
+                # 准备期间（seek 等缓冲、转码）手机又发了停止/暂停/换歌，以后来的为准
+                log.info(f"[{self.friendly_name}] 播放准备期间有新操作，放弃这次播放")
+                if self.transport_state == TRANSPORT_STATE_TRANSITIONING:
+                    self.transport_state = TRANSPORT_STATE_STOPPED
+                self._play_grace_until = 0.0
+                return False
             success = await self.speaker.play_url(play_url)
             if success:
                 self.transport_state = TRANSPORT_STATE_PLAYING
@@ -282,6 +294,7 @@ class DLNARenderer:
         # 解决部分型号（如 L05C）通过 MiNA API 发送 stop/pause 无效的问题
         if self.abort_proxy_func:
             self.abort_proxy_func(self.udn)
+        self._op_seq += 1
 
         async with self._lock:
             if not self.speaker:
@@ -314,6 +327,7 @@ class DLNARenderer:
         # 停止后解除暂停屏蔽（暂停时会加入屏蔽集合）
         if self.resume_proxy_func:
             self.resume_proxy_func(self.udn)
+        self._op_seq += 1
 
         async with self._lock:
             if not self.speaker:
@@ -433,6 +447,9 @@ class DLNARenderer:
     async def next_track(self):
         """播放下一曲"""
         if self.next_uri:
+            self._op_seq += 1
+            my_op = self._op_seq
+            want_uri = self.next_uri
             # 先停止当前播放
             if self.abort_proxy_func:
                 self.abort_proxy_func(self.udn)
@@ -441,7 +458,11 @@ class DLNARenderer:
                 log.info(f"[{self.friendly_name}] 已停止当前播放，准备切换到下一曲")
                 # 增加延迟到 1.0s，确保音箱完全停止播放并清空硬件缓存
                 await asyncio.sleep(1.0)
-            
+            if self._op_seq != my_op or self.next_uri != want_uri:
+                # 等音箱停的这 1 秒里手机自己换了歌/停了，不能再用旧的「下一首」盖掉
+                log.info(f"[{self.friendly_name}] 切下一曲期间有新操作，放弃自动切歌")
+                return
+
             # 更新播放信息
             self.current_uri = self.next_uri
             self.current_uri_metadata = self.next_uri_metadata
@@ -459,6 +480,8 @@ class DLNARenderer:
                 if play_url == self.current_uri and self.proxy_url_func:
                     play_url = self.proxy_url_func(self.current_uri, self.udn)
                 async with self._lock:
+                    if self._op_seq != my_op:
+                        return
                     self.transport_state = TRANSPORT_STATE_TRANSITIONING
                 success = await self.speaker.play_url(play_url)
                 async with self._lock:
