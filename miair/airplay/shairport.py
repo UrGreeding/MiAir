@@ -184,8 +184,47 @@ def parse_pipe_items(buf: bytes) -> tuple[list[tuple[str, str, bytes]], bytes]:
     rest = buf[end:]
     # 尾巴里只留最后一个 <item> 起的部分，防止垃圾越积越多
     i = rest.rfind(b"<item>")
-    rest = rest[i:] if i >= 0 else b""
+    if i >= 0:
+        rest = rest[i:]
+    else:
+        # 「<item>」本身被切在两次读之间（尾巴是 b"<it" 这种）：留着，不然下一条开头就丢了
+        k = rest.rfind(b"<")
+        rest = rest[k:] if k >= 0 and b"<item>".startswith(rest[k:]) else b""
     return items, rest
+
+
+class MetaPipeParser:
+    """一块块喂元数据管道读到的内容，收到完整的 </item> 才解析。
+
+    封面图之类的大条目会分几百次读进来。旧写法每读 4KB 就把攒下的整个用正则重扫一遍，
+    2MB 的一条在 .10 上要两分钟以上，这期间一直拿着 GIL，收声音的线程抢不到时间，
+    shairport 只好扔「晚到」的包（2026-12-24 QQ 音乐一会卡一会卡）。
+    现在没见到 </item> 就只存着；一直不结束的超过 MAX_PENDING 就扔掉。"""
+    MAX_PENDING = 8 * 1024 * 1024
+    _END = b"</item>"
+
+    def __init__(self):
+        self._parts: list[bytes] = []
+        self.pending_bytes = 0
+        self._tail = b""     # 上一块的最后几个字节：结束标记可能被切在两次读之间
+
+    def feed(self, chunk: bytes) -> list[tuple[str, str, bytes]]:
+        if not chunk:
+            return []
+        probe = self._tail + chunk
+        self._parts.append(chunk)
+        self.pending_bytes += len(chunk)
+        self._tail = probe[-(len(self._END) - 1):]
+        if self._END not in probe:
+            if self.pending_bytes > self.MAX_PENDING:
+                log.warning(f"AirPlay 2: 元数据一条超过 {self.MAX_PENDING // 1024 // 1024}MB 还没结束，丢掉")
+                self._parts, self.pending_bytes = [], 0
+            return []
+        items, rest = parse_pipe_items(b"".join(self._parts))
+        self._parts = [rest] if rest else []
+        self.pending_bytes = len(rest)
+        self._tail = rest[-(len(self._END) - 1):]
+        return items
 
 
 def clamp_offset(v) -> float:
@@ -535,13 +574,12 @@ class ShairportAirPlayServer:
         while self._running:
             try:
                 with open(self._meta_pipe, "rb", buffering=0) as f:
-                    buf = b""
+                    parser = MetaPipeParser()
                     while self._running:
                         chunk = f.read(4096)
                         if not chunk:
                             break
-                        items, buf = parse_pipe_items(buf + chunk)
-                        for item in items:
+                        for item in parser.feed(chunk):
                             self.handle_metadata(*item)
             except OSError:
                 time.sleep(1.0)

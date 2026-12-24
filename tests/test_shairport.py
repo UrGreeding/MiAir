@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import base64
 import math
 import os
 import struct
@@ -412,3 +413,50 @@ def test_pbeg_records_begin_time():
     s._lock = threading.Lock()
     s.handle_metadata("ssnc", "pbeg", b"")
     assert time.time() - s.last_begin_at < 1
+
+
+def _big_item(n_bytes: int) -> bytes:
+    """一条很大的元数据（封面图之类），base64 每 76 个字符换行"""
+    b64 = base64.b64encode(os.urandom(n_bytes))
+    b64 = b"\n".join(b64[i:i + 76] for i in range(0, len(b64), 76))
+    return (b"<item><type>73736e63</type><code>50494354</code><length>%d</length>\n"
+            b'<data encoding="base64">\n' % n_bytes + b64 + b"</data></item>\n")
+
+
+def test_big_metadata_item_does_not_hog_cpu():
+    """一条很大的元数据一点点传过来，不能越攒越慢、占满 CPU。
+
+    2026-12-24 22:13：QQ 音乐切歌后，读元数据的线程一直占 98% CPU（卡在
+    parse_pipe_items 里，拿着 GIL），收声音的线程抢不到时间，shairport 每秒扔几十个
+    「晚到」的包，听着一会卡一会卡。旧写法每读 4KB 就把攒下的整个重扫一遍。"""
+    data = (b"<item><type>73736e63</type><code>70626567</code><length>0</length></item>\n"
+            + _big_item(1_500_000)
+            + b"<item><type>73736e63</type><code>70656e64</code><length>0</length></item>\n")
+    parser = sp.MetaPipeParser()
+    got = []
+    t0 = time.perf_counter()
+    for i in range(0, len(data), 4096):        # _meta_loop 一次读 4096
+        got += parser.feed(data[i:i + 4096])
+    cost = time.perf_counter() - t0
+    assert [c for _, c, _ in got] == ["pbeg", "PICT", "pend"], [c for _, c, _ in got]
+    assert len(got[1][2]) == 1_500_000
+    assert cost < 1.0, f"解析 2MB 元数据用了 {cost:.1f}s，应该一下就完"
+
+
+def test_meta_parser_split_anywhere_and_garbage_capped():
+    """结束标记被切在两次读之间也能认出来；一直不结束的垃圾不会无限攒"""
+    raw = (b"<item><type>73736e63</type><code>70626567</code><length>0</length></item>\n"
+           b"<item><type>73736e63</type><code>70656e64</code><length>0</length></item>\n")
+    for step in (1, 3, 7, 50):
+        p = sp.MetaPipeParser()
+        got = []
+        for i in range(0, len(raw), step):
+            got += p.feed(raw[i:i + step])
+        assert [c for _, c, _ in got] == ["pbeg", "pend"], (step, got)
+    p = sp.MetaPipeParser()
+    p.feed(b"<item>" + b"A" * 4096)
+    for _ in range(4000):                       # 16MB 一直不结束
+        p.feed(b"A" * 4096)
+    assert p.pending_bytes <= sp.MetaPipeParser.MAX_PENDING + 4096
+    # 之后正常的还能解析
+    assert [c for _, c, _ in p.feed(raw)] == ["pbeg", "pend"]
