@@ -433,6 +433,68 @@ def test_backlog_before_connect_is_cut():
     assert behind <= 0.4, f"音箱连上时收到的第一块比最新的晚 {behind:.2f}s，应该削到 0.3 秒左右"
 
 
+
+
+def test_source_gap_keeps_speaker_fed():
+    """暂停/快进时 shairport 有一秒多什么都不出，然后一下子补来半秒（.10 2026-12-25 01:35:53 实测：
+    音箱那 2 秒只拉到 0.9 秒的量）。音箱没东西可放就会停下重新缓冲，从此一直晚一秒多，
+    每快进一次多晚一次。应该：断档时马上补静音让音箱一直有得放；声音回来后把补多的扣回来，
+    总量和真实时间对得上。"""
+    async def run():
+        srv = asm.AudioStreamServer("127.0.0.1", 0)
+        await srv.start()
+        srv.start_streaming()
+        stop = threading.Event()
+
+        def produce():
+            t0, i = time.monotonic(), 0
+            gap_at, gap_len, burst = 1.5, 1.1, 0.5
+            gapped = False
+            while not stop.is_set():
+                now = time.monotonic() - t0
+                if not gapped and now >= gap_at:
+                    gapped = True
+                    time.sleep(gap_len)                       # 断档
+                    for _ in range(int(burst / CHUNK_SEC)):   # 一下子补来半秒
+                        srv.write_pcm(_chunk(i)); i += 1
+                    t0 -= 0                                   # 之后照实时
+                    base = time.monotonic(); n0 = i
+                    while not stop.is_set():
+                        srv.write_pcm(_chunk(i)); i += 1
+                        d = base + (i - n0) * CHUNK_SEC - time.monotonic()
+                        if d > 0:
+                            time.sleep(d)
+                    return
+                srv.write_pcm(_chunk(i)); i += 1
+                d = t0 + i * CHUNK_SEC - time.monotonic()
+                if d > 0:
+                    time.sleep(d)
+        th = threading.Thread(target=produce, daemon=True)
+        r, w = await _open_speaker(srv.port)
+        d = _Dechunk(r)
+        try:
+            await d.read(44)
+            th.start()
+            t_start = time.monotonic()
+            got, last_t, max_gap = 0, time.monotonic(), 0.0
+            while time.monotonic() - t_start < 5.0:
+                blk = await asyncio.wait_for(d.read(1024), 5)
+                now = time.monotonic()
+                max_gap = max(max_gap, now - last_t)
+                last_t = now
+                got += len(blk)
+            elapsed = time.monotonic() - t_start
+            return max_gap, got / BPS - elapsed
+        finally:
+            stop.set()
+            w.close()
+            srv.stop_streaming()
+            await srv.stop()
+    max_gap, extra = asyncio.run(run())
+    assert max_gap < 0.45, f"断档时音箱有 {max_gap:.2f}s 没收到任何东西（会停下重新缓冲）"
+    assert abs(extra) < 0.3, f"收到的声音比真实时间多/少了 {extra:+.2f}s（补的静音没扣回来）"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
