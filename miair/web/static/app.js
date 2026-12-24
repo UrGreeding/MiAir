@@ -65,9 +65,9 @@
                 renderDeviceList(data.device_list, data.mi_did || '');
             } else if (!data.has_account && withDeviceList) {
                 document.getElementById('device-list').innerHTML = `
-                    <div style="text-align:center; padding:40px;">
-                        <p style="color:var(--text-muted); font-size:14px; margin-bottom:16px;">请先配置小米账号以发现设备</p>
-                        <button class="btn btn-primary" onclick="openAccountModal()">配置账号</button>
+                    <div class="empty">
+                        <p>先登录小米账号，才能找到音箱</p>
+                        <button class="btn btn-primary" onclick="openAccountModal()">登录小米账号</button>
                     </div>
                 `;
             }
@@ -108,8 +108,8 @@
             document.getElementById('input-airplay2-offset').value = data.airplay2_latency_offset;
         }
         document.getElementById('airplay2-hint').textContent = data.airplay2_available
-            ? '当前镜像带 AirPlay 2'
-            : '当前镜像没有 shairport-sync，只能用 AirPlay 1';
+            ? '已装好 AirPlay 2'
+            : '这个版本没有 AirPlay 2，只能用 AirPlay 1';
         toggleDefaultVolume();
 
         // 保存初始值快照，用于变更检测
@@ -128,14 +128,8 @@
 
     function toggleDefaultVolume() {
         const follow = document.getElementById('chk-follow-volume').checked;
-        const div = document.getElementById('div-default-volume');
-        if (follow) {
-            div.style.opacity = '0.5';
-            div.style.pointerEvents = 'none';
-        } else {
-            div.style.opacity = '1';
-            div.style.pointerEvents = 'auto';
-        }
+        // 跟随音箱音量时，「开始播放时的音量」用不上，直接收起来
+        document.getElementById('div-default-volume').hidden = follow;
     }
 
     async function checkUpdate(currentVersion) {
@@ -362,7 +356,7 @@
 
         if (data.dlna_running) {
             bar.className = 'status-bar status-running';
-            text.textContent = `服务运行中 · ${data.renderers_count} 个渲染器正活跃`;
+            text.textContent = `运行中 · ${data.renderers_count} 台音箱可以投送`;
         } else if (!data.has_account) {
             bar.className = 'status-bar status-stopped';
             text.textContent = '等待配置小米账号';
@@ -371,7 +365,7 @@
             text.textContent = '已登录，请选择设备';
         } else {
             bar.className = 'status-bar status-stopped';
-            text.textContent = '服务已就绪...';
+            text.textContent = '准备好了';
         }
     }
 
@@ -416,7 +410,7 @@
         const selectedList = selectedDids ? selectedDids.split(',') : [];
 
         if (!devices.length) {
-            container.innerHTML = '<div style="text-align:center; padding:20px; color:var(--text-muted);">未发现任何设备，请检查账号是否配置正确</div>';
+            container.innerHTML = '<div class="empty">没找到音箱，检查一下小米账号是否登录正确</div>';
             return;
         }
 
@@ -441,12 +435,12 @@
                         <span>${info.model} · ${dev.hardware}</span>
                         <label class="compatibility-label" onclick="event.stopPropagation()">
                             <input type="checkbox" class="compatibility-checkbox" data-did="${did}" ${isCompatibilityMode ? 'checked' : ''}>
-                            <span style="font-size: 11px; color: var(--text-secondary);">兼容模式</span>
+                            <span>兼容模式</span>
                         </label>
                     </div>
                 </div>
                 <div class="device-checkbox">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${isSelected ? 'var(--accent)' : 'var(--text-muted)'}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
                         <polyline points="20 6 9 17 4 12"></polyline>
                     </svg>
                 </div>
@@ -470,13 +464,7 @@
     }
 
     function toggleDevice(el, did) {
-        el.classList.toggle('selected');
-        const svg = el.querySelector('.device-checkbox svg');
-        if (el.classList.contains('selected')) {
-            svg.setAttribute('stroke', 'var(--accent)');
-        } else {
-            svg.setAttribute('stroke', 'var(--text-muted)');
-        }
+        el.classList.toggle('selected');   // 勾的颜色跟着 .selected 走（样式里定）
     }
 
     async function saveSelection() {
@@ -628,7 +616,7 @@
     function renderRenderers(speakers) {
         const container = document.getElementById('renderers-list');
         if (!speakers.length) {
-            container.innerHTML = '<div style="text-align:center; padding:30px; color:var(--text-muted); font-size:14px;">暂无媒体</div>';
+            container.innerHTML = '<div class="empty">没有在播放</div>';
             return;
         }
 

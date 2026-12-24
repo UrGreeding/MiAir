@@ -11,190 +11,172 @@
 </head>
 
 <body>
-    <div class="bg-blobs">
-        <div class="blob blob-1"></div>
-        <div class="blob blob-2"></div>
-        <div class="blob blob-3"></div>
-    </div>
-    <div class="container">
-        <nav>
-            <div class="nav-top">
-                <div class="logo">
-                    MiAir
-                    <span id="update-link"></span>
-                </div>
-                <div class="nav-actions">
-                    <button class="btn btn-secondary" onclick="openAccountModal()">
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
-                            <circle cx="12" cy="7" r="4"></circle>
-                        </svg>
-                        管理账号
-                    </button>
-                    <button class="btn btn-secondary" id="btn-logout" style="display:none" onclick="logout()">
-                        退出
-                    </button>
+    <div class="page">
+        <header class="top">
+            <div class="brand">
+                <img src="./static/weblogo.png" alt="" class="brand-logo">
+                <div>
+                    <h1 class="logo">MiAir <span id="update-link"></span></h1>
+                    <div class="tagline">小爱音箱的 AirPlay · DLNA 接收</div>
                 </div>
             </div>
-            <div class="tagline">为小爱音箱添加 DLNA / AirPlay 投送支持</div>
-        </nav>
+            <div class="nav-actions">
+                <button class="btn btn-ghost" onclick="openAccountModal()" title="小米账号">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+                        <circle cx="12" cy="7" r="4"></circle>
+                    </svg>
+                    <span>小米账号</span>
+                </button>
+                <button class="btn btn-ghost" id="btn-logout" style="display:none" onclick="logout()">退出</button>
+            </div>
+        </header>
 
         <div id="status-bar" class="status-bar status-stopped">
             <span class="status-dot"></span>
-            <span id="status-text">正在同步状态...</span>
+            <span id="status-text">正在读取状态…</span>
         </div>
 
-        <div class="main-grid">
-            <!-- Left: Devices -->
-            <div class="card">
-                <div class="card-header">
-                    <span class="card-title">
-                        设备列表
-                    </span>
-                </div>
-
-                <div id="device-list">
-                    <div style="text-align: center; padding: 40px; color: var(--text-muted);">
-                        正在加载设备列表...
+        <main class="layout">
+            <div class="col">
+                <section>
+                    <h2 class="group-title">音箱</h2>
+                    <div class="group" id="device-list">
+                        <div class="empty">正在读取音箱…</div>
                     </div>
-                </div>
+                    <p class="group-note">点一下选中要接管的音箱；名字可以直接改，就是手机投送时看到的名字。</p>
+                    <div class="save-row">
+                        <div class="tip" id="tip-save"></div>
+                        <button class="btn btn-primary" id="btn-save" disabled onclick="saveSelection()">保存音箱</button>
+                    </div>
+                </section>
 
-                <div style="display: flex; justify-content: flex-end; margin-top: 16px;">
-                    <button class="btn btn-primary" id="btn-save" disabled onclick="saveSelection()">
-                        应用
-                    </button>
-                </div>
-
-                <div class="tip" id="tip-save"></div>
+                <section>
+                    <h2 class="group-title">播放状态</h2>
+                    <div class="group" id="renderers-list">
+                        <div class="empty">没有在播放</div>
+                    </div>
+                </section>
             </div>
 
-            <!-- Center: Status -->
-            <div class="card">
-                <div class="card-header">
-                    <span class="card-title">
-                        渲染器媒体状态
-                    </span>
-                </div>
-                <div id="renderers-list">
-                    <div style="text-align: center; padding: 30px; color: var(--text-muted); font-size: 14px;">
-                        暂无媒体
+            <div class="col">
+                <section>
+                    <h2 class="group-title">播放</h2>
+                    <div class="group">
+                        <label class="row">
+                            <div class="row-text">
+                                <div class="row-title">被打断后自动接着放</div>
+                                <div class="row-desc">小爱报时、闹钟、语音唤醒打断后，等一会儿自动继续</div>
+                            </div>
+                            <span class="switch">
+                                <input type="checkbox" id="chk-auto-resume">
+                                <span class="slider"></span>
+                            </span>
+                        </label>
+                        <div class="row">
+                            <div class="row-text">
+                                <div class="row-title">接着放之前等</div>
+                            </div>
+                            <div class="row-input">
+                                <input type="number" class="form-input form-input-sm" id="input-resume-delay" value="5" min="1" max="15">
+                                <span class="unit">秒</span>
+                            </div>
+                        </div>
+                        <label class="row">
+                            <div class="row-text">
+                                <div class="row-title">出问题时自动重启</div>
+                                <div class="row-desc">服务或网络出故障时自动重新启动</div>
+                            </div>
+                            <span class="switch">
+                                <input type="checkbox" id="chk-auto-restart">
+                                <span class="slider"></span>
+                            </span>
+                        </label>
                     </div>
+                </section>
+
+                <section>
+                    <h2 class="group-title">音量</h2>
+                    <div class="group">
+                        <label class="row">
+                            <div class="row-text">
+                                <div class="row-title">跟随音箱当前音量</div>
+                                <div class="row-desc">开始播放时不改音箱音量</div>
+                            </div>
+                            <span class="switch">
+                                <input type="checkbox" id="chk-follow-volume" checked onchange="toggleDefaultVolume()">
+                                <span class="slider"></span>
+                            </span>
+                        </label>
+                        <div class="row row-stack" id="div-default-volume">
+                            <div class="row-line">
+                                <div class="row-title">开始播放时的音量</div>
+                                <span id="volume-display" class="row-value">38%</span>
+                            </div>
+                            <input type="range" id="input-default-volume" min="1" max="100" value="38"
+                                oninput="document.getElementById('volume-display').textContent = this.value + '%'">
+                        </div>
+                    </div>
+                </section>
+
+                <section>
+                    <h2 class="group-title">AirPlay</h2>
+                    <div class="group">
+                        <div class="row row-stack">
+                            <div class="row-line">
+                                <div class="row-title">接收方式</div>
+                            </div>
+                            <select class="form-input" id="input-airplay-mode">
+                                <option value="auto">自动（有 AirPlay 2 就用）</option>
+                                <option value="ap2">AirPlay 2（看视频声画同步）</option>
+                                <option value="ap1">AirPlay 1（内置）</option>
+                            </select>
+                            <div class="row-desc" id="airplay2-hint"></div>
+                        </div>
+                        <div class="row">
+                            <div class="row-text">
+                                <div class="row-title">声音提前量</div>
+                                <div class="row-desc">-0.5 到 0，只对 AirPlay 2 有效</div>
+                            </div>
+                            <div class="row-input">
+                                <input type="number" class="form-input form-input-sm" id="input-airplay2-offset" step="0.1" min="-0.5" max="0" value="0">
+                                <span class="unit">秒</span>
+                            </div>
+                        </div>
+                    </div>
+                    <p class="group-note">看视频时声音比画面晚，就把提前量往负数调。最多 -0.5：B 站等视频 App 只比画面早约 0.7 秒把声音发过来，调得更多会完全没声音。听歌不受影响。</p>
+                </section>
+
+                <section>
+                    <details class="advanced">
+                        <summary class="group-title">端口</summary>
+                        <div class="group">
+                            <div class="row">
+                                <div class="row-text"><div class="row-title">DLNA 端口</div></div>
+                                <input type="number" class="form-input form-input-md" id="input-dlna-port" placeholder="8200">
+                            </div>
+                            <div class="row">
+                                <div class="row-text"><div class="row-title">网页端口</div></div>
+                                <input type="number" class="form-input form-input-md" id="input-web-port" placeholder="8300">
+                            </div>
+                        </div>
+                        <p class="group-note">一般不用改；改了要重启后生效。</p>
+                    </details>
+                </section>
+
+                <div class="save-row">
+                    <div class="tip" id="tip-experimental"></div>
+                    <button class="btn btn-primary" id="btn-save-experimental" onclick="saveExperimental()">保存设置</button>
                 </div>
             </div>
+        </main>
 
-            <!-- Right: Settings -->
-            <div class="card">
-                <div class="card-header">
-                    <span class="card-title">
-                        配置选项
-                    </span>
-                </div>
-
-                <div class="section">
-                    <span class="section-title">实验性配置</span>
-                    <div class="toggle-row">
-                        <div class="toggle-info">
-                            <div class="toggle-title">打断后续播 (Auto-Resume)</div>
-                            <div class="toggle-desc">被语音唤醒等操作打断后自动恢复播放</div>
-                        </div>
-                        <label class="switch">
-                            <input type="checkbox" id="chk-auto-resume">
-                            <span class="slider"></span>
-                        </label>
-                    </div>
-
-                    <div class="toggle-row" style="margin-top: 16px;">
-                        <div class="toggle-info">
-                            <div class="toggle-title">自动故障应对</div>
-                            <div class="toggle-desc">当检测到服务或网络发生故障时，将尝试自动重新启动</div>
-                        </div>
-                        <label class="switch">
-                            <input type="checkbox" id="chk-auto-restart">
-                            <span class="slider"></span>
-                        </label>
-                    </div>
-
-                    <div style="margin-top: 16px; display: flex; align-items: center; gap: 12px;">
-                        <span style="font-size: 13px; color: var(--text-secondary);">续播延迟 (秒)</span>
-                        <input type="number" class="form-input" id="input-resume-delay"
-                            style="width: 70px; padding: 6px 10px;" value="5" min="1" max="15">
-                    </div>
-
-                    <div style="margin-top: 20px; opacity: 0.5; pointer-events: none;" id="div-default-volume">
-                        <div
-                            style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                            <span style="font-size: 13px; color: var(--text-secondary);">默认音量级别</span>
-                            <span id="volume-display"
-                                style="font-size: 13px; color: var(--text); font-weight: 600;">38%</span>
-                        </div>
-                        <input type="range" id="input-default-volume" min="1" max="100" value="38"
-                            style="width: 100%; accent-color: var(--accent); cursor: pointer;"
-                            oninput="document.getElementById('volume-display').textContent = this.value + '%'">
-                        <div
-                            style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-                            <span>1</span>
-                            <span>38</span>
-                            <span>100</span>
-                        </div>
-                    </div>
-
-                    <div class="toggle-row" style="margin-top: 16px;">
-                        <div class="toggle-info">
-                            <div class="toggle-desc">跟随设备当前音量级别</div>
-                        </div>
-                        <label class="switch">
-                            <input type="checkbox" id="chk-follow-volume" checked onchange="toggleDefaultVolume()">
-                            <span class="slider"></span>
-                        </label>
-                    </div>
-                </div>
-
-                <div class="section">
-                    <span class="section-title">AirPlay</span>
-                    <div class="form-group">
-                        <label class="form-label">接收方式</label>
-                        <select class="form-input" id="input-airplay-mode">
-                            <option value="auto">自动（有 AirPlay 2 就用）</option>
-                            <option value="ap2">AirPlay 2（shairport-sync，看视频声画同步）</option>
-                            <option value="ap1">AirPlay 1（内置）</option>
-                        </select>
-                        <div class="toggle-desc" id="airplay2-hint" style="margin-top: 6px;"></div>
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">AirPlay 2 声音提前量（秒）</label>
-                        <input type="number" class="form-input" id="input-airplay2-offset" step="0.1" min="-0.5" max="0" value="0">
-                        <div class="toggle-desc" style="margin-top: 6px;">看视频时声音比画面晚就往负数调，音箱会提前这么多出声，范围 -0.5 到 0。不能再往前：B 站等视频 App 只比画面提前约 0.7 秒把声音发过来，设得更大会完全没声音。听歌不受影响；只对 AirPlay 2 有效</div>
-                    </div>
-                </div>
-
-                <div class="section">
-                    <span class="section-title">网络设置</span>
-                    <div class="form-group">
-                        <label class="form-label">DLNA 端口</label>
-                        <input type="number" class="form-input" id="input-dlna-port" placeholder="8200">
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">Web 管理端口</label>
-                        <input type="number" class="form-input" id="input-web-port" placeholder="8300">
-                    </div>
-                </div>
-
-                <div style="display: flex; justify-content: flex-end;">
-                    <button class="btn btn-primary" id="btn-save-experimental" onclick="saveExperimental()">
-                        应用
-                    </button>
-                </div>
-
-                <div class="tip" id="tip-experimental"></div>
-            </div>
-        </div>
-
-        <div style="text-align: center; margin-top: 40px; color: var(--text-muted); font-size: 12px;">
+        <footer class="footer">
             <a href="https://github.com/KiriChen-Wind/MiAir" class="footer-link" target="_blank">MiAir</a>
-            <span id="version-text">V0.8.5-alpha</span> by
+            <span id="version-text">V0.8.5-alpha</span> · 原作者
             <a href="https://github.com/KiriChen-Wind" class="footer-link" target="_blank">KiriChen</a>
-        </div>
+        </footer>
     </div>
 
     <!-- Account Modal -->

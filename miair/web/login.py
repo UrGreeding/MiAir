@@ -27,7 +27,7 @@ COOKIE_NAME = "miair_session"
 COOKIE_MAX_AGE = 30 * 24 * 3600
 MAX_FAILS = 5
 LOCK_SEC = 120
-OPEN_PATHS = {"/login", "/api/login"}
+OPEN_PATHS = {"/login", "/api/login", "/static/weblogo.png"}   # 登录页要显示图标
 
 
 LOGIN_HTML = """<!DOCTYPE html>
@@ -35,27 +35,32 @@ LOGIN_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MiAir 登录</title>
 <style>
-:root { color-scheme: light dark; --bg:#f4f5f7; --card:#fff; --fg:#1d1d1f; --sub:#6e6e73; --line:#d2d2d7; --acc:#ff6900; }
-@media (prefers-color-scheme: dark) { :root { --bg:#111; --card:#1c1c1e; --fg:#f5f5f7; --sub:#a1a1a6; --line:#3a3a3c; } }
+:root { color-scheme: light dark; --bg:#f2f2f7; --card:#fff; --fg:#1c1c1e; --sub:#6b6b72; --line:rgba(60,60,67,.14);
+        --field:#f2f2f7; --acc:#0a7aff; --ring:rgba(10,122,255,.25); }
+@media (prefers-color-scheme: dark) { :root { --bg:#000; --card:#1c1c1e; --fg:#f2f2f7; --sub:#a1a1a8;
+        --line:rgba(84,84,88,.5); --field:#2c2c2e; --acc:#3d9bff; --ring:rgba(61,155,255,.3); } }
 * { box-sizing: border-box; }
 body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
        background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; }
 form { width:min(340px, 90vw); background:var(--card); border-radius:16px; padding:28px 24px;
-       box-shadow:0 8px 30px rgba(0,0,0,.08); }
+       box-shadow:0 1px 2px rgba(0,0,0,.04); }
+.logo { width:48px; height:48px; border-radius:12px; display:block; margin-bottom:12px; }
 h1 { margin:0 0 4px; font-size:22px; }
 p.sub { margin:0 0 20px; color:var(--sub); font-size:14px; }
 label { display:block; font-size:13px; color:var(--sub); margin:12px 0 6px; }
 input { width:100%; padding:11px 12px; font-size:16px; border:1px solid var(--line); border-radius:10px;
-        background:transparent; color:var(--fg); }
-button { width:100%; margin-top:20px; padding:12px; font-size:16px; border:0; border-radius:10px;
-         background:var(--acc); color:#fff; cursor:pointer; }
+        background:var(--field); color:var(--fg); outline:none; font-family:inherit; }
+input:focus { border-color:var(--acc); box-shadow:0 0 0 3px var(--ring); }
+button { width:100%; margin-top:20px; padding:12px; font-size:16px; font-weight:600; border:0; border-radius:10px;
+         background:var(--acc); color:#fff; cursor:pointer; font-family:inherit; }
 button:disabled { opacity:.6; }
 #err { min-height:20px; margin-top:12px; color:#e5484d; font-size:14px; }
 </style></head>
 <body>
 <form id="f">
+  <img class="logo" src="./static/weblogo.png" alt="">
   <h1>MiAir</h1>
-  <p class="sub">请先登录</p>
+  <p class="sub">登录后才能管理</p>
   <label for="u">用户名</label>
   <input id="u" name="username" autocomplete="username" required>
   <label for="p">密码</label>

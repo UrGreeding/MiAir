@@ -58,3 +58,22 @@ def test_index_assets_versioned_and_served():
 
     with tempfile.TemporaryDirectory() as d:
         asyncio.run(go(d))
+
+
+def test_every_element_the_script_uses_exists():
+    """页面重画后，脚本里 getElementById 找的元素都还在（少一个，那块功能就静悄悄地坏了）"""
+    static = os.path.join(os.path.dirname(__file__), "..", "miair", "web", "static")
+    html = open(os.path.join(static, "index.html"), encoding="utf-8").read()
+    js = open(os.path.join(static, "app.js"), encoding="utf-8").read()
+    ids = set(re.findall(r"""getElementById\(['"]([\w-]+)['"]\)""", js))
+    have = set(re.findall(r'id="([\w-]+)"', html))
+    # 脚本自己生成的（弹窗里动态插的）不算
+    missing = sorted(i for i in ids - have if f"id=\"{i}\"" not in js and f"id='{i}'" not in js)
+    assert not missing, f"页面里找不到：{missing}"
+
+
+def test_login_page_logo_open_without_login():
+    """登录页要显示图标，图标不能也被挡在登录后面"""
+    from miair.web.login import OPEN_PATHS, LOGIN_HTML
+    assert "/static/weblogo.png" in OPEN_PATHS
+    assert "weblogo.png" in LOGIN_HTML
