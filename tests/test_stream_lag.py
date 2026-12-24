@@ -174,30 +174,41 @@ def test_no_trim_when_speaker_keeps_up():
 
 
 def test_no_trim_when_speaker_reads_in_bursts():
-    """2.4G Wi-Fi 省电时音箱一阵一阵地收（每 0.3 秒收一次），也不能误扔"""
-    lags, trimmed, _ = asyncio.run(_session([("play", 4.0)], burst_sec=0.3))
-    assert trimmed == 0, f"一阵一阵收却扔了 {trimmed}ms"
+    """2.4G Wi-Fi 省电时音箱一阵一阵地收（每 0.3 秒、1 秒收一次），也不能误扔"""
+    for burst in (0.3, 1.0):
+        lags, trimmed, _ = asyncio.run(_session([("play", 4.0)], burst_sec=burst))
+        assert trimmed == 0, f"每 {burst} 秒收一次却扔了 {trimmed}ms"
+
+
+def test_short_hiccups_are_not_trimmed():
+    """音箱 Wi-Fi 顿一下（1 秒、2 秒）不能扔声音：扔一次就是听得见的一下卡顿。
+
+    2026-12-24 19:00：门槛 0.5 秒时，10 分钟里扔了 17 次（多数 0.32 秒），
+    用户听着「很容易卡顿」。顿一两秒的积压留着，音箱恢复后照常放，只是晚一点。"""
+    for stall in (1.0, 2.0):
+        lags, trimmed, _ = asyncio.run(_session([("play", 1.0), ("stall", stall), ("play", 1.5)]))
+        assert trimmed == 0, f"只顿了 {stall} 秒却扔了 {trimmed}ms"
 
 
 def test_long_stall_recovers():
-    """卡 8 秒（比 3.2 秒的队列上限还长）也能追回来"""
+    """卡 8 秒（比 5 秒的队列上限还长）也能追回来"""
     lags, trimmed, last = asyncio.run(_session([("play", 1.0), ("stall", 8.0), ("play", 2.0)]))
-    assert last > 0 and lags[-1] < 1.2, lags
-    assert trimmed > 5000, trimmed
+    assert last > 0 and lags[-1] < 3.5, lags
+    assert trimmed > 3000, trimmed
 
 
 def test_many_short_stalls_do_not_add_up():
-    """反复小卡（0.8 秒）五次，延迟不能一次次往上加"""
-    script = [("play", 1.0)] + [("stall", 0.8), ("play", 1.0)] * 5
+    """反复小卡（0.8 秒）八次，延迟不能一次次往上加（不追的话会到 6 秒多）"""
+    script = [("play", 1.0)] + [("stall", 0.8), ("play", 1.0)] * 8
     lags, _, _ = asyncio.run(_session(script))
-    assert max(lags) < 1.2, lags
+    assert max(lags) < 3.6, lags
 
 
 def test_lag_does_not_pile_up_after_stall():
-    lag, last = asyncio.run(_measure_lag_after_stall(3.0))
+    lag, last = asyncio.run(_measure_lag_after_stall(5.0))
     assert last > 0, "卡完以后应该还能收到声音"
-    # 修之前：卡 3 秒，延迟就多 3 秒左右，而且一直这样
-    assert lag < 1.2, f"卡了 3 秒以后延迟 {lag:.2f}s，应该追回到 1.2 秒以内"
+    # 不追的话：卡 5 秒，延迟就多 5 秒左右，而且一直这样
+    assert lag < 3.5, f"卡了 5 秒以后延迟 {lag:.2f}s，应该追回到 3.5 秒以内"
 
 
 def test_two_stalls_do_not_add_up():
@@ -227,7 +238,7 @@ def test_two_stalls_do_not_add_up():
 
             lags = []
             await play(1.0)
-            for _ in range(2):
+            for _ in range(3):
                 await asyncio.sleep(2.0)
                 await play(1.5)
                 lags.append((prod.latest - last) * CHUNK_SEC)
@@ -239,7 +250,7 @@ def test_two_stalls_do_not_add_up():
             await srv.stop()
 
     lags = asyncio.run(run())
-    assert max(lags) < 1.2, f"卡两次以后延迟 {lags}，不应该一次比一次多"
+    assert max(lags) < 3.6, f"卡三次以后延迟 {lags}，不应该一次比一次多（不追的话到 6 秒）"
 
 
 def test_reconnect_new_connection_takes_over():
@@ -292,15 +303,15 @@ def test_backlog_trimmed_only_while_speaker_connected():
     while n * CHUNK < 2.0 * BPS:
         srv.write_pcm(_chunk(n)); n += 1
     assert srv._audio_queue.queued_bytes / BPS > 1.8
-    # 音箱连着却不拉（卡住了）：积压不能超过半秒多
+    # 音箱连着却不拉（卡住了）：积压不能超过 3 秒多
     srv._audio_queue.clear()
     srv._has_clients = True
-    for _ in range(int(3.0 * BPS / CHUNK)):
+    for _ in range(int(6.0 * BPS / CHUNK)):
         srv.write_pcm(_chunk(n)); n += 1
-    assert srv._audio_queue.queued_bytes / BPS <= 0.6, srv._audio_queue.queued_bytes / BPS
+    assert srv._audio_queue.queued_bytes / BPS <= 3.1, srv._audio_queue.queued_bytes / BPS
     # 留下的是最新的那些
     first = srv._audio_queue.get_nowait()
-    assert struct.unpack_from("<I", first)[0] > n - int(0.6 * BPS / CHUNK) - 1
+    assert struct.unpack_from("<I", first)[0] > n - int(3.1 * BPS / CHUNK) - 1
 
 
 if __name__ == "__main__":

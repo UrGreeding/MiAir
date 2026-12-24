@@ -210,7 +210,7 @@ async def run(args) -> dict:
 
     pull = None
     if args.puller == "proc":
-        # 提前起好，别让它的启动时间算进「音箱迟迟不来拉」（队列攒满 3.2 秒会扔最旧的）
+        # 提前起好，别让它的启动时间算进「音箱迟迟不来拉」（队列攒满会扔最旧的）
         pull = await asyncio.create_subprocess_exec(sys.executable, "-c", PULL_SCRIPT, str(args.seconds),
                                                     "/tmp/e2e/pulled.raw", stdin=asyncio.subprocess.PIPE)
     sender = None
