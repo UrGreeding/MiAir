@@ -49,6 +49,10 @@ _CATCHUP_KEEP_SEC = 1.5
 _DRAIN_START_SEC = 0.5
 _DRAIN_STOP_SEC = 0.35
 _DRAIN_SPEEDUP = 0.01
+# 音箱连上时先把积压削到 0.3 秒再发：连上之前（等小米云转一圈，1～3 秒）积下的，音箱一连上
+# 会一口气全拉走存进它自己的缓冲，miair 这边马上空了，加速、扔旧都管不着，
+# 这一两秒就一直藏在音箱里（2026-12-24 B 站声音比画面晚）。代价是开头少放这一两秒。
+_CONNECT_KEEP_SEC = 0.3
 # 发给音箱的那一步：一次最多交 0.1 秒；系统发送缓存固定 32KB（不让它自己涨到几 MB）、
 # aiohttp 的写缓冲 16KB。这几处加起来不到半秒，卡住时声音只能堆在上面那个会扔旧的队列里（不然积压藏在这几处，门槛就管不住了）。
 _BATCH_MAX_SEC = 0.1
@@ -442,6 +446,11 @@ class AudioStreamServer:
         self._abort = False  # 重置中断标志，允许续播
 
         log.info("AirPlay: 音箱开始拉取 WAV 音频流 (零编码延迟)")
+        bps = self._bytes_per_sec()
+        cut = self._audio_queue.trim_to(int(_CONNECT_KEEP_SEC * bps))
+        self._drain_reset()
+        if cut:
+            log.info(f"音频流: 音箱连上前积压了 {cut * 1000 // bps}ms，先扔掉（不然藏进音箱缓冲，一直晚这么多）")
 
         # 使用 asyncio.Event 在写入线程和事件循环间通信
         loop = asyncio.get_event_loop()

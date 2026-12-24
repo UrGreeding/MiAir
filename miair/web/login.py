@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import ipaddress
@@ -19,6 +20,7 @@ import logging
 import os
 import secrets
 import time
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -30,6 +32,24 @@ MAX_FAILS = 5
 LOCK_SEC = 120
 # 登录页要显示图标；导航页（Sun-Panel 等）没登录也要能拿到网站图标
 OPEN_PATHS = {"/login", "/api/login", "/static/weblogo.png", "/favicon.ico"}
+# 本机来的请求只放行健康检查（容器自己 curl 这个）。以前本机来的一律不用登录：
+# 网络是 host 模式，同一台机器上的反向代理、别的容器都能直接改设置
+LOOPBACK_OPEN = {("GET", "/api/status"), ("HEAD", "/api/status")}
+
+
+def _cross_site(request: web.Request) -> bool:
+    """改东西的请求（POST 等）是不是别的网页发来的：Origin 跟自己不是同一个地址（端口不同也算）。
+    浏览器从别的网页发表单 / fetch 都会带 Origin；没带的（curl 之类）不算。"""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return False
+    if request.headers.get("Sec-Fetch-Site", "") == "cross-site":
+        return True
+    origin = request.headers.get("Origin")
+    if not origin:
+        return False
+    if origin == "null":
+        return True
+    return urlsplit(origin).netloc.lower() != (request.host or "").lower()
 
 
 LOGIN_HTML = """<!DOCTYPE html>
@@ -213,7 +233,8 @@ class WebLogin:
             body = {}
         user = str(body.get("username", ""))
         password = str(body.get("password", ""))
-        if not self._check(user, password):
+        # PBKDF2 20 万轮在慢 ARM 上要几百毫秒，放到线程里算，别卡住整个程序（AirPlay 声音会顿）
+        if not await asyncio.to_thread(self._check, user, password):
             self._fail(who)
             log.warning(f"网页登录失败（来自 {who}）")
             return web.json_response({"ok": False, "error": "用户名或密码不对"}, status=401)
@@ -252,7 +273,7 @@ class WebLogin:
         current = str(body.get("current_password", ""))
         user = str(body.get("username", "")).strip()
         new = str(body.get("new_password", ""))
-        if self.enabled and not self._check_password(current):
+        if self.enabled and not await asyncio.to_thread(self._check_password, current):
             self._fail(who)
             log.warning(f"改网页密码时现在的密码不对（来自 {who}）")
             return web.json_response({"ok": False, "error": "现在的密码不对"}, status=401)
@@ -262,7 +283,7 @@ class WebLogin:
             return web.json_response({"ok": False, "error": "新密码至少 6 位"}, status=400)
         self._fails.pop(who, None)
         try:
-            self.set_credentials(user, new)
+            await asyncio.to_thread(self.set_credentials, user, new)
         except OSError as e:
             return web.json_response({"ok": False, "error": f"存不下来：{e}"}, status=500)
         log.info(f"网页登录的用户名密码改了（用户名 {user}），别的设备要重新登录")
@@ -283,8 +304,13 @@ class WebLogin:
 
     @web.middleware
     async def middleware(self, request: web.Request, handler):
+        if _cross_site(request):
+            log.warning(f"拒绝别的网页发来的 {request.method} {request.path}"
+                        f"（Origin {request.headers.get('Origin', '?')}）")
+            return web.json_response({"ok": False, "error": "不接受别的网页发来的请求"}, status=403)
         if (not self.enabled or request.path in OPEN_PATHS
-                or (self.trust_loopback and _is_loopback(request))
+                or (self.trust_loopback and (request.method, request.path) in LOOPBACK_OPEN
+                    and _is_loopback(request))
                 or self.is_logged_in(request)):
             return await handler(request)
         if request.path.startswith("/api/"):

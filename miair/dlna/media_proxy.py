@@ -9,7 +9,7 @@ import time
 import aiohttp
 from aiohttp import web
 
-from miair.dlna.media_buffer import MediaBuffer
+from miair.dlna.media_buffer import TOO_BIG, MediaBuffer
 
 log = logging.getLogger("miair")
 
@@ -59,12 +59,16 @@ class MediaProxyMixin:
                 url = f"http://{self.hostname}:{self.dlna_port}/media/{token}"
                 return url
 
+            if buf.error == TOO_BIG:
+                return remote_url          # 太大的不缓冲，音箱直接拉原地址
+
         # 创建新缓冲
         self._cleanup_old_buffers()
         buffer_id = secrets.token_urlsafe(16)
         buf = MediaBuffer(remote_url)
         self._media_buffers[buffer_id] = buf
         self._url_to_buffer[remote_url] = buffer_id
+        self._buffer_created_time[buffer_id] = time.time()   # 以前漏了：按时间的清理永远清不到
         asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
 
         token = secrets.token_urlsafe(16)
@@ -87,6 +91,7 @@ class MediaProxyMixin:
             buf = MediaBuffer(original_url)
             self._media_buffers[buffer_id] = buf
             self._url_to_buffer[original_url] = buffer_id
+            self._buffer_created_time[buffer_id] = time.time()
             # 启动下载
             asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
             log.info("Seek: 已启动新缓冲下载")
@@ -328,6 +333,8 @@ class MediaProxyMixin:
 
         # 等待下载完成
         await buf.wait_for_completion(timeout=120)
+        if buf.error == TOO_BIG:
+            raise web.HTTPFound(buf.remote_url)    # 太大的不缓冲：让音箱直接去原地址拉
         
         # 如果需要转码，一次性转为 WAV 再提供服务（WAV转码极快，几乎无感）
         if needs_conversion:
@@ -415,6 +422,8 @@ class MediaProxyMixin:
         """不使用转换的代理处理（回退方案）"""
         # 等待下载完成
         await buf.wait_for_completion(timeout=120)
+        if buf.error == TOO_BIG:
+            raise web.HTTPFound(buf.remote_url)    # 太大的不缓冲：让音箱直接去原地址拉
         if buf.error or not buf.download_complete:
             return web.Response(status=502, text="Buffer Error")
         

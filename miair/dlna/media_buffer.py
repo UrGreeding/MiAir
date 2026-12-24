@@ -19,6 +19,9 @@ _UA = (
 _DOWNLOAD_THREADS = 8  # 并发下载线程数
 _CHUNK_SIZE = 1024 * 1024  # 每个分块大小 1MB
 _MIN_SIZE_FOR_MULTI_THREAD = 5 * 1024 * 1024  # 最小5MB才使用多线程
+# 单首最多缓冲 40MB：容器只有 128MB。更大的不放进内存，让音箱直接去原地址拉
+_MAX_BYTES = 40 * 1024 * 1024
+TOO_BIG = "文件太大，不缓冲"
 
 
 class MediaBuffer:
@@ -76,6 +79,11 @@ class MediaBuffer:
                 
                 self._headers_event.set()
             
+            if self.total_size > _MAX_BYTES:
+                self.error = TOO_BIG
+                log.info(f"音频 {self.total_size // 1024 // 1024}MB 太大，不缓冲，让音箱直接拉原地址")
+                return
+
             # 如果HEAD请求没有明确支持Range，尝试发送一个测试Range请求
             if not self._supports_range and self.total_size > _MIN_SIZE_FOR_MULTI_THREAD:
                 self._supports_range = await self._test_range_support(session)
@@ -141,6 +149,11 @@ class MediaBuffer:
                 return
 
             async for chunk in resp.content.iter_chunked(65536):
+                if len(self.data) + len(chunk) > _MAX_BYTES:   # 没报大小、边下边发现太大
+                    self.data = bytearray()
+                    self.error = TOO_BIG
+                    log.info("音频超过缓冲上限，不缓冲，让音箱直接拉原地址")
+                    return
                 self.data.extend(chunk)
 
         if not self.total_size:
@@ -227,6 +240,10 @@ class MediaBuffer:
             await asyncio.wait_for(self._complete_event.wait(), timeout=timeout)
         except asyncio.TimeoutError:
             self.error = "下载超时"
+            # 把下载停掉：以前还在后台接着下，手机一重试又开一份，内存里就是两份
+            if self._download_task and not self._download_task.done():
+                self._download_task.cancel()
+            self.data = bytearray()
 
     def cleanup(self):
         """清理：取消下载任务、释放内存"""

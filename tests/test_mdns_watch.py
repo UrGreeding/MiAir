@@ -79,3 +79,11 @@ def test_loop_checks_after_start():
         sp.MDNS_FIRST_CHECK_SEC, sp.MDNS_CHECK_EVERY_SEC = old
     assert not t.is_alive(), "停服务后检查线程没退出"
     assert actions.count("check") >= 2, actions
+
+
+def test_no_respawn_while_playing():
+    """播放中查不到广播（慢机器忙、组播丢一次包）不能重启 shairport：会把正在放的掐断"""
+    srv, actions = _srv([False, False, False])
+    srv._playing = True
+    assert _fast(srv._mdns_check_once) is True
+    assert "respawn" not in actions and "avahi" not in actions, actions

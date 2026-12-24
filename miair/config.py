@@ -356,8 +356,17 @@ class Config:
                     speakers_data[did] = speaker
             data["speakers"] = speakers_data
 
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            # 先写临时文件再换上去：写到一半出事（进程被杀、磁盘满）原来的不会坏。
+            # 里面有小米账号凭证，只给自己读
+            tmp = self.config_file + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self.config_file)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
 
     @classmethod
     def load(cls, conf_path: str = "conf") -> "Config":

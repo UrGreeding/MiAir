@@ -50,6 +50,31 @@ def test_pend_alone_ends_after_grace():
     assert not srv.is_playing
 
 
+
+def test_pbeg_right_when_pend_grace_expires():
+    """pend 的 2 秒等待刚好到期、看守线程正在结束会话时来了 pbeg：新歌不能被停掉。
+
+    以前看守线程先把 _pending_end 清掉、再去结束会话，中间没加锁；pbeg 落在这个空当里
+    看到「没在等结束」又「还在播」，什么都不做，随后会话被结束，一直没声音。"""
+    import threading
+    srv, events = _srv()
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv.handle_metadata("ssnc", "pend", b"")
+    orig_end = srv._end_session
+
+    def slow_end(*a, **k):          # 把「清掉等待」和「真正结束」之间的空当拉长
+        time.sleep(0.3)
+        return orig_end(*a, **k)
+    srv._end_session = slow_end
+    t = threading.Thread(target=srv._idle_check, args=(time.time() + sp.END_GRACE_SEC + 1,))
+    t.start()
+    time.sleep(0.1)
+    srv.handle_metadata("ssnc", "pbeg", b"")     # 落在空当里
+    t.join()
+    assert srv.is_playing, f"新歌被停掉了: {events}"
+    assert srv._stream_server._active, "音频流被关了"
+
+
 # ---- 音箱这层：停止指令不能落在后来的播放之后；播放失败要重试 ----
 
 class FakeSpeaker:

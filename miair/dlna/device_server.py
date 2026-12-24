@@ -54,8 +54,9 @@ class DeviceServer(MediaProxyMixin, TranscodeMixin, AudioSeekMixin, UpnpHandlers
         self._paused_proxy_udns: set[str] = set()
         # 周期性缓冲清理任务
         self._buffer_cleanup_task: asyncio.Task | None = None
-        # 内存上限: 缓冲总大小不超过 200MB
-        self._max_buffer_memory = 200 * 1024 * 1024
+        # 内存上限: 缓冲总大小不超过 48MB（原来 200MB，比容器的 128MB 还大，
+        # 投几首无损歌就可能被系统杀掉；单首超过 40MB 的不缓冲，见 media_buffer._MAX_BYTES）
+        self._max_buffer_memory = 48 * 1024 * 1024
         # fire-and-forget 任务集合
         self._background_tasks: set[asyncio.Task] = set()
         self._setup_routes()

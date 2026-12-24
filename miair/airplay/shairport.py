@@ -246,6 +246,8 @@ def pcm_peak(chunk: bytes) -> int:
         return 0
     a = array.array("h")
     a.frombytes(chunk[: len(chunk) - len(chunk) % 2])
+    if not a:                      # 收尾读到 1 个字节：以前 max() 抛错，收声音的线程就死了
+        return 0
     if len(a) > 64:
         a = a[::15]
     return max(max(a), -min(a))
@@ -296,7 +298,9 @@ class ShairportAirPlayServer:
         self._sec_start, self._sec_peak, self._sec_bytes = time.time(), 0, 0
         self._silent_since: float | None = None
         self.client_name = ""         # 发送端设备名（元数据 snam），网页状态里显示
-        self._lock = threading.Lock()
+        # 开始/结束会话、切歌判断都在这把锁里做完（含通知音箱）：
+        # 以前看守线程清掉「等结束」和真正结束之间没锁，pbeg 落进空当里新歌会被停掉
+        self._lock = threading.RLock()
         self._restart_count = 0
         # 局域网广播检查（测试里换成假的）
         self.mdns_visible: Callable[[], bool | None] = self._query_mdns
@@ -388,18 +392,22 @@ class ShairportAirPlayServer:
     def _watch_loop(self):
         """shairport 意外退出就重启（间隔逐步拉长），顺便收尾长时间没声音的会话"""
         while self._running:
-            time.sleep(1.0)
-            p = self._proc
-            if self._running and p is not None and p.poll() is not None:
-                self._restart_count += 1
-                wait = min(30, 2 * self._restart_count)
-                log.warning(f"shairport-sync 退出 (code={p.returncode})，{wait}s 后重启")
-                self._end_session("shairport 退出")
-                time.sleep(wait)
-                if self._running:
-                    self._spawn()
-                continue
-            self._idle_check(time.time())
+            try:
+                time.sleep(1.0)
+                p = self._proc
+                if self._running and p is not None and p.poll() is not None:
+                    self._restart_count += 1
+                    wait = min(30, 2 * self._restart_count)
+                    log.warning(f"shairport-sync 退出 (code={p.returncode})，{wait}s 后重启")
+                    self._end_session("shairport 退出")
+                    time.sleep(wait)
+                    if self._running:
+                        self._spawn()
+                    continue
+                self._idle_check(time.time())
+            except Exception as e:
+                # 出错（比如写配置失败）不能让看守线程死掉，不然之后再也不自动重启
+                log.error(f"AirPlay 2: 看守线程出错（接着看）: {e!r}")
 
     # ---- 手机搜不到时自动恢复广播 ----
 
@@ -431,6 +439,9 @@ class ShairportAirPlayServer:
 
     def _mdns_check_once(self) -> bool:
         """查一轮，必要时修；返回最后能不能搜到（查不了当作能）"""
+        if self._playing:
+            # 正在放说明手机连得上；慢机器忙、组播丢一次包就重启 shairport 会把播放掐断
+            return True
         ok = self.mdns_visible()
         if ok is None or ok:
             return True
@@ -473,13 +484,14 @@ class ShairportAirPlayServer:
         self._spawn()
 
     def _idle_check(self, now: float):
-        due = self._pending_end
-        if due is not None and now >= due:
-            self._pending_end = None
-            self._end_session("pend")
-            return
-        if self._playing and now - self._last_pcm > IDLE_STOP_SEC:
-            self._end_session(f"{IDLE_STOP_SEC:.0f}s 没有声音", idle=True)
+        with self._lock:
+            due = self._pending_end
+            if due is not None and now >= due:
+                self._pending_end = None
+                self._end_session("pend")
+                return
+            if self._playing and now - self._last_pcm > IDLE_STOP_SEC:
+                self._end_session(f"{IDLE_STOP_SEC:.0f}s 没有声音", idle=True)
 
     def _stderr_loop(self, proc: subprocess.Popen):
         # 管道是无缓冲打开的，readline 会一个字节一次系统调用；包一层缓冲
@@ -536,7 +548,14 @@ class ShairportAirPlayServer:
                 break
             if not chunk:
                 break
-            self._on_pcm(chunk, time.time())
+            try:
+                self._on_pcm(chunk, time.time())
+            except Exception as e:
+                # 出一次错不能让这个线程死掉：死了没人读 shairport 的输出，一直没声音
+                now = time.time()
+                if now - getattr(self, "_pcm_err_logged", 0.0) > 10:
+                    self._pcm_err_logged = now
+                    log.error(f"AirPlay 2: 处理声音出错（接着收）: {e!r}")
 
     def _on_pcm(self, chunk: bytes, now: float):
         self._last_pcm = now
@@ -595,18 +614,20 @@ class ShairportAirPlayServer:
         if code == "pbeg":
             self.last_begin_at = time.time()
         if code in ("pbeg", "prsm", "pres"):
-            if self._pending_end is not None:
-                # pend 后马上又开始：是切歌，音箱接着拉同一条流，不停也不重推
-                self._pending_end = None
-                log.info(f"AirPlay 2: 切歌，接着用同一条流 → {self.device_name}")
-                return
-            # pres：暂停后继续。暂停超过 30 秒会话已经因为没声音结束了，这里要重新开始
-            self._begin_session(code)
+            with self._lock:
+                if self._pending_end is not None:
+                    # pend 后马上又开始：是切歌，音箱接着拉同一条流，不停也不重推
+                    self._pending_end = None
+                    log.info(f"AirPlay 2: 切歌，接着用同一条流 → {self.device_name}")
+                    return
+                # pres：暂停后继续。暂停超过 30 秒会话已经因为没声音结束了，这里要重新开始
+                self._begin_session(code)
         elif code == "pend":
-            if self._playing:
-                self._pending_end = time.time() + END_GRACE_SEC
-            else:
-                self._end_session(code)
+            with self._lock:
+                if self._playing:
+                    self._pending_end = time.time() + END_GRACE_SEC
+                else:
+                    self._end_session(code)
         elif code == "pvol":
             vol = parse_volume(payload)
             if vol is not None:
@@ -625,13 +646,13 @@ class ShairportAirPlayServer:
             self._idle_stopped = False
             self._pending_end = None
             self._last_pcm = time.time()
-        log.info(f"AirPlay 2: 开始播放 ({why}) → {self.device_name}")
-        self._stream_server.start_streaming()
-        if self.on_play_start:
-            try:
-                self.on_play_start(self._stream_server.stream_url)
-            except Exception as e:
-                log.error(f"on_play_start error: {e}")
+            log.info(f"AirPlay 2: 开始播放 ({why}) → {self.device_name}")
+            self._stream_server.start_streaming()
+            if self.on_play_start:      # 只是把任务交给事件循环，不会卡住
+                try:
+                    self.on_play_start(self._stream_server.stream_url)
+                except Exception as e:
+                    log.error(f"on_play_start error: {e}")
 
     def _end_session(self, why: str, idle: bool = False):
         with self._lock:
@@ -642,15 +663,15 @@ class ShairportAirPlayServer:
             self._playing = False
             self._idle_stopped = idle
             self._pending_end = None
-        log.info(f"AirPlay 2: 停止播放 ({why}) → {self.device_name}")
-        self._stream_server.stop_streaming()
-        if self.on_play_stop:
-            # 直接调：SpeakerAirPlay 的回调本身线程安全；以前经 call_soon_threadsafe 再转一手，
-            # 会排到紧接着的「开始」后面
-            try:
-                self.on_play_stop()
-            except Exception as e:
-                log.error(f"on_play_stop error: {e}")
+            log.info(f"AirPlay 2: 停止播放 ({why}) → {self.device_name}")
+            self._stream_server.stop_streaming()
+            if self.on_play_stop:
+                # 直接调：SpeakerAirPlay 的回调本身线程安全；以前经 call_soon_threadsafe 再转一手，
+                # 会排到紧接着的「开始」后面
+                try:
+                    self.on_play_stop()
+                except Exception as e:
+                    log.error(f"on_play_stop error: {e}")
 
 
 def _avahi_alive() -> bool:

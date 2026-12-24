@@ -404,6 +404,35 @@ def test_no_drain_when_no_backlog():
     assert srv._audio_queue.get_nowait() == data
 
 
+def test_backlog_before_connect_is_cut():
+    """音箱连上之前积下的声音（等小米云转一圈的 1～3 秒），连上时先削到 0.3 秒再发。
+
+    2026-12-24 23:41 B 站：积压 1.1 秒，音箱一连上就一口气全拉走，存进了音箱自己的缓冲，
+    miair 这边马上空了，加速、扔旧都用不上；这一两秒藏在音箱里一直在，声音比画面晚。"""
+    async def run():
+        srv = asm.AudioStreamServer("127.0.0.1", 0)
+        await srv.start()
+        srv.start_streaming()
+        n = 0
+        while n * CHUNK < 2.0 * BPS:           # 音箱还没连上，先积了 2 秒
+            n += 1
+            srv.write_pcm(_chunk(n))
+        r, w = await _open_speaker(srv.port)
+        d = _Dechunk(r)
+        try:
+            await d.read(44)
+            blk = await asyncio.wait_for(d.read(CHUNK), 5)
+            return struct.unpack_from("<I", blk)[0], n
+        finally:
+            w.close()
+            srv.stop_streaming()
+            await srv.stop()
+
+    first, newest = asyncio.run(run())
+    behind = (newest - first + 1) * CHUNK_SEC
+    assert behind <= 0.4, f"音箱连上时收到的第一块比最新的晚 {behind:.2f}s，应该削到 0.3 秒左右"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

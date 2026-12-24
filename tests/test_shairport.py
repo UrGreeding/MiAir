@@ -410,7 +410,7 @@ def test_pbeg_records_begin_time():
     s.on_volume_change = None
     s.device_name = "x"
     import threading
-    s._lock = threading.Lock()
+    s._lock = threading.RLock()   # 和正式代码一样（开始会话时会再拿一次）
     s.handle_metadata("ssnc", "pbeg", b"")
     assert time.time() - s.last_begin_at < 1
 
@@ -460,3 +460,54 @@ def test_meta_parser_split_anywhere_and_garbage_capped():
     assert p.pending_bytes <= sp.MetaPipeParser.MAX_PENDING + 4096
     # 之后正常的还能解析
     assert [c for _, c, _ in p.feed(raw)] == ["pbeg", "pend"]
+
+
+def test_pcm_peak_short_chunk():
+    """收尾读到 1 个字节的非零块不能抛错（以前 max() 遇到空数组抛 ValueError，收声音的线程就死了）"""
+    assert sp.pcm_peak(b"\x01") == 0
+    assert sp.pcm_peak(b"") == 0
+
+
+def test_pcm_loop_survives_error():
+    """收声音的线程出一次错不能悄悄死掉（死了没人读 shairport 的输出，一直没声音）"""
+    import io as _io
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    seen = []
+
+    def on_pcm(chunk, now):
+        seen.append(len(chunk))
+        if len(seen) == 1:
+            raise RuntimeError("模拟出错")
+    srv._on_pcm = on_pcm
+
+    class P:
+        stdout = _io.BytesIO(b"\x01\x02" * (sp.READ_BYTES * 3 // 2))
+    srv._pcm_loop(P())
+    assert len(seen) == 3, f"出错以后就不收了: {seen}"
+
+
+def test_watch_loop_survives_spawn_error():
+    """看守线程重启 shairport 出错（比如写配置失败）不能死掉，之后还要接着看"""
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    srv._running = True
+    calls = []
+
+    class Dead:
+        returncode = 1
+        def poll(self):
+            return 1
+    srv._proc = Dead()
+
+    def bad_spawn():
+        calls.append("spawn")
+        if len(calls) >= 2:
+            srv._running = False
+        raise OSError("模拟写配置失败")
+    srv._spawn = bad_spawn
+    old_sleep = sp.time.sleep
+    sp.time.sleep = lambda s: None
+    try:
+        srv._watch_loop()
+    finally:
+        sp.time.sleep = old_sleep
+    assert calls == ["spawn", "spawn"], f"出一次错看守线程就没了: {calls}"
