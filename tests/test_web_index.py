@@ -77,3 +77,24 @@ def test_login_page_logo_open_without_login():
     from miair.web.login import OPEN_PATHS, LOGIN_HTML
     assert "/static/weblogo.png" in OPEN_PATHS
     assert "weblogo.png" in LOGIN_HTML
+
+
+def test_account_modal_shows_logged_in_state():
+    """登录了小米账号时，账号窗口先显示「已登录」（以前一打开就是扫码框，像没登录）"""
+    static = os.path.join(os.path.dirname(__file__), "..", "miair", "web", "static")
+    html = open(os.path.join(static, "index.html"), encoding="utf-8").read()
+    js = open(os.path.join(static, "app.js"), encoding="utf-8").read()
+    assert 'id="account-state"' in html and 'id="account-form"' in html
+    assert "renderAccountState(data)" in js          # 每次读设置都更新
+    assert "setAccountView(false)" in js             # 打开窗口先看状态
+
+
+def test_compat_switch_only_for_models_that_need_it():
+    """兼容模式只在名单外的型号（或手动改过的）显示；不显示时保存传 null，按型号用默认命令"""
+    static = os.path.join(os.path.dirname(__file__), "..", "miair", "web", "static")
+    js = open(os.path.join(static, "app.js"), encoding="utf-8").read()
+    assert "function compatInfo(dev)" in js
+    assert "show: !known || on !== def" in js
+    assert "${compat.show ?" in js                         # 开关按型号决定显不显示
+    assert "compatibilityCheckbox.checked : null" in js    # 以前没开关时传 false，会把名单外型号改坏
+    assert "compatibilityCheckbox.checked : false" not in js

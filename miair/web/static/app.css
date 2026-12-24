@@ -255,6 +255,23 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 .help-block { margin-top: 12px; font-size: 12px; color: var(--text-secondary); line-height: 1.6; }
 .help-block code { background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
 
+/* 小米账号：已登录 */
+[hidden] { display: none !important; }
+.btn-block { width: 100%; }
+.account-state { display: flex; flex-direction: column; gap: 14px; }
+.account-ok {
+    display: flex; align-items: center; gap: 12px; padding: 14px 16px;
+    background: var(--green-dim); border-radius: var(--radius-md); color: var(--green);
+}
+.account-ok svg { flex-shrink: 0; }
+.account-ok-title { font-size: 16px; font-weight: 600; }
+.account-ok-desc { font-size: 13px; color: var(--text-secondary); margin-top: 1px; }
+#btn-account { position: relative; }
+#btn-account.logged-in::after {     /* 顶上按钮的绿点：已登录 */
+    content: ""; position: absolute; top: 7px; left: 23px; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--green); box-shadow: 0 0 0 2px var(--surface-solid);
+}
+
 .loading-spinner {
     width: 16px; height: 16px; border: 2px solid rgba(255, 255, 255, 0.35); border-top-color: #fff;
     border-radius: 50%; animation: spin .8s linear infinite;

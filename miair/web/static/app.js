@@ -47,6 +47,7 @@
             if (btnLogout) btnLogout.style.display = data.login_enabled ? '' : 'none';
 
             updateStatusBar(data);
+            renderAccountState(data);
 
             if (data.version) {
                 document.getElementById('version-text').textContent = 'V' + data.version;
@@ -421,9 +422,7 @@
             const info = getDeviceInfo(dev.hardware);
             const displayName = (currentSetting.speakers && currentSetting.speakers[did])
                 ? currentSetting.speakers[did].dlna_name : dev.name;
-            const inNeedList = currentSetting.need_use_play_music_api && currentSetting.need_use_play_music_api.some(model => dev.hardware.includes(model));
-            const isCompatibilityMode = (currentSetting.speakers && currentSetting.speakers[did] && currentSetting.speakers[did].compatibility_mode !== null)
-                ? !!currentSetting.speakers[did].compatibility_mode : !inNeedList;
+            const compat = compatInfo(dev);
 
             html += `
             <div class="device-item ${isSelected ? 'selected' : ''}" onclick="toggleDevice(this, '${did}')">
@@ -433,10 +432,10 @@
                         onclick="event.stopPropagation()" onblur="renameDevice('${did}', this.value)">
                     <div class="device-meta">
                         <span>${info.model} · ${dev.hardware}</span>
-                        <label class="compatibility-label" onclick="event.stopPropagation()">
-                            <input type="checkbox" class="compatibility-checkbox" data-did="${did}" ${isCompatibilityMode ? 'checked' : ''}>
+                        ${compat.show ? `<label class="compatibility-label" onclick="event.stopPropagation()" title="换一种播放命令；音箱推送没声音时再试">
+                            <input type="checkbox" class="compatibility-checkbox" data-did="${did}" ${compat.on ? 'checked' : ''}>
                             <span>兼容模式</span>
-                        </label>
+                        </label>` : ''}
                     </div>
                 </div>
                 <div class="device-checkbox">
@@ -457,10 +456,20 @@
             const did = dev.miotDID;
             _initialDeviceNames[did] = (currentSetting.speakers && currentSetting.speakers[did])
                 ? currentSetting.speakers[did].dlna_name : dev.name;
-            const inNeedList = currentSetting.need_use_play_music_api && currentSetting.need_use_play_music_api.some(model => dev.hardware.includes(model));
-            _initialCompatibilityModes[did] = (currentSetting.speakers && currentSetting.speakers[did] && currentSetting.speakers[did].compatibility_mode !== null)
-                ? !!currentSetting.speakers[did].compatibility_mode : !inNeedList;
+            _initialCompatibilityModes[did] = compatInfo(dev).on;
         });
+    }
+
+    // 兼容模式 = 换用通用播放命令（play_by_url）。已知型号（need_use_play_music_api 名单里的）
+    // 只能用音乐播放命令，开关没用，不显示；名单外的型号、或者以前手动改过的，才显示开关。
+    function compatInfo(dev) {
+        const hw = dev.hardware || '';
+        const known = (currentSetting.need_use_play_music_api || []).some(m => hw.includes(m));
+        const saved = currentSetting.speakers && currentSetting.speakers[dev.miotDID]
+            ? currentSetting.speakers[dev.miotDID].compatibility_mode : null;
+        const def = !known;
+        const on = (saved === null || saved === undefined) ? def : !!saved;
+        return { on, show: !known || on !== def };
     }
 
     function toggleDevice(el, did) {
@@ -504,7 +513,8 @@
             const did = input.getAttribute('onblur').match(/'([^']+)'/)[1];
             const dlnaName = input.value;
             const compatibilityCheckbox = document.querySelector(`.compatibility-checkbox[data-did="${did}"]`);
-            const compatibilityMode = compatibilityCheckbox ? compatibilityCheckbox.checked : false;
+            // 没显示开关的型号传 null：服务端按型号用默认的播放命令（以前固定传 false，会把别的型号改坏）
+            const compatibilityMode = compatibilityCheckbox ? compatibilityCheckbox.checked : null;
             speakersData[did] = {
                 dlna_name: dlnaName,
                 compatibility_mode: compatibilityMode
@@ -727,7 +737,59 @@
     }
 
     // UI Utils
-    function openAccountModal() { document.getElementById('modal-account').classList.add('active'); }
+    // 小米账号：已登录时窗口里先显示「已登录」，顶上按钮带绿点，免得以为还没登录
+    let _account = { loggedIn: false, uid: '', devices: null };
+    function renderAccountState(data) {
+        const uid = (data.cookie || '').match(/userId=([^;]+)/);
+        _account.loggedIn = !!data.has_account;
+        _account.uid = uid ? uid[1] : '';
+        if (Array.isArray(data.device_list)) _account.devices = data.device_list.length;
+        const btn = document.getElementById('btn-account');
+        btn.classList.toggle('logged-in', _account.loggedIn);
+        btn.title = _account.loggedIn ? '小米账号（已登录）' : '小米账号（未登录）';
+        document.getElementById('btn-account-text').textContent = _account.loggedIn ? '已登录' : '登录小米账号';
+    }
+    function setAccountView(showForm) {
+        const logged = _account.loggedIn;
+        const form = showForm || !logged;
+        document.getElementById('account-state').hidden = form;
+        document.getElementById('account-form').hidden = !form;
+        document.getElementById('btn-login').hidden = !form;
+        document.getElementById('btn-account-close').textContent = form ? '取消' : '关闭';
+        document.getElementById('account-modal-desc').textContent = form
+            ? (logged ? '换成别的账号：扫码或手动填 Cookie' : '用米家 App 扫码登录，或手动填 Cookie')
+            : '音箱就是从这个账号里找的';
+        const parts = [];
+        if (_account.uid) parts.push('账号 ' + _account.uid);
+        if (_account.devices !== null) parts.push(`找到 ${_account.devices} 台音箱`);
+        document.getElementById('account-desc').textContent = parts.join(' · ');
+    }
+    let _accountSwitching = false;
+    function showAccountForm() {
+        // 换账号：输入框里原来是旧账号打了码的内容，清空免得混着填
+        _accountSwitching = true;
+        document.getElementById('input-userId').value = '';
+        document.getElementById('input-passToken').value = '';
+        setAccountView(true);
+    }
+    function accountCancel() {
+        // 换账号时点取消：回到「已登录」，不关窗口
+        if (_accountSwitching && _account.loggedIn) {
+            _accountSwitching = false;
+            _qrSid = null;    // 停掉二维码轮询，二维码框回到「扫码登录」按钮
+            document.getElementById('qr-box').innerHTML =
+                '<button class="btn btn-primary" id="btn-qr-start" onclick="startQrLogin()">扫码登录</button>';
+            document.getElementById('qr-status').textContent = '打开米家 App，扫一扫二维码，在手机上确认即可';
+            setAccountView(false);
+            return;
+        }
+        closeAccountModal();
+    }
+    function openAccountModal() {
+        _accountSwitching = false;
+        setAccountView(false);
+        document.getElementById('modal-account').classList.add('active');
+    }
     function closeAccountModal() {
         _qrSid = null;
         document.getElementById('modal-account').classList.remove('active');

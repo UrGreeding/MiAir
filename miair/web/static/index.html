@@ -21,13 +21,13 @@
                 </div>
             </div>
             <div class="nav-actions">
-                <button class="btn btn-ghost" onclick="openAccountModal()" title="小米账号">
+                <button class="btn btn-ghost" id="btn-account" onclick="openAccountModal()" title="小米账号">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                         stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
                         <circle cx="12" cy="7" r="4"></circle>
                     </svg>
-                    <span>小米账号</span>
+                    <span id="btn-account-text">小米账号</span>
                 </button>
                 <button class="btn btn-ghost" id="btn-logout" style="display:none" onclick="logout()">退出</button>
             </div>
@@ -183,10 +183,25 @@
     <div class="modal-overlay" id="modal-account">
         <div class="modal">
             <div class="modal-header">
-                <div class="modal-title">管理小米账号</div>
-                <div class="modal-desc">用米家 App 扫码登录，或手动填 Cookie</div>
+                <div class="modal-title">小米账号</div>
+                <div class="modal-desc" id="account-modal-desc">用米家 App 扫码登录，或手动填 Cookie</div>
             </div>
 
+            <!-- 已登录时先显示这个；点「换个账号」才出现下面的登录方式 -->
+            <div class="account-state" id="account-state" hidden>
+                <div class="account-ok">
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                        stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle>
+                        <polyline points="16 9 10.5 15 8 12.5"></polyline></svg>
+                    <div>
+                        <div class="account-ok-title">已登录</div>
+                        <div class="account-ok-desc" id="account-desc"></div>
+                    </div>
+                </div>
+                <button class="btn btn-secondary btn-block" onclick="showAccountForm()">换个账号</button>
+            </div>
+
+            <div id="account-form">
             <div class="qr-login" id="qr-login">
                 <div class="qr-box" id="qr-box">
                     <button class="btn btn-primary" id="btn-qr-start" onclick="startQrLogin()">扫码登录</button>
@@ -212,10 +227,12 @@
                 <code>userId</code> 与 <code>passToken</code>。
             </div>
 
+            </div>
+
             <div class="tip" id="tip-account"></div>
 
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeAccountModal()">取消</button>
+                <button class="btn btn-secondary" id="btn-account-close" onclick="accountCancel()">取消</button>
                 <button class="btn btn-primary" id="btn-login" onclick="loginXiaomi()">
                     登录
                 </button>
