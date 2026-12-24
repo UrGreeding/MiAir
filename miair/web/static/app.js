@@ -125,6 +125,7 @@
             airplay_mode: document.getElementById('input-airplay-mode').value,
             airplay2_latency_offset: parseFloat(document.getElementById('input-airplay2-offset').value) || 0,
         };
+        refreshSaveButtons();
     }
 
     function toggleDefaultVolume() {
@@ -446,7 +447,6 @@
             </div>`;
         });
         container.innerHTML = html;
-        document.getElementById('btn-save').disabled = false;
 
         // 记录初始选中状态和设备名，用于变更检测
         _initialSelectedDids = selectedList.filter(Boolean).sort().join(',');
@@ -458,6 +458,7 @@
                 ? currentSetting.speakers[did].dlna_name : dev.name;
             _initialCompatibilityModes[did] = compatInfo(dev).on;
         });
+        refreshSaveButtons();
     }
 
     // 兼容模式 = 换用通用播放命令（play_by_url）。已知型号（need_use_play_music_api 名单里的）
@@ -476,13 +477,15 @@
         el.classList.toggle('selected');   // 勾的颜色跟着 .selected 走（样式里定）
     }
 
-    async function saveSelection() {
-        const btn = document.getElementById('btn-save');
-        const selected = Array.from(document.querySelectorAll('.device-item.selected'))
+    function selectedDids() {
+        return Array.from(document.querySelectorAll('.device-item.selected'))
             .map(item => item.querySelector('input').getAttribute('onblur').match(/'([^']+)'/)[1]);
+    }
 
-        // 检查是否有变更（选中列表 + 设备名称 + 兼容模式）
-        const currentDids = selected.sort().join(',');
+    // 音箱这一块有没有改过（选中列表 + 设备名称 + 兼容模式）
+    function selectionDirty() {
+        if (_initialSelectedDids === null) return false;
+        const currentDids = selectedDids().sort().join(',');
         let namesChanged = false;
         if (_initialDeviceNames) {
             document.querySelectorAll('.device-name-input').forEach(input => {
@@ -503,7 +506,13 @@
             });
         }
 
-        if (!namesChanged && !compatibilityChanged && _initialSelectedDids !== null && currentDids === _initialSelectedDids) {
+        return namesChanged || compatibilityChanged || currentDids !== _initialSelectedDids;
+    }
+
+    async function saveSelection() {
+        const btn = document.getElementById('btn-save');
+        const selected = selectedDids();
+        if (!selectionDirty()) {
             showTip(document.getElementById('tip-save'), '没有变更的设置项', 'error');
             return;
         }
@@ -565,9 +574,8 @@
         }
     }
 
-    async function saveExperimental() {
-        const btn = document.getElementById('btn-save-experimental');
-        const data = {
+    function experimentalValues() {
+        return {
             auto_resume_on_interrupt: document.getElementById('chk-auto-resume').checked,
             resume_delay_seconds: parseInt(document.getElementById('input-resume-delay').value),
             default_volume: parseInt(document.getElementById('input-default-volume').value),
@@ -578,15 +586,30 @@
             airplay_mode: document.getElementById('input-airplay-mode').value,
             airplay2_latency_offset: parseFloat(document.getElementById('input-airplay2-offset').value) || 0,
         };
+    }
 
-        // 检查是否有变更
-        if (_initialFormValues) {
-            const changed = Object.keys(data).some(key => data[key] !== _initialFormValues[key]);
-            if (!changed) {
-                const tip = document.getElementById('tip-experimental');
-                showTip(tip, '没有变更的设置项', 'error');
-                return;
-            }
+    function experimentalDirty() {
+        if (!_initialFormValues) return false;
+        const data = experimentalValues();
+        return Object.keys(data).some(key => data[key] !== _initialFormValues[key]);
+    }
+
+    // 没改动时两个保存按钮是浅蓝、点不了；一改就变回深蓝（正在保存时不动它）
+    function refreshSaveButtons() {
+        [['btn-save', selectionDirty], ['btn-save-experimental', experimentalDirty]].forEach(([id, dirty]) => {
+            const btn = document.getElementById(id);
+            if (btn && !btn.classList.contains('busy')) btn.disabled = !dirty();
+        });
+    }
+    ['input', 'change', 'click'].forEach(ev =>
+        document.addEventListener(ev, () => setTimeout(refreshSaveButtons, 0)));
+
+    async function saveExperimental() {
+        const btn = document.getElementById('btn-save-experimental');
+        const data = experimentalValues();
+        if (!experimentalDirty()) {
+            showTip(document.getElementById('tip-experimental'), '没有变更的设置项', 'error');
+            return;
         }
 
         showLoading(btn, true, '正在保存');
@@ -803,10 +826,12 @@
 
     function showLoading(btn, loading, text) {
         if (loading) {
+            btn.classList.add('busy');
             btn.disabled = true;
             btn.dataset.original = btn.innerHTML;
             btn.innerHTML = `<div class="loading-spinner"></div> <span>${text}...</span>`;
         } else {
+            btn.classList.remove('busy');
             btn.disabled = false;
             btn.innerHTML = btn.dataset.original || text;
         }

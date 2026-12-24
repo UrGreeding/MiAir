@@ -98,3 +98,23 @@ def test_compat_switch_only_for_models_that_need_it():
     assert "${compat.show ?" in js                         # 开关按型号决定显不显示
     assert "compatibilityCheckbox.checked : null" in js    # 以前没开关时传 false，会把名单外型号改坏
     assert "compatibilityCheckbox.checked : false" not in js
+
+
+def test_save_buttons_light_until_changed():
+    """两个保存按钮没改动时浅蓝、点不了，改了才变深蓝；正在保存时保持深蓝"""
+    static = os.path.join(os.path.dirname(__file__), "..", "miair", "web", "static")
+    html = open(os.path.join(static, "index.html"), encoding="utf-8").read()
+    js = open(os.path.join(static, "app.js"), encoding="utf-8").read()
+    css = open(os.path.join(static, "app.css"), encoding="utf-8").read()
+    assert 'id="btn-save" disabled' in html and 'id="btn-save-experimental" disabled' in html
+    assert "function refreshSaveButtons()" in js and "btn.disabled = !dirty()" in js
+    assert js.count("refreshSaveButtons();") >= 2          # 读完设置、画完音箱列表各刷新一次
+    assert ".btn-primary:disabled" in css and ".btn-primary.busy:disabled" in css
+
+
+def test_site_icon_reachable_without_login():
+    """Sun-Panel 等导航页没登录也能拿到网站图标：登录页带 icon 链接，/favicon.ico 直接给图"""
+    from miair.web import login
+    assert "/favicon.ico" in login.OPEN_PATHS and "/static/weblogo.png" in login.OPEN_PATHS
+    src = open(login.__file__, encoding="utf-8").read()
+    assert 'rel="icon"' in src and 'add_get("/favicon.ico"' in src

@@ -81,6 +81,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
 .btn-primary { background: var(--accent); color: #fff; }
 .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+/* 没改动：浅蓝、点不了；正在保存（.busy）照样深蓝 */
+.btn-primary:disabled { opacity: 1; background: color-mix(in srgb, var(--accent) 38%, var(--bg)); }
+.btn-primary.busy:disabled { background: var(--accent); }
 .btn-secondary { background: var(--surface-2); color: var(--text); }
 .btn-secondary:hover:not(:disabled) { background: var(--border); }
 .btn-ghost { background: var(--surface-solid); color: var(--accent); box-shadow: var(--shadow); padding: 0 12px; font-weight: 500; }

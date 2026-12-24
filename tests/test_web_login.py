@@ -117,3 +117,20 @@ def test_loopback_trusted_for_healthcheck():
             finally:
                 await runner.cleanup()
     _run(run())
+
+
+def test_site_icon_without_login():
+    """Sun-Panel 等导航页没登录也要拿到图标：/favicon.ico 给图片（以前 302 到登录页），登录页带 icon"""
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            runner, base = await _serve(lg.WebLogin(d, "admin", "pw1", trust_loopback=False))
+            try:
+                async with aiohttp.ClientSession() as http:
+                    async with http.get(base + "/favicon.ico", allow_redirects=False) as r:
+                        assert r.status == 200 and r.headers["Content-Type"] == "image/png"
+                        assert (await r.read())[:8] == b"\x89PNG\r\n\x1a\n"
+                    async with http.get(base + "/login") as r:
+                        assert 'rel="icon"' in await r.text()
+            finally:
+                await runner.cleanup()
+    _run(run())

@@ -27,13 +27,16 @@ COOKIE_NAME = "miair_session"
 COOKIE_MAX_AGE = 30 * 24 * 3600
 MAX_FAILS = 5
 LOCK_SEC = 120
-OPEN_PATHS = {"/login", "/api/login", "/static/weblogo.png"}   # 登录页要显示图标
+# 登录页要显示图标；导航页（Sun-Panel 等）没登录也要能拿到网站图标
+OPEN_PATHS = {"/login", "/api/login", "/static/weblogo.png", "/favicon.ico"}
 
 
 LOGIN_HTML = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MiAir 登录</title>
+<link rel="icon" type="image/png" href="/static/weblogo.png">
+<link rel="apple-touch-icon" href="/static/weblogo.png">
 <style>
 :root { color-scheme: light dark; --bg:#f2f2f7; --card:#fff; --fg:#1c1c1e; --sub:#6b6b72; --line:rgba(60,60,67,.14);
         --field:#f2f2f7; --acc:#0a7aff; --ring:rgba(10,122,255,.25); }
@@ -191,6 +194,11 @@ class WebLogin:
         resp.del_cookie(COOKIE_NAME, path="/")
         return resp
 
+    async def handle_favicon(self, request: web.Request):
+        # 很多导航页 / 浏览器直接要 /favicon.ico；以前这条被转去登录页，拿到的是网页不是图
+        return web.FileResponse(os.path.join(os.path.dirname(__file__), "static", "weblogo.png"),
+                                headers={"Content-Type": "image/png", "Cache-Control": "max-age=86400"})
+
     @web.middleware
     async def middleware(self, request: web.Request, handler):
         if (not self.enabled or request.path in OPEN_PATHS
@@ -206,3 +214,4 @@ class WebLogin:
         web_app.router.add_get("/login", self.handle_login_page)
         web_app.router.add_post("/api/login", self.handle_login)
         web_app.router.add_post("/api/logout", self.handle_logout)
+        web_app.router.add_get("/favicon.ico", self.handle_favicon)
