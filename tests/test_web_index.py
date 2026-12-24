@@ -121,12 +121,17 @@ def test_site_icon_reachable_without_login():
 
 
 def test_web_login_change_ui():
-    """管理页有「网页登录」一行和改用户名密码的窗口；接口返回当前用户名"""
+    """右上角锁形按钮打开网页登录窗口：看用户名、改用户名密码、退出登录都在里面；接口返回当前用户名"""
     static = os.path.join(os.path.dirname(__file__), "..", "miair", "web", "static")
     html = open(os.path.join(static, "index.html"), encoding="utf-8").read()
     js = open(os.path.join(static, "app.js"), encoding="utf-8").read()
-    for el in ('id="row-web-login"', 'id="modal-web-login"', 'id="input-web-current"', 'id="input-web-new2"'):
+    for el in ('id="btn-web-login"', 'id="modal-web-login"', 'id="input-web-current"', 'id="input-web-new2"'):
         assert el in html
+    header = html[html.index('<header'):html.index('</header>')]
+    assert 'id="btn-web-login"' in header and 'id="btn-logout"' not in header   # 退出挪进窗口里
+    modal = html[html.index('id="modal-web-login"'):]
+    assert 'id="btn-logout"' in modal and "改用户名和密码" in modal
+    assert 'id="row-web-login"' not in html                                     # 左边那一组去掉了
     assert "fetch('./api/web-login'" in js and "renderWebLogin(data)" in js
     api = open(os.path.join(os.path.dirname(__file__), "..", "miair", "web", "api.py"), encoding="utf-8").read()
     assert '"login_user"' in api

@@ -43,8 +43,6 @@
             const resp = await fetch(url);
             const data = await resp.json();
             currentSetting = data;
-            const btnLogout = document.getElementById('btn-logout');
-            if (btnLogout) btnLogout.style.display = data.login_enabled ? '' : 'none';
             renderWebLogin(data);
 
             updateStatusBar(data);
@@ -814,27 +812,46 @@
         setAccountView(false);
         document.getElementById('modal-account').classList.add('active');
     }
-    // ---- 网页登录：改用户名密码 ----
+    // ---- 网页登录（右上角锁形按钮）：看用户名、改用户名密码、退出 ----
     let _webLogin = { enabled: false, user: '' };
+    let _webLoginForm = false;
     function renderWebLogin(data) {
         _webLogin = { enabled: !!data.login_enabled, user: data.login_user || '' };
-        const desc = document.getElementById('web-login-desc');
-        if (desc) desc.textContent = _webLogin.enabled
-            ? `用户名 ${_webLogin.user}`
-            : '还没设密码，局域网里谁都能打开这个网页';
+        const btn = document.getElementById('btn-web-login');
+        if (!btn) return;
+        document.getElementById('btn-web-login-text').textContent = _webLogin.enabled ? _webLogin.user : '设密码';
+        btn.title = _webLogin.enabled ? `网页登录：${_webLogin.user}` : '还没设密码，局域网里谁都能打开';
+        btn.classList.toggle('unlocked', !_webLogin.enabled);
+        // 没设密码时锁是开着的
+        document.getElementById('lock-shackle').setAttribute('d',
+            _webLogin.enabled ? 'M8 11V7a4 4 0 0 1 8 0v4' : 'M8 11V7a4 4 0 0 1 7.5-2');
+    }
+    function setWebLoginView(form) {
+        _webLoginForm = form;
+        const en = _webLogin.enabled;
+        document.getElementById('web-login-state').hidden = form;
+        document.getElementById('web-login-form').hidden = !form;
+        document.getElementById('fg-web-current').hidden = !en;
+        document.getElementById('btn-web-login-save').hidden = !form;
+        document.getElementById('btn-web-login-close').textContent = form ? '取消' : '关闭';
+        document.getElementById('web-login-user').textContent = _webLogin.user;
+        document.getElementById('web-login-modal-desc').textContent = !form ? '打开这个网页要用的账号'
+            : en ? '改完以后，别的手机、电脑要用新密码重新登录'
+            : '还没设密码，局域网里谁都能打开。设好以后打开这个网页要先登录';
+        if (form) {
+            ['input-web-current', 'input-web-new', 'input-web-new2'].forEach(id => document.getElementById(id).value = '');
+            document.getElementById('input-web-user').value = _webLogin.user || 'admin';
+            setTimeout(() => document.getElementById(en ? 'input-web-current' : 'input-web-new').focus(), 50);
+        }
     }
     function openWebLoginModal() {
-        const en = _webLogin.enabled;
-        document.getElementById('fg-web-current').hidden = !en;
-        document.getElementById('web-login-modal-desc').textContent = en
-            ? '改完以后，别的手机、电脑要用新密码重新登录'
-            : '设好以后，打开这个网页要先登录';
-        document.getElementById('input-web-current').value = '';
-        document.getElementById('input-web-user').value = _webLogin.user || 'admin';
-        document.getElementById('input-web-new').value = '';
-        document.getElementById('input-web-new2').value = '';
+        setWebLoginView(!_webLogin.enabled);      // 没设密码直接出输入框
         document.getElementById('modal-web-login').classList.add('active');
-        setTimeout(() => document.getElementById(en ? 'input-web-current' : 'input-web-new').focus(), 50);
+    }
+    function showWebLoginForm() { setWebLoginView(true); }
+    function webLoginCancel() {
+        if (_webLoginForm && _webLogin.enabled) { setWebLoginView(false); return; }   // 改到一半取消，回到状态
+        closeWebLoginModal();
     }
     function closeWebLoginModal() {
         document.getElementById('modal-web-login').classList.remove('active');
@@ -860,10 +877,8 @@
             const d = await r.json().catch(() => ({}));
             if (!r.ok || !d.ok) { showTip(tip, d.error || '没改成功', 'error'); return; }
             renderWebLogin({ login_enabled: true, login_user: d.user });
-            const lo = document.getElementById('btn-logout');
-            if (lo) lo.style.display = '';
             showTip(tip, '改好了', 'success');
-            setTimeout(closeWebLoginModal, 800);
+            setTimeout(() => setWebLoginView(false), 800);
         } catch (e) {
             showTip(tip, '连不上服务', 'error');
         } finally {
