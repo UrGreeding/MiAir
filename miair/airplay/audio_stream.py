@@ -6,6 +6,7 @@
 - WAV: 零编码延迟，直接输出 PCM，适用于大多数音箱
 """
 
+import array
 import asyncio
 from collections import deque
 import logging
@@ -14,8 +15,16 @@ import struct
 import subprocess
 import threading
 import time
+import warnings
 
 from aiohttp import web
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)   # 3.12 里还在，C 实现，变速很省
+    try:
+        import audioop
+    except ImportError:            # 3.13 起没了（可装 audioop-lts）；没有就不慢慢消，只靠扔
+        audioop = None
 
 log = logging.getLogger("miair")
 
@@ -34,6 +43,12 @@ _QUEUE_MAX_SEC = 5.0
 # 音箱还没连上时不扔（刚开始播放、推送还在路上），免得把歌的开头剪掉。
 _CATCHUP_HIGH_SEC = 3.0
 _CATCHUP_KEEP_SEC = 1.5
+# 没到扔的门槛的积压：音箱只按实时速度拉，自己消不掉，会一直多出几秒延迟（23:09 量到 3～4 秒）。
+# 积压超过 0.5 秒就把声音加快 1%（音调高约 17 音分，听不出来），消到 0.35 秒停。
+# 不扔、不跳，3 秒积压大约 5 分钟消完。
+_DRAIN_START_SEC = 0.5
+_DRAIN_STOP_SEC = 0.35
+_DRAIN_SPEEDUP = 0.01
 # 发给音箱的那一步：一次最多交 0.1 秒；系统发送缓存固定 32KB（不让它自己涨到几 MB）、
 # aiohttp 的写缓冲 16KB。这几处加起来不到半秒，卡住时声音只能堆在上面那个会扔旧的队列里（不然积压藏在这几处，门槛就管不住了）。
 _BATCH_MAX_SEC = 0.1
@@ -144,6 +159,10 @@ class AudioStreamServer:
         self._catchup_ms = 0            # 为了追回延迟扔掉的（累计）
         self._catchup_unlogged_ms = 0
         self._catchup_logged_at = 0.0
+        self._drain_on = False           # 正在加快 1% 消积压
+        self._drain_state = None         # audioop.ratecv 跨块的状态（接得上，不出咔哒声）
+        self._drained_bytes = 0          # 这一轮加速省掉的字节
+        self._drain_last: bytes = b""    # 加速时最后一帧（停下时接缝用）
         self._app = web.Application()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -217,6 +236,7 @@ class AudioStreamServer:
         self._session_id = int(time.time())
         self._drop_before_ts = None
         self._audio_queue.clear()
+        self._drain_reset()
         log.info(f"音频流: 开始接收 PCM 数据 (格式: {self._audio_format})")
 
     def stop_streaming(self):
@@ -253,6 +273,8 @@ class AudioStreamServer:
             if self._is_old(ts, mark):
                 return
             self._drop_before_ts = None      # 新的来了，之后照常
+        if self._has_clients:
+            data = self._drain(data)
         dropped = self._audio_queue.put_pcm(data, ts)
         if self._has_clients:
             self._catch_up()
@@ -273,6 +295,60 @@ class AudioStreamServer:
     @_has_clients.setter
     def _has_clients(self, v: bool) -> None:   # 测试里直接设
         self._clients = 1 if v else 0
+
+    def _drain_reset(self) -> None:
+        self._drain_on, self._drain_state, self._drained_bytes = False, None, 0
+        self._drain_last = b""
+
+    def _smooth_join(self, data: bytes) -> bytes:
+        """加速停下换回原样时，变速那边落后 1～2 个采样，接缝处会有一个小台阶。
+        开头 64 帧从上一帧平滑过渡过来，把台阶抹平（只处理 16 位）。"""
+        last = self._drain_last
+        fw = self._sample_width * self._channels
+        if self._sample_width != 2 or len(last) != fw or len(data) < fw:
+            return data
+        a = array.array("h", data[: len(data) - len(data) % fw])
+        prev = array.array("h", last)
+        ch = self._channels
+        n = min(64, len(a) // ch)
+        for c in range(ch):
+            delta = prev[c] - a[c]
+            for k in range(n):
+                v = a[k * ch + c] + delta * (n - k) // (n + 1)
+                a[k * ch + c] = -32768 if v < -32768 else 32767 if v > 32767 else v
+        return a.tobytes() + data[len(a) * 2:]
+
+    def _drain(self, data: bytes) -> bytes:
+        """积压在 0.5～3 秒之间：这一块加快 1% 再放进队列（音箱照实时速度拉，积压就慢慢少了）"""
+        if audioop is None or not data:
+            return data
+        bps = self._bytes_per_sec()
+        queued = self._audio_queue.queued_bytes
+        if not self._drain_on:
+            if queued <= _DRAIN_START_SEC * bps:
+                return data
+            self._drain_on = True
+            log.info(f"音频流: 积压 {queued / bps:.1f}s，加快 1% 慢慢追（不扔声音）")
+        elif queued < _DRAIN_STOP_SEC * bps:
+            ms = self._drained_bytes * 1000 // bps
+            log.info(f"音频流: 积压回到 {_DRAIN_STOP_SEC}s 以内，这一轮追回 {ms}ms")
+            data = self._smooth_join(data)
+            self._drain_reset()
+            return data
+        rate = self._sample_rate
+        try:
+            out, self._drain_state = audioop.ratecv(
+                data, self._sample_width, self._channels,
+                rate, int(rate * (1 - _DRAIN_SPEEDUP)), self._drain_state)
+        except Exception as e:           # 格式不对之类：别影响播放，原样放
+            log.warning(f"音频流: 加速出错 {e}，这块原样放")
+            self._drain_reset()
+            return data
+        self._drained_bytes += len(data) - len(out)
+        fw = self._sample_width * self._channels
+        if len(out) >= fw:
+            self._drain_last = out[-fw:]
+        return out
 
     def _catch_up(self) -> None:
         """音箱连着、积压却超过 3 秒（它卡住了）：扔旧的，只留 1.5 秒"""

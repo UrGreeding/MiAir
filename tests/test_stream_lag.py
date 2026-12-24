@@ -314,6 +314,96 @@ def test_backlog_trimmed_only_while_speaker_connected():
     assert struct.unpack_from("<I", first)[0] > n - int(3.1 * BPS / CHUNK) - 1
 
 
+# ---- 积压慢慢消（不扔、不跳）----
+
+import array  # noqa: E402
+import math  # noqa: E402
+
+
+def _sine(start: int, frames: int, amp: int = 10000, hz: float = 440.0) -> bytes:
+    """立体声正弦波，第 start 帧起 frames 帧（左右一样）"""
+    a = array.array("h")
+    for k in range(start, start + frames):
+        v = int(amp * math.sin(2 * math.pi * hz * k / 44100))
+        a.append(v)
+        a.append(v)
+    return a.tobytes()
+
+
+def _run_realtime(srv, seconds: float, start_frame: int = 0):
+    """不用真时间：写一块 32ms 的声音，「音箱」就按实时速度从队列拿走同样多的字节。
+    返回 (拿走的所有声音, 写到第几帧)"""
+    frames = CHUNK // 4
+    got = bytearray()
+    owed = 0
+    n = int(seconds / CHUNK_SEC)
+    f = start_frame
+    for _ in range(n):
+        srv.write_pcm(_sine(f, frames))
+        f += frames
+        owed += CHUNK
+        while owed > 0:
+            try:
+                c = srv._audio_queue.get_nowait()
+            except Exception:
+                break
+            got += c
+            owed -= len(c)
+    return bytes(got), f
+
+
+def _backlog(srv) -> float:
+    return srv._audio_queue.queued_bytes / BPS
+
+
+def test_backlog_drains_slowly_without_trim():
+    """音箱按实时速度拉时，积压（2 秒，没到扔的门槛）要慢慢消到半秒左右，而且不扔声音。
+
+    2026-12-24 23:09：门槛放宽到 3 秒以后，积压一直留着，量下来 miair 这边多了 3～4 秒延迟。
+    音箱只按实时速度拉，积压自己消不掉；现在加快 1% 慢慢消。"""
+    srv = asm.AudioStreamServer("127.0.0.1")
+    srv.start_streaming()
+    srv._has_clients = True
+    f = 0
+    while _backlog(srv) < 2.0:                 # 音箱顿了一下，积了 2 秒
+        srv.write_pcm(_sine(f, CHUNK // 4)); f += CHUNK // 4
+    assert 1.9 < _backlog(srv) < 2.2
+    _, f = _run_realtime(srv, 100.0, f)        # 放 100 秒：1% 能消 1 秒
+    b100 = _backlog(srv)
+    assert b100 < 1.2, f"放了 100 秒积压还有 {b100:.2f}s，应该消到 1.2 秒以内"
+    _, f = _run_realtime(srv, 200.0, f)
+    b300 = _backlog(srv)
+    assert 0.2 < b300 < 0.6, f"放了 300 秒积压是 {b300:.2f}s，应该稳在半秒左右"
+    assert srv._catchup_ms == 0 and srv._dropped_ms == 0, "慢慢消不能扔声音"
+
+
+def test_drain_keeps_sound_continuous():
+    """加速前后、加速过程中声音都连着，不能有跳变（扔一截会有很大的跳变）"""
+    srv = asm.AudioStreamServer("127.0.0.1")
+    srv.start_streaming()
+    srv._has_clients = True
+    f = 0
+    pre = bytearray()
+    while _backlog(srv) < 1.0:
+        srv.write_pcm(_sine(f, CHUNK // 4)); f += CHUNK // 4
+    got, f = _run_realtime(srv, 80.0, f)       # 1 秒积压 → 加速 → 回到半秒附近停下
+    a = array.array("h", got[: len(got) - len(got) % 4])
+    left = a[0::2]
+    # 440Hz、幅度 10000：相邻两个采样最多差 2π·440/44100·10000 ≈ 627
+    worst = max(abs(left[k + 1] - left[k]) for k in range(len(left) - 1))
+    assert worst < 800, f"声音有跳变：相邻采样差到 {worst}"
+
+
+def test_no_drain_when_no_backlog():
+    """没积压（音箱跟得上）时原样转发，一个字节都不改"""
+    srv = asm.AudioStreamServer("127.0.0.1")
+    srv.start_streaming()
+    srv._has_clients = True
+    data = _sine(0, CHUNK // 4)
+    srv.write_pcm(data)
+    assert srv._audio_queue.get_nowait() == data
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
