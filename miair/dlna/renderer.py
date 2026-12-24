@@ -35,6 +35,8 @@ class DLNARenderer:
         self._lock = asyncio.Lock()
         # 每次 设地址/播放/暂停/停止/切歌 加一；还在准备的播放发现它变了就不再叫音箱播放
         self._op_seq = 0
+        # 放歌时的音量；叫了小爱后续播，音箱会停在小爱自己的音量，续播后设回这个
+        self._music_volume: int | None = None
 
         # 传输状态
         self.transport_state = TRANSPORT_STATE_NO_MEDIA
@@ -282,6 +284,7 @@ class DLNARenderer:
             if self.speaker:
                 await self.speaker.set_volume(default_vol)
                 self.volume = default_vol
+                self._music_volume = default_vol
                 self._volume_initialized = True
                 log.info(f"[{self.friendly_name}] 已应用默认音量: {default_vol}%")
                 await self.notify_state_change()
@@ -606,6 +609,7 @@ class DLNARenderer:
             self.volume = volume
             if volume > 0:
                 self.mute = False
+                self._music_volume = volume
         return success
 
     async def get_volume(self) -> int:
@@ -614,6 +618,9 @@ class DLNARenderer:
             return self.volume
         vol = await self.speaker.get_volume()
         self.volume = vol
+        if self.transport_state == TRANSPORT_STATE_PLAYING and vol > 0:
+            # 只有在放歌时读到的才算放歌音量；被小爱打断时读到的是小爱的
+            self._music_volume = vol
         return vol
 
     async def set_mute(self, mute: bool) -> bool:

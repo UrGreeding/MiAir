@@ -156,6 +156,39 @@ def test_rtp_timestamp_wraparound():
     assert rtp.rtp_diff(1000, 400) == 600
 
 
+def test_dlna_resume_restores_music_volume():
+    """DLNA 放歌时叫了小爱：自动续播后音箱停在小爱的音量，要设回放歌时的音量"""
+    from miair.dlna.device_server import DeviceServer
+
+    async def run():
+        r, sp = _renderer()
+        vols = []
+
+        async def set_volume(v):
+            vols.append(v)
+            return True
+
+        async def get_volume():
+            return 30                                   # 小爱说完话后音箱的音量
+        sp.set_volume = set_volume
+        sp.get_volume = get_volume
+        await r.set_av_transport_uri("http://192.0.2.1/a.flac", "")
+        await r.play()
+        await asyncio.sleep(0.7)                        # 首次播放的默认音量先应用完
+        await r.set_volume(48)                          # 放歌时调到 48
+        r.transport_state = rmod.TRANSPORT_STATE_PAUSED  # 被小爱打断
+        await r.get_volume()                            # 等的时候手机来查音量，读到小爱的 30
+        vols.clear()
+        srv = DeviceServer("127.0.0.1", 0)
+        srv.renderers = {"u": r}
+        await srv._auto_resume_after_delay("u", 0.1)
+        await asyncio.sleep(1.0)
+        return vols, r.volume
+    vols, vol = asyncio.run(run())
+    assert vols and vols[-1] == 48, f"续播后没把音量设回 48: {vols}"
+    assert vol == 48, vol
+
+
 if __name__ == "__main__":
     import traceback
     ok = fail = 0

@@ -165,3 +165,32 @@ def test_play_url_failure_retried():
             sa.PLAY_RETRY_WAIT = old
         return ctrl.calls
     assert asyncio.run(run()) == ["play", "play"], "play_url 返回失败（101）后没有重试"
+
+
+def test_stream_closed_after_speaker_stop():
+    """切走时先叫音箱停，过几秒再关音频流。
+
+    以前先关流、再经小米云叫音箱停（要 1 秒左右）：音箱先发现流断了，小爱就报“播放失败”。"""
+    srv, events = _srv()
+    seen = {}
+    srv.on_play_stop = lambda: seen.setdefault("active_at_stop", srv._stream_server._active)
+    old = sp.STREAM_CLOSE_DELAY
+    sp.STREAM_CLOSE_DELAY = 0.3
+    try:
+        srv.handle_metadata("ssnc", "pbeg", b"")
+        srv.handle_metadata("ssnc", "pend", b"")
+        srv._idle_check(time.time() + sp.END_GRACE_SEC + 0.5)
+        assert seen.get("active_at_stop") is True, "叫音箱停的时候音频流已经关了"
+        assert srv._stream_server._active, "音频流关得太早"
+        time.sleep(0.5)
+        assert not srv._stream_server._active, "过了几秒音频流还没关"
+
+        # 关流之前又开始放：新的流不能被这次延后的关闭掐掉
+        srv.handle_metadata("ssnc", "pbeg", b"")
+        srv.handle_metadata("ssnc", "pend", b"")
+        srv._idle_check(time.time() + sp.END_GRACE_SEC + 0.5)
+        srv.handle_metadata("ssnc", "pbeg", b"")
+        time.sleep(0.5)
+        assert srv.is_playing and srv._stream_server._active, "新开始的流被之前延后的关闭掐掉了"
+    finally:
+        sp.STREAM_CLOSE_DELAY = old

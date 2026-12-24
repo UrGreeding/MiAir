@@ -173,6 +173,8 @@ class SpeakerSyncMixin:
         """实验性功能：延迟后自动恢复播放"""
         try:
             scheduled_at = time.time()
+            r0 = self.renderers.get(udn)
+            music_vol = getattr(r0, "_music_volume", None) if r0 else None
             await asyncio.sleep(delay)
             renderer = self.renderers.get(udn)
             if not renderer:
@@ -185,7 +187,14 @@ class SpeakerSyncMixin:
             # 检查当前状态是否仍然是PAUSED
             if renderer.transport_state == TRANSPORT_STATE_PAUSED:
                 log.info(f"[{renderer.friendly_name}] 自动恢复播放")
-                await renderer.play()
+                ok = await renderer.play()
+                if ok and music_vol is not None:
+                    # 小爱说话用它自己的音量，续播后音箱停在那个音量，设回放歌时的
+                    await asyncio.sleep(0.5)
+                    if renderer._last_control_time <= scheduled_at:
+                        if await renderer.set_volume(music_vol):
+                            log.info(f"[{renderer.friendly_name}] 续播后音量设回 {music_vol}%")
+                            await renderer.notify_state_change()
             
             # 清除任务引用
             if udn in self._resume_tasks:
