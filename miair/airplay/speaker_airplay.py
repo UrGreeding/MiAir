@@ -67,6 +67,8 @@ class SpeakerAirPlay:
         self._cmd_lock: asyncio.Lock | None = None   # 播放 / 停止指令一条一条发
         self._vol_pending: int | None = None          # 还没发出去的最新音量
         self._vol_task: asyncio.Task | None = None
+        # 放歌时的音量（最后设成功的 / 开始时跟随读到的）；叫了小爱后续播，音箱会停在小爱自己的音量，续播后设回这个
+        self._music_volume: int | None = None
 
     async def start(self):
         """启动该音箱的 AirPlay 服务"""
@@ -163,6 +165,7 @@ class SpeakerAirPlay:
                     if follow_dev_vol:
                         try:
                             current_vol = await self.controller.get_volume()
+                            self._music_volume = current_vol
                             if self.airplay_server:
                                 self.airplay_server._last_volume_db = self._vol_pct_to_db(current_vol)
                             log.info(f"AirPlay 已跟随设备当前音量到 {self.device_name}: {current_vol}%")
@@ -171,6 +174,7 @@ class SpeakerAirPlay:
                     elif default_vol > 0:
                         await asyncio.sleep(0.5)
                         await self.controller.set_volume(default_vol)
+                        self._music_volume = default_vol
                         if self.airplay_server:
                             self.airplay_server._last_volume_db = self._vol_pct_to_db(default_vol)
                         log.info(f"AirPlay 已应用默认音量到 {self.device_name}: {default_vol}%")
@@ -293,6 +297,12 @@ class SpeakerAirPlay:
                     success = await self.controller.play_url(fresh_url)
                     if success:
                         log.info(f"[{self.device_name}] AirPlay 续播成功")
+                        if self._music_volume is not None and self._vol_pending is None:
+                            # 小爱说话用的是它自己的音量，续播后音箱停在那个音量，设回放歌时的
+                            await asyncio.sleep(0.5)
+                            if self._vol_pending is None:
+                                log.info(f"[{self.device_name}] 续播后音量设回 {self._music_volume}%")
+                                self._queue_volume(self._music_volume)
                     else:
                         log.warning(f"[{self.device_name}] AirPlay 续播失败")
 
@@ -359,6 +369,8 @@ class SpeakerAirPlay:
                 await asyncio.sleep(VOLUME_RETRY_WAIT)
                 continue
             retried = False
+            if ok:
+                self._music_volume = volume
             if self._vol_pending is not None:
                 await asyncio.sleep(VOLUME_MIN_GAP)
 

@@ -135,3 +135,49 @@ def test_drag_after_start_still_sent_when_following_device():
 
 def test_start_volume_sent_when_not_following():
     assert _run_with(Cfg, 0.5, [19]) == [19]
+
+
+def test_resume_after_xiaoai_restores_music_volume():
+    """放歌时叫了小爱：自动续播后音箱停在小爱自己的音量。续播成功后要把放歌的音量设回去
+    （.10 2026-12-25 00:27 实测：续播后音量不对，只好在手机上又调了一遍）"""
+    async def run():
+        ctrl = FakeController()
+        calls = {"status": 0}
+
+        async def get_status():
+            calls["status"] += 1
+            return {"status": 0 if calls["status"] == 1 else 1}   # 第一次：被小爱打断
+
+        async def play_url(url):
+            return True
+
+        async def get_volume():
+            return 30                                  # 小爱说完话后音箱的音量
+        ctrl.get_status = get_status
+        ctrl.play_url = play_url
+        ctrl.get_volume = get_volume
+
+        class Srv:
+            is_playing = True
+            _last_volume_db = 0.0
+
+        class C(Cfg):
+            auto_resume_on_interrupt = True
+            resume_delay_seconds = 0
+        s = sa.SpeakerAirPlay("127.0.0.1", ctrl, config=C())
+        s._loop = asyncio.get_running_loop()
+        s.airplay_server = Srv()
+        await asyncio.to_thread(_drag, s, [48])        # 放歌时调到 48
+        await asyncio.sleep(0.4)
+        ctrl.sent.clear()
+        s._stream_url = "http://127.0.0.1:1/airplay/stream.wav"
+        s._airplay_active = True
+        s._play_grace_until = 0
+        task = asyncio.create_task(s._poll_speaker_state())
+        await asyncio.sleep(4.5)                       # 一轮轮询 3 秒
+        s._airplay_active = False
+        await asyncio.sleep(0.1)
+        task.cancel()
+        return ctrl.sent
+    sent = asyncio.run(run())
+    assert sent and sent[-1] == 48, f"续播后没把音量设回 48: {sent}"
