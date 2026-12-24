@@ -92,3 +92,26 @@ def test_stop_and_start_clear_queue():
         raise AssertionError("重新开始后队列应该是空的")
     except queue.Empty:
         pass
+
+
+def test_overflow_without_listener_not_called_lag():
+    """叫小爱时音箱不拉流，队列满了被清掉：日志不能说成“拉流跟不上”（看着像卡了）"""
+    msgs = []
+
+    class L:
+        def warning(self, m, *a, **k): msgs.append(m)
+        info = warning
+        def debug(self, *a, **k): pass
+        error = warning
+    old = asm.log
+    asm.log = L()
+    try:
+        srv = asm.AudioStreamServer("127.0.0.1")
+        srv.start_streaming()
+        _fill(srv, 32, MAX + 1.0)
+    finally:
+        asm.log = old
+    drop = [m for m in msgs if "丢弃" in m or "清掉" in m]
+    assert drop, msgs
+    assert all("跟不上" not in m for m in drop), drop
+    assert any("没在拉流" in m for m in drop), drop

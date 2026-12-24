@@ -288,8 +288,12 @@ class AudioStreamServer:
             self._drop_unlogged_ms += ms
             now = time.time()
             if now - self._drop_logged_at >= 10.0:
-                log.warning(f"音频流: 音箱拉流跟不上，丢弃约 {self._drop_unlogged_ms}ms"
-                            f"（累计 {self._dropped_ms}ms）")
+                if self._has_clients:
+                    log.warning(f"音频流: 音箱拉流跟不上，丢弃约 {self._drop_unlogged_ms}ms"
+                                f"（累计 {self._dropped_ms}ms）")
+                else:
+                    # 叫小爱时、续播前音箱不拉流，满了清掉是正常的
+                    log.info(f"音频流: 音箱没在拉流，清掉积压约 {self._drop_unlogged_ms}ms")
                 self._drop_logged_at, self._drop_unlogged_ms = now, 0
 
     @property
