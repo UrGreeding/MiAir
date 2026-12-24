@@ -57,7 +57,8 @@ IDLE_STOP_SEC = 30.0
 # 停了再开会让「停止」指令落在新的「播放」之后，把音箱停掉（.10 2026-12-23 19:00 的日志）
 END_GRACE_SEC = 2.0
 # 切走时先经小米云叫音箱停（约 1 秒），过这么久再关音频流；先关流的话音箱发现流断了，小爱会报“播放失败”
-STREAM_CLOSE_DELAY = 3.0
+STREAM_CLOSE_AFTER_STOP = 1.0   # 音箱确认停了之后，再等这么久关音频流
+STREAM_CLOSE_MAX = 20.0         # 一直没等到“音箱已停”（小米云超时等），最多等这么久也关
 
 # 提前量能调多少：shairport 要求 提前量 + 自己的输出缓冲 < 发送端的流延迟。
 # 实测 QQ 音乐走 AirPlay 2 的流延迟只有 2 秒；输出缓冲设 0.2 秒，再留点余量 → 最多提前 1.6 秒。
@@ -670,7 +671,7 @@ class ShairportAirPlayServer:
             self._pending_end = None
             log.info(f"AirPlay 2: 停止播放 ({why}) → {self.device_name}")
             self._end_seq += 1
-            t = threading.Timer(STREAM_CLOSE_DELAY, self._close_stream_later, args=(self._end_seq,))
+            t = threading.Timer(STREAM_CLOSE_MAX, self._close_stream_later, args=(self._end_seq,))
             t.daemon = True
             t.start()
             if self.on_play_stop:
@@ -681,6 +682,18 @@ class ShairportAirPlayServer:
                 except Exception as e:
                     log.error(f"on_play_stop error: {e}")
 
+
+    def speaker_stopped(self):
+        """音箱那边确认停了（小米云叫停成功）：过一会儿关音频流。
+
+        以前结束后固定 3 秒关流；小米云叫停要 4 秒甚至超时的时候，音箱还在拉流就被关了，
+        回来再拉拿到 404，小爱报“播放失败”。等关流这段时间流里一直补静音，音箱不会断。"""
+        with self._lock:
+            if self._playing:
+                return
+            t = threading.Timer(STREAM_CLOSE_AFTER_STOP, self._close_stream_later, args=(self._end_seq,))
+            t.daemon = True
+            t.start()
 
     def _close_stream_later(self, seq: int):
         """结束后过几秒再关音频流（这时音箱已经被叫停了）；期间又开始播放就不关"""

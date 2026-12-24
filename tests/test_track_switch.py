@@ -174,8 +174,8 @@ def test_stream_closed_after_speaker_stop():
     srv, events = _srv()
     seen = {}
     srv.on_play_stop = lambda: seen.setdefault("active_at_stop", srv._stream_server._active)
-    old = sp.STREAM_CLOSE_DELAY
-    sp.STREAM_CLOSE_DELAY = 0.3
+    old = sp.STREAM_CLOSE_MAX
+    sp.STREAM_CLOSE_MAX = 0.3            # 一直没等到“音箱已停”的保底关流
     try:
         srv.handle_metadata("ssnc", "pbeg", b"")
         srv.handle_metadata("ssnc", "pend", b"")
@@ -193,4 +193,31 @@ def test_stream_closed_after_speaker_stop():
         time.sleep(0.5)
         assert srv.is_playing and srv._stream_server._active, "新开始的流被之前延后的关闭掐掉了"
     finally:
-        sp.STREAM_CLOSE_DELAY = old
+        sp.STREAM_CLOSE_MAX = old
+
+
+def test_stream_kept_until_speaker_really_stopped():
+    """小米云叫停很慢、甚至超时：音箱确认停了才关流，不能按固定几秒关。
+
+    .10 上 04:14:26 切走，小米云 4 秒后回“request timed out”；固定 3 秒就关了流，
+    04:14:31 音箱回来拉流拿到 404，小爱报“播放失败”。"""
+    srv, events = _srv()
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv.handle_metadata("ssnc", "pend", b"")
+    srv._idle_check(time.time() + sp.END_GRACE_SEC + 0.5)
+    time.sleep(3.6)                      # 叫停还没回来（比旧的固定 3 秒长）
+    assert srv._stream_server._active, "音箱还没停住，音频流就关了"
+    stopped = getattr(srv, "speaker_stopped", None)
+    assert stopped, "没有“音箱已停”的通知入口"
+    stopped()
+    time.sleep(sp.STREAM_CLOSE_AFTER_STOP + 0.4)
+    assert not srv._stream_server._active, "音箱停了之后音频流还没关"
+
+    # 停住通知来晚了：中间又开始放，新流不能被关掉
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv.handle_metadata("ssnc", "pend", b"")
+    srv._idle_check(time.time() + sp.END_GRACE_SEC + 0.5)
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv.speaker_stopped()
+    time.sleep(sp.STREAM_CLOSE_AFTER_STOP + 0.4)
+    assert srv.is_playing and srv._stream_server._active, "新开始的流被之前的停住通知关掉了"

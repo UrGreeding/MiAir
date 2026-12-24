@@ -228,10 +228,24 @@ class SpeakerAirPlay:
             except asyncio.CancelledError:
                 pass
             self._poll_task = None
-        try:
-            await self.controller.stop()
-        except Exception:
-            pass
+        ok = False
+        for attempt in range(2):            # 小米云偶尔回“request timed out”：过一秒再叫一次
+            try:
+                ok = bool(await self.controller.stop())
+            except Exception:
+                ok = False
+            if ok:
+                break
+            if attempt == 0:
+                log.warning(f"AirPlay: 叫 {self.device_name} 停止没成功，1 秒后再试一次")
+                await asyncio.sleep(1.0)
+        # 音箱停了（或者实在叫不停）才让音频流关掉，免得音箱还在拉就 404、报“播放失败”
+        notify = getattr(self.airplay_server, "speaker_stopped", None)
+        if notify:
+            try:
+                notify()
+            except Exception as e:
+                log.warning(f"AirPlay: 通知关流出错: {e}")
 
     def _start_poll(self):
         """启动 AirPlay 状态轮询任务（仅在 auto_resume_on_interrupt 开启时）"""

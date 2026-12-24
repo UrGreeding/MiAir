@@ -181,3 +181,35 @@ def test_resume_after_xiaoai_restores_music_volume():
         return ctrl.sent
     sent = asyncio.run(run())
     assert sent and sent[-1] == 48, f"续播后没把音量设回 48: {sent}"
+
+
+def test_stop_retried_and_stream_closed_after_speaker_stopped():
+    """小米云叫停超时：再叫一次；确认停了才通知关音频流。"""
+    class StopCtrl(FakeController):
+        def __init__(self):
+            super().__init__()
+            self.stops = 0
+
+        async def stop(self):
+            self.stops += 1
+            await asyncio.sleep(0.05)
+            return self.stops >= 2          # 第一次超时失败
+
+    class Srv:
+        def __init__(self):
+            self.notified = []
+
+        def speaker_stopped(self):
+            self.notified.append(ctrl.stops)
+
+    async def run():
+        s = _speaker(ctrl)
+        s._loop = asyncio.get_running_loop()
+        s.airplay_server = srv
+        await s._stop_speaker()
+
+    ctrl = StopCtrl()
+    srv = Srv()
+    asyncio.run(run())
+    assert ctrl.stops == 2, f"叫停失败后没有再叫一次（叫了 {ctrl.stops} 次）"
+    assert srv.notified == [2], f"关流通知不对: {srv.notified}"

@@ -108,7 +108,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY --from=build /out/runtime-pkgs.txt /tmp/runtime-pkgs.txt
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata libmp3lame0 \
-        dbus avahi-daemon $(cat /tmp/runtime-pkgs.txt) \
+        dbus avahi-daemon tini $(cat /tmp/runtime-pkgs.txt) \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man /usr/share/locale /tmp/runtime-pkgs.txt \
     && (python -m pip uninstall -y pip setuptools wheel || true)
 
@@ -149,4 +149,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
 # 入口：补默认配置 → 拉起 dbus / avahi（AirPlay 2 广播）和 nqptp（AirPlay 2 对时）→ 启动 MiAir
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# tini 当 1 号进程：收养并回收没人管的子进程（健康检查超时被杀时留下的 python 会变僵尸，一直累积）
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

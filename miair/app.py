@@ -19,6 +19,15 @@ from miair.airplay.speaker_airplay import AirPlayManager
 log = logging.getLogger("miair")
 
 
+
+def make_log_file_handler(path: str, max_bytes: int = 500 * 1024):
+    """日志文件：超过 max_bytes 换到 .1（只留这一份旧的），总共最多两倍大小。
+
+    以前 backupCount=0：RotatingFileHandler 这时只是关了再追加打开，并不清空，
+    文件一直变大，而且超限后每写一行都要关、开一次文件。"""
+    from logging.handlers import RotatingFileHandler
+    return RotatingFileHandler(path, maxBytes=max_bytes, backupCount=1, encoding="utf-8")
+
 class MiAir:
     """MiAir 主应用"""
 
@@ -310,12 +319,6 @@ class MiAir:
                 open(self.config.log_file, "w", encoding="utf-8").close()
             except OSError:
                 pass
-            from logging.handlers import RotatingFileHandler
-            file_handler = RotatingFileHandler(
-                self.config.log_file,
-                maxBytes=500 * 1024,   # 500KB
-                backupCount=0,         # 不保留备份，超限直接清空重写
-                encoding="utf-8",
-            )
+            file_handler = make_log_file_handler(self.config.log_file)
             file_handler.setFormatter(formatter)
             logger.addHandler(file_handler)
