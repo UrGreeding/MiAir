@@ -80,7 +80,7 @@ MDNS_QUERY_TIMEOUT_MS = 3000
 # 会把 .10 的 CPU 吃满，shairport 写 stderr 被堵住，播放跟着卡（2026-12-23 22:43 实测）。
 # 详细时原样写进单独的文件，超过上限清空重写。
 DEBUG_LOG_PATH = os.getenv("MIAIR_SHAIRPORT_DEBUG_LOG", "/tmp/shairport-debug.log")
-DEBUG_LOG_MAX_BYTES = 64 * 1024 * 1024
+DEBUG_LOG_MAX_BYTES = 16 * 1024 * 1024   # 容器内存上限 128M，日志文件也占页缓存
 
 
 def shairport_available() -> bool:

@@ -1,0 +1,310 @@
+"""音箱卡一下，延迟不能越积越多。
+
+2026-12-24：用户反映 B 站投屏「只要卡一次，声音和画面就差得更多」。原因：
+发给音箱的那一步有一个没有上限的待发列表，系统发送缓存也能自己涨到 4MB（20 多秒），
+音箱 Wi-Fi 一卡，这期间的声音全存下来；音箱恢复后只按实时速度放，存下的就一直卡在中间。
+这里用真的 TCP 连接模拟：「音箱」按实时速度读、中途停 3 秒（接收缓存很小，
+和音箱一样卡住就收不进来），恢复后看它听到的比最新的声音晚多少。
+"""
+
+import asyncio
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from miair.airplay import audio_stream as asm  # noqa: E402
+
+BPS = 44100 * 4
+CHUNK = 5632                      # 约 32ms，和 shairport 一次读的差不多，4 字节对齐
+CHUNK_SEC = CHUNK / BPS
+
+
+def _chunk(i: int) -> bytes:
+    return struct.pack("<I", i) * (CHUNK // 4)
+
+
+class _Producer(threading.Thread):
+    """按实时速度往流里写带编号的声音块（代替 shairport）"""
+
+    def __init__(self, srv):
+        super().__init__(daemon=True)
+        self.srv, self.latest, self.stop = srv, -1, False
+
+    def run(self):
+        t0, i = time.monotonic(), 0
+        while not self.stop:
+            self.srv.write_pcm(_chunk(i))
+            self.latest = i
+            i += 1
+            delay = t0 + i * CHUNK_SEC - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+
+
+async def _open_speaker(port: int):
+    """接收缓存很小的客户端（音箱那边卡住时，服务器这边也写不进去）"""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.setblocking(False)
+    await asyncio.get_running_loop().sock_connect(s, ("127.0.0.1", port))
+    r, w = await asyncio.open_connection(sock=s, limit=4096)
+    w.write(b"GET /airplay/stream.wav HTTP/1.1\r\nHost: x\r\n\r\n")
+    await w.drain()
+    while (await r.readline()) not in (b"\r\n", b""):
+        pass
+    return r, w
+
+
+class _Dechunk:
+    """解 HTTP chunked，按需要的字节数读出正文"""
+
+    def __init__(self, r):
+        self.r, self.left, self.buf = r, 0, b""
+
+    async def read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            if self.left == 0:
+                line = await self.r.readline()
+                if line in (b"\r\n",):
+                    continue
+                self.left = int(line.strip() or b"0", 16)
+                if self.left == 0:
+                    raise EOFError
+            part = await self.r.read(min(self.left, n - len(self.buf)))
+            if not part:
+                raise EOFError
+            self.left -= len(part)
+            self.buf += part
+            if self.left == 0:
+                await self.r.readexactly(2)
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+
+async def _measure_lag_after_stall(stall_sec: float) -> tuple[float, int]:
+    srv = asm.AudioStreamServer("127.0.0.1", 0)
+    await srv.start()
+    srv.start_streaming()
+    prod = _Producer(srv)
+    prod.start()
+    r, w = await _open_speaker(srv.port)
+    d = _Dechunk(r)
+    try:
+        await d.read(44)                              # WAV 头
+        last = -1
+
+        async def play(seconds: float):
+            """按实时速度读（音箱放多快就收多快）"""
+            nonlocal last
+            t0, n = time.monotonic(), 0
+            while time.monotonic() - t0 < seconds:
+                blk = await asyncio.wait_for(d.read(CHUNK), 5)
+                v = struct.unpack_from("<I", blk)[0]
+                if v != 0:                            # 0 是保持连接的静音（和第 0 块一样，不影响）
+                    last = v
+                n += 1
+                delay = t0 + n * CHUNK_SEC - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+
+        await play(1.0)
+        await asyncio.sleep(stall_sec)                # 音箱 Wi-Fi 卡住
+        await play(2.0)
+        lag = (prod.latest - last) * CHUNK_SEC
+        return lag, last
+    finally:
+        prod.stop = True
+        w.close()
+        srv.stop_streaming()
+        await srv.stop()
+
+
+async def _session(script, burst_sec: float = 0.0):
+    """script：[('play', 秒) | ('stall', 秒)]；burst_sec>0 时音箱一阵一阵地收（攒够这么多一次收完）。
+    返回 (每段 play 结束时的延迟, 为追延迟扔掉的毫秒数, 最后收到的编号)"""
+    srv = asm.AudioStreamServer("127.0.0.1", 0)
+    await srv.start()
+    srv.start_streaming()
+    prod = _Producer(srv)
+    prod.start()
+    r, w = await _open_speaker(srv.port)
+    d = _Dechunk(r)
+    last, lags = -1, []
+    try:
+        await d.read(44)
+
+        async def play(seconds):
+            nonlocal last
+            t0, n = time.monotonic(), 0
+            per = max(1, int(burst_sec / CHUNK_SEC)) if burst_sec else 1
+            while time.monotonic() - t0 < seconds:
+                for _ in range(per):
+                    v = struct.unpack_from("<I", await asyncio.wait_for(d.read(CHUNK), 5))[0]
+                    if v:
+                        last = v
+                    n += 1
+                delay = t0 + n * CHUNK_SEC - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+
+        for kind, sec in script:
+            if kind == "play":
+                await play(sec)
+                lags.append((prod.latest - last) * CHUNK_SEC)
+            else:
+                await asyncio.sleep(sec)
+        return lags, srv._catchup_ms, last
+    finally:
+        prod.stop = True
+        w.close()
+        srv.stop_streaming()
+        await srv.stop()
+
+
+def test_no_trim_when_speaker_keeps_up():
+    """音箱跟得上时一点都不能扔（不然好好的也会跳音）"""
+    lags, trimmed, _ = asyncio.run(_session([("play", 4.0)]))
+    assert trimmed == 0, f"音箱跟得上却扔了 {trimmed}ms"
+    assert lags[-1] < 0.5, lags
+
+
+def test_no_trim_when_speaker_reads_in_bursts():
+    """2.4G Wi-Fi 省电时音箱一阵一阵地收（每 0.3 秒收一次），也不能误扔"""
+    lags, trimmed, _ = asyncio.run(_session([("play", 4.0)], burst_sec=0.3))
+    assert trimmed == 0, f"一阵一阵收却扔了 {trimmed}ms"
+
+
+def test_long_stall_recovers():
+    """卡 8 秒（比 3.2 秒的队列上限还长）也能追回来"""
+    lags, trimmed, last = asyncio.run(_session([("play", 1.0), ("stall", 8.0), ("play", 2.0)]))
+    assert last > 0 and lags[-1] < 1.2, lags
+    assert trimmed > 5000, trimmed
+
+
+def test_many_short_stalls_do_not_add_up():
+    """反复小卡（0.8 秒）五次，延迟不能一次次往上加"""
+    script = [("play", 1.0)] + [("stall", 0.8), ("play", 1.0)] * 5
+    lags, _, _ = asyncio.run(_session(script))
+    assert max(lags) < 1.2, lags
+
+
+def test_lag_does_not_pile_up_after_stall():
+    lag, last = asyncio.run(_measure_lag_after_stall(3.0))
+    assert last > 0, "卡完以后应该还能收到声音"
+    # 修之前：卡 3 秒，延迟就多 3 秒左右，而且一直这样
+    assert lag < 1.2, f"卡了 3 秒以后延迟 {lag:.2f}s，应该追回到 1.2 秒以内"
+
+
+def test_two_stalls_do_not_add_up():
+    async def run():
+        srv = asm.AudioStreamServer("127.0.0.1", 0)
+        await srv.start()
+        srv.start_streaming()
+        prod = _Producer(srv)
+        prod.start()
+        r, w = await _open_speaker(srv.port)
+        d = _Dechunk(r)
+        last = -1
+        try:
+            await d.read(44)
+
+            async def play(seconds):
+                nonlocal last
+                t0, n = time.monotonic(), 0
+                while time.monotonic() - t0 < seconds:
+                    v = struct.unpack_from("<I", await asyncio.wait_for(d.read(CHUNK), 5))[0]
+                    if v:
+                        last = v
+                    n += 1
+                    delay = t0 + n * CHUNK_SEC - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+
+            lags = []
+            await play(1.0)
+            for _ in range(2):
+                await asyncio.sleep(2.0)
+                await play(1.5)
+                lags.append((prod.latest - last) * CHUNK_SEC)
+            return lags
+        finally:
+            prod.stop = True
+            w.close()
+            srv.stop_streaming()
+            await srv.stop()
+
+    lags = asyncio.run(run())
+    assert max(lags) < 1.2, f"卡两次以后延迟 {lags}，不应该一次比一次多"
+
+
+def test_reconnect_new_connection_takes_over():
+    """音箱重连：新连接接手、收到连续的声音；旧连接关掉不能把新的一起掐断。
+    原来旧连接收尾时设了全局的停止标记，新连接跟着断；新旧并存时两边轮流拿，一边一半。"""
+    async def run():
+        srv = asm.AudioStreamServer("127.0.0.1", 0)
+        await srv.start()
+        srv.start_streaming()
+        prod = _Producer(srv)
+        prod.start()
+        try:
+            ra, wa = await _open_speaker(srv.port)
+            da = _Dechunk(ra)
+            await da.read(44)
+            for _ in range(10):
+                await da.read(CHUNK)
+            rb, wb = await _open_speaker(srv.port)       # 旧的还没断，新的连上来
+            db = _Dechunk(rb)
+            await db.read(44)
+            await asyncio.sleep(0.3)
+            wa.close()                                    # 旧的这时才断
+            await asyncio.sleep(0.3)
+            got = []
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 2.0:
+                v = struct.unpack_from("<I", await asyncio.wait_for(db.read(CHUNK), 3))[0]
+                got.append(v)
+            clients = srv._has_clients
+            wb.close()
+            return got, clients
+        finally:
+            prod.stop = True
+            srv.stop_streaming()
+            await srv.stop()
+
+    got, clients = asyncio.run(run())
+    assert clients, "旧连接关了，新连接还在，应该还算有音箱在收"
+    real = [v for v in got if v]
+    assert len(real) > 40, f"新连接 2 秒只收到 {len(real)} 块"
+    gaps = sum(1 for a, b in zip(real, real[1:]) if b != a + 1)
+    assert gaps <= 1, f"新连接收到的声音不连续（断了 {gaps} 处），被旧连接分走了"
+
+
+def test_backlog_trimmed_only_while_speaker_connected():
+    srv = asm.AudioStreamServer("127.0.0.1")
+    srv.start_streaming()
+    n = 0
+    # 音箱还没连上（刚开始播放、推送还在路上）：先存着，开头不能被剪掉
+    while n * CHUNK < 2.0 * BPS:
+        srv.write_pcm(_chunk(n)); n += 1
+    assert srv._audio_queue.queued_bytes / BPS > 1.8
+    # 音箱连着却不拉（卡住了）：积压不能超过半秒多
+    srv._audio_queue.clear()
+    srv._has_clients = True
+    for _ in range(int(3.0 * BPS / CHUNK)):
+        srv.write_pcm(_chunk(n)); n += 1
+    assert srv._audio_queue.queued_bytes / BPS <= 0.6, srv._audio_queue.queued_bytes / BPS
+    # 留下的是最新的那些
+    first = srv._audio_queue.get_nowait()
+    assert struct.unpack_from("<I", first)[0] > n - int(0.6 * BPS / CHUNK) - 1
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

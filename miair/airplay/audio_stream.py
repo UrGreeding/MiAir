@@ -26,6 +26,18 @@ log = logging.getLogger("miair")
 # shairport 那边一次读 32ms，按块数的话同一个上限时长差 4 倍。
 _QUEUE_MAX_SEC = 3.2
 
+# 音箱连着却卡住（Wi-Fi 一顿）时，积压超过 0.5 秒就扔掉旧的、只留 0.2 秒。
+# 不扔的话音箱恢复后从最旧的放起，又只按实时速度放，存下的几秒就成了一直在的延迟，
+# 卡一次多一截（2026-12-24 B 站：卡两次延迟从 2 秒涨到 4 秒）。宁可跳一小段，也要追回来。
+# 音箱还没连上时不扔（刚开始播放、推送还在路上），免得把歌的开头剪掉。
+_CATCHUP_HIGH_SEC = 0.5
+_CATCHUP_KEEP_SEC = 0.2
+# 发给音箱的那一步：一次最多交 0.1 秒；系统发送缓存固定 32KB（不让它自己涨到几 MB）、
+# aiohttp 的写缓冲 16KB。这几处加起来不到半秒，卡住时声音只能堆在上面那个会扔旧的队列里。
+_BATCH_MAX_SEC = 0.1
+_SOCK_SNDBUF = 32 * 1024
+_WRITE_BUF_HIGH = 16 * 1024
+
 
 def ts_before(a: int, b: int) -> bool:
     """RTP 时间戳 a 是否在 b 之前（32 位回绕）"""
@@ -65,6 +77,16 @@ class PcmQueue:
             self._dq.append((data, ts))
             self.queued_bytes += len(data)
             self._cv.notify()
+        return dropped
+
+    def trim_to(self, keep_bytes: int) -> int:
+        """从最旧的扔，直到剩下不超过 keep_bytes，返回扔掉的字节数（结束标记不动）"""
+        dropped = 0
+        with self._cv:
+            while self._dq and self.queued_bytes > keep_bytes and self._dq[0][0] is not None:
+                old, _ = self._dq.popleft()
+                self.queued_bytes -= len(old)
+                dropped += len(old)
         return dropped
 
     def drop_front_while(self, is_old) -> int:
@@ -117,6 +139,9 @@ class AudioStreamServer:
         self._dropped_ms = 0
         self._drop_logged_at = 0.0      # 丢弃的警告最多 10 秒记一次（音箱没在拉时每 0.8 秒一条，刷屏）
         self._drop_unlogged_ms = 0
+        self._catchup_ms = 0            # 为了追回延迟扔掉的（累计）
+        self._catchup_unlogged_ms = 0
+        self._catchup_logged_at = 0.0
         self._app = web.Application()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -130,7 +155,11 @@ class AudioStreamServer:
         self._active = False
         self._abort = False
         self._session_id = int(time.time())
-        self._has_clients = False
+        self._clients = 0               # 正在拉流的连接数（音箱重连时新旧会短暂并存）
+        # 第几个连接：音箱重连时新的接手，旧的那个自己退出。原来旧连接收尾时设
+        # self._abort = True，把刚连上的新连接也一起掐断；新旧并存时两边还会轮流从队列拿，
+        # 一边一半，声音是碎的
+        self._conn_gen = 0
         self._client_lock = threading.Lock()
 
         self._setup_routes()
@@ -223,6 +252,8 @@ class AudioStreamServer:
                 return
             self._drop_before_ts = None      # 新的来了，之后照常
         dropped = self._audio_queue.put_pcm(data, ts)
+        if self._has_clients:
+            self._catch_up()
         if dropped:
             ms = dropped * 1000 // self._bytes_per_sec()
             self._dropped_ms += ms
@@ -232,6 +263,50 @@ class AudioStreamServer:
                 log.warning(f"音频流: 音箱拉流跟不上，丢弃约 {self._drop_unlogged_ms}ms"
                             f"（累计 {self._dropped_ms}ms）")
                 self._drop_logged_at, self._drop_unlogged_ms = now, 0
+
+    @property
+    def _has_clients(self) -> bool:
+        return self._clients > 0
+
+    @_has_clients.setter
+    def _has_clients(self, v: bool) -> None:   # 测试里直接设
+        self._clients = 1 if v else 0
+
+    def _catch_up(self) -> None:
+        """音箱连着、积压却超过 0.5 秒（它卡住了）：扔旧的，只留 0.2 秒"""
+        bps = self._bytes_per_sec()
+        if self._audio_queue.queued_bytes <= int(_CATCHUP_HIGH_SEC * bps):
+            return
+        n = self._audio_queue.trim_to(int(_CATCHUP_KEEP_SEC * bps))
+        if not n:
+            return
+        ms = n * 1000 // bps
+        self._catchup_ms += ms
+        self._catchup_unlogged_ms += ms
+        now = time.time()
+        if now - self._catchup_logged_at >= 10.0:
+            log.info(f"音频流: 音箱卡了一下，扔掉积压的 {self._catchup_unlogged_ms}ms 旧声音追回延迟"
+                     f"（累计 {self._catchup_ms}ms）")
+            self._catchup_logged_at, self._catchup_unlogged_ms = now, 0
+
+    def _limit_send_buffers(self, transport) -> None:
+        """关 Nagle、发送缓存定小：卡住时声音不藏在系统缓存里（那里扔不掉，只会变成延迟）"""
+        if transport is None:
+            return
+        try:
+            transport.set_write_buffer_limits(high=_WRITE_BUF_HIGH)
+        except Exception:
+            pass
+        sock = transport.get_extra_info('socket')
+        if sock is None:
+            return
+        import socket as _sock
+        for level, opt, val in ((_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1),
+                                (_sock.SOL_SOCKET, _sock.SO_SNDBUF, _SOCK_SNDBUF)):
+            try:
+                sock.setsockopt(level, opt, val)
+            except OSError:
+                pass
 
     # ============================================================
     # WAV 模式 — 直接输出 PCM，零编码延迟
@@ -280,16 +355,12 @@ class AudioStreamServer:
         )
         await response.prepare(request)
 
-        # 关闭 Nagle 算法，让小包立即发送而不等待合并
-        transport = request.transport
-        if transport is not None:
-            sock = transport.get_extra_info('socket')
-            if sock is not None:
-                import socket as _sock
-                sock.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
+        self._limit_send_buffers(request.transport)
 
         with self._client_lock:
-            self._has_clients = True
+            self._clients += 1
+            self._conn_gen += 1
+            gen = self._conn_gen
         self._abort = False  # 重置中断标志，允许续播
 
         log.info("AirPlay: 音箱开始拉取 WAV 音频流 (零编码延迟)")
@@ -299,30 +370,44 @@ class AudioStreamServer:
         data_ready = asyncio.Event()
         pending_data: list[bytes] = []
         data_lock = threading.Lock()
+        # 待发的交给事件循环取走了才拿下一批：音箱卡住、写不出去时，
+        # 声音留在会扔旧的队列里，不在这里越堆越多（原来这个列表没有上限）
+        taken = threading.Event()
+        taken.set()
+        batch_max = max(1, int(_BATCH_MAX_SEC * self._bytes_per_sec()))
         writer_done = False
+        gen_closed = [False]
 
         def _reader_thread():
             """专用线程：从队列批量读取 PCM 并通知事件循环"""
             nonlocal writer_done
             empty_streak = 0
+            ended = False
             try:
-                while self._active and not self._abort:
+                while (self._active and not self._abort and not ended
+                       and gen == self._conn_gen and not gen_closed[0]):
+                    if not taken.wait(0.1):
+                        continue
                     try:
                         chunk = self._audio_queue.get(timeout=0.02)
                         if chunk is None:
                             break
-                        # 本地批量收集，避免每个 chunk 都加锁
+                        # 本地批量收集，避免每个 chunk 都加锁；一批最多 0.1 秒
                         local_batch = [chunk]
-                        for _ in range(31):
+                        size = len(chunk)
+                        while size < batch_max:
                             try:
                                 extra = self._audio_queue.get_nowait()
-                                if extra is None:
-                                    break
-                                local_batch.append(extra)
                             except queue.Empty:
                                 break
+                            if extra is None:
+                                ended = True
+                                break
+                            local_batch.append(extra)
+                            size += len(extra)
                         with data_lock:
                             pending_data.extend(local_batch)
+                            taken.clear()
                         loop.call_soon_threadsafe(data_ready.set)
                         empty_streak = 0
                     except queue.Empty:
@@ -332,6 +417,7 @@ class AudioStreamServer:
                             silence = b'\x00' * (self._sample_rate * self._channels * self._sample_width // 50)
                             with data_lock:
                                 pending_data.append(silence)
+                                taken.clear()
                             loop.call_soon_threadsafe(data_ready.set)
                         continue
             except Exception as e:
@@ -349,10 +435,14 @@ class AudioStreamServer:
 
             while not writer_done:
                 await data_ready.wait()
+                if gen != self._conn_gen:
+                    log.info("AirPlay: 音箱重新连上了，旧的 WAV 连接退出")
+                    break
                 data_ready.clear()
                 with data_lock:
                     chunks = pending_data
                     pending_data = []
+                    taken.set()
                 if chunks:
                     # 批量写入：合并所有 chunk 一次性写出
                     await response.write(b"".join(chunks))
@@ -361,9 +451,11 @@ class AudioStreamServer:
         except Exception:
             pass
         finally:
-            self._abort = True  # 通知 reader 线程退出
+            writer_done = True   # 只让自己这个连接的 reader 退出，不碰全局的 _abort
+            gen_closed[0] = True
+            taken.set()
             with self._client_lock:
-                self._has_clients = False
+                self._clients = max(0, self._clients - 1)
 
         try:
             await response.write_eof()
@@ -392,16 +484,12 @@ class AudioStreamServer:
         )
         await response.prepare(request)
 
-        # 关闭 Nagle 算法
-        transport = request.transport
-        if transport is not None:
-            sock = transport.get_extra_info('socket')
-            if sock is not None:
-                import socket as _sock
-                sock.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
+        self._limit_send_buffers(request.transport)
 
         with self._client_lock:
-            self._has_clients = True
+            self._clients += 1
+            self._conn_gen += 1
+            gen = self._conn_gen
         self._abort = False  # 重置中断标志，允许续播
 
         log.info("AirPlay: 音箱开始拉取 MP3 音频流")
@@ -444,7 +532,7 @@ class AudioStreamServer:
         except FileNotFoundError:
             log.error("ffmpeg 未找到，无法转码音频流")
             with self._client_lock:
-                self._has_clients = False
+                self._clients = max(0, self._clients - 1)
             await response.write_eof()
             return response
 
@@ -506,9 +594,9 @@ class AudioStreamServer:
 
         # 从 ffmpeg stdout 读取并写给客户端
         try:
-            while self._active and not self._abort:
+            while self._active and not self._abort and gen == self._conn_gen:
                 audio_data = await asyncio.to_thread(proc.stdout.read, 8192)
-                if not audio_data or self._abort:
+                if not audio_data or self._abort or gen != self._conn_gen:
                     break
                 await response.write(audio_data)
         except (ConnectionResetError, BrokenPipeError):
@@ -527,7 +615,7 @@ class AudioStreamServer:
                     pass
 
         with self._client_lock:
-            self._has_clients = False
+            self._clients = max(0, self._clients - 1)
 
         try:
             await response.write_eof()
