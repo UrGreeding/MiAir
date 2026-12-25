@@ -628,3 +628,44 @@ def test_cookie_mode_relogin_skips_cached_service_token():
     with tempfile.TemporaryDirectory() as d:
         urls = asyncio.run(run(d))
     assert any("serviceLogin" in u for u in urls), "重新登录又用了本地缓存的旧凭证，没去换新的"
+
+
+def test_speaker_login_failed_relogin_skips_cache_and_waiters():
+    """放歌时小米回 Login failed（Cookie 模式 serviceToken 失效）：重登要去换新的，
+    不能读回本地缓存的旧凭证；两处同时失败时，排在后面的那个也不能直接用别人刚读回的旧缓存"""
+    import json as _json
+    from miair.auth import AuthManager
+    from miair.config import Config
+
+    async def run(d):
+        cfg = Config(conf_path=d, cookie="userId=1; passToken=x")
+        with open(cfg.mi_token_home, "w", encoding="utf-8") as f:
+            _json.dump({"userId": "1", "passToken": "x", "micoapi": ["s", "t"]}, f)
+        a = AuthManager(cfg)
+        urls = []
+
+        class Sess:
+            closed = False
+
+            def get(self, url, **kw):
+                urls.append(url)
+                raise RuntimeError("换凭证的请求")
+
+            async def close(self):
+                pass
+        a.session = Sess()
+        a.mina_service = object()
+        a._logged_in = True
+        a._last_login_from_cache = True        # 现在用的就是缓存里那份
+        await asyncio.gather(a.relogin_fresh(), a.relogin_fresh())
+        return urls
+    with tempfile.TemporaryDirectory() as d:
+        urls = asyncio.run(run(d))
+    assert any("serviceLogin" in u for u in urls), "重登又用了本地缓存的旧凭证"
+
+
+def test_speaker_commands_use_fresh_relogin():
+    """音箱各命令遇到 Login failed 都走 relogin_fresh（以前 6 处各自标未登录再 login，读回旧缓存）"""
+    src = open(os.path.join(os.path.dirname(__file__), "..", "miair", "speaker.py"), encoding="utf-8").read()
+    assert "self.auth._logged_in = False" not in src
+    assert src.count("relogin_fresh()") >= 6

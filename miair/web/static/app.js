@@ -1063,7 +1063,9 @@
     function showTip(el, msg, type, duration = 5000) {
         el.textContent = msg;
         el.className = `tip active tip-${type}`;
-        if (duration) setTimeout(() => el.classList.remove('active'), duration);
+        // 上一条的“过几秒收起”作废，不然会把这一条（可能要一直显示）提前收掉
+        if (el._tipTimer) { clearTimeout(el._tipTimer); el._tipTimer = null; }
+        if (duration) el._tipTimer = setTimeout(() => { el._tipTimer = null; el.classList.remove('active'); }, duration);
     }
 
     function showLoading(btn, loading, text) {

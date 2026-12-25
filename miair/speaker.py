@@ -78,8 +78,7 @@ class SpeakerController:
             if "Login failed" in str(e) or "登录验证失败" in str(e):
                 log.info("检测到登录失败，尝试重新登录...")
                 # 重置登录状态并重新登录
-                self.auth._logged_in = False
-                await self.auth.login()
+                await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试播放
                 try:
                     await self.auth.ensure_login()
@@ -114,8 +113,7 @@ class SpeakerController:
             if "Login failed" in str(e) or "登录验证失败" in str(e):
                 log.info("检测到登录失败，尝试重新登录...")
                 # 重置登录状态并重新登录
-                self.auth._logged_in = False
-                await self.auth.login()
+                await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试暂停
                 try:
                     await self.auth.ensure_login()
@@ -149,8 +147,7 @@ class SpeakerController:
             if "Login failed" in str(e) or "登录验证失败" in str(e):
                 log.info("检测到登录失败，尝试重新登录...")
                 # 重置登录状态并重新登录
-                self.auth._logged_in = False
-                await self.auth.login()
+                await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试停止
                 try:
                     await self.auth.ensure_login()
@@ -181,8 +178,7 @@ class SpeakerController:
             if "Login failed" in str(e) or "登录验证失败" in str(e):
                 log.info("检测到登录失败，尝试重新登录...")
                 # 重置登录状态并重新登录
-                self.auth._logged_in = False
-                await self.auth.login()
+                await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试设置音量
                 try:
                     await self.auth.ensure_login()
@@ -212,8 +208,7 @@ class SpeakerController:
             if "Login failed" in str(e) or "登录验证失败" in str(e):
                 log.info("检测到登录失败，尝试重新登录...")
                 # 重置登录状态并重新登录
-                self.auth._logged_in = False
-                await self.auth.login()
+                await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试获取音量
                 try:
                     await self.auth.ensure_login()
@@ -264,8 +259,7 @@ class SpeakerController:
             if "Login failed" in str(e) or "登录验证失败" in str(e):
                 log.info("检测到登录失败，尝试重新登录...")
                 # 重置登录状态并重新登录
-                self.auth._logged_in = False
-                await self.auth.login()
+                await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试获取状态
                 try:
                     await self.auth.ensure_login()

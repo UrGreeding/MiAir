@@ -75,6 +75,7 @@ class AuthManager:
         # 手机投着歌时每 5 秒查一次状态，以前每次都完整登录几次，账号密码模式容易被风控
         self._login_fail_n = 0
         self._skip_token_cache = False   # 下一次登录不用本地缓存的 serviceToken（它刚被小米判失效）
+        self._last_login_from_cache = False   # 最近一次登录用的是不是本地缓存的 serviceToken
         self._login_retry_at = 0.0
 
     async def login(self):
@@ -89,6 +90,26 @@ class AuthManager:
             try:
                 await self._do_login()
             finally:
+                self._login_count += 1
+                self._after_login_attempt()
+
+    async def relogin_fresh(self):
+        """小米说凭证失效（Login failed、401 之类）后重登：Cookie 模式不用本地缓存的
+        serviceToken（就是失效的那份），拿 passToken 去换新的。
+        排队期间别人已经登录过：那次换的是新凭证就不再登，读的是缓存就照样自己换"""
+        seen = self._login_count
+        async with self._login_lock:
+            if (self._login_count != seen and self._logged_in and self.mina_service is not None
+                    and not self._last_login_from_cache):
+                return
+            if self._in_login_backoff():
+                return
+            self._logged_in = False
+            self._skip_token_cache = True
+            try:
+                await self._do_login()
+            finally:
+                self._skip_token_cache = False
                 self._login_count += 1
                 self._after_login_attempt()
 
@@ -110,6 +131,7 @@ class AuthManager:
 
     async def _do_login(self):
         """真正的登录过程（调用方持有 _login_lock）"""
+        self._last_login_from_cache = False
         os.makedirs(self.config.conf_path, exist_ok=True)
 
         # 创建 aiohttp session（必须设置超时，否则 miservice HTTP 调用可能无限挂起导致卡死）
@@ -151,6 +173,7 @@ class AuthManager:
             ):
                 self.account.token = cached
                 self._logged_in = True
+                self._last_login_from_cache = True
                 log.info("使用本地缓存的 micoapi serviceToken 登录成功")
             else:
                 # 2. 使用 passToken 通过米家 SDK 接口换取真正的长期有效 serviceToken
@@ -314,9 +337,7 @@ class AuthManager:
             # 账号密码模式重新登录；都有失败退避，不会一直打小米云）。
             # 以前先 close() 把共享的 session 关了，别的协程正在用的请求跟着失败；
             # 现在只标记未登录、在原 session 上重新登录（login 有锁，不会和别人撞）
-            self._logged_in = False
-            self._skip_token_cache = True
-            await self.login()
+            await self.relogin_fresh()
             if not self._logged_in:
                 return fail("重新登录失败")
             try:

@@ -1430,3 +1430,29 @@ def test_seek_memory_tight_drops_own_old_seek_not_other_speakers():
     ua2, b_alive, a_old_gone = asyncio.run(run())
     assert ua2 and a_old_gone
     assert b_alive, "A 快进挤掉了 B 正在放的快进结果"
+
+
+def test_seek_that_cannot_fit_keeps_playing_seek_buffer():
+    """内存紧、这次快进放不下（或 ffmpeg 失败）：这台音箱正在放的上次快进结果不能先被删
+    （以前先删它腾地方，结果还是放不下，音箱手里的地址失效，这首歌断掉）"""
+    async def run():
+        srv, r, a = _seek_two_udn_srv()
+        srv._max_buffer_memory = 1000 + 300 + 50
+        sizes = [300, 1200]
+
+        async def fake_ffmpeg(data, secs, ct):
+            return b"\x01" * sizes.pop(0)
+        srv._ffmpeg_seek = fake_ffmpeg
+        u1 = await srv.create_seek_url(a, 80.0, 100.0, UDN)          # 正在放这份
+        bid1 = _seek_bid(srv, u1)
+        u_big = await srv.create_seek_url(a, 10.0, 100.0, UDN)       # 估 900，放不下
+        alive1 = bid1 in srv._media_buffers
+        u_big2 = await srv.create_seek_url(a, 70.0, 100.0, UDN)      # 估得下，ffmpeg 出来 1200 放不下
+        alive2 = bid1 in srv._media_buffers
+        r.close()
+        await srv.stop()
+        return u1, u_big, alive1, u_big2, alive2
+    u1, u_big, alive1, u_big2, alive2 = asyncio.run(run())
+    assert u1 and u_big is None and u_big2 is None
+    assert alive1, "估算放不下时把正在放的快进结果删了"
+    assert alive2, "ffmpeg 结果放不下时把正在放的快进结果删了"

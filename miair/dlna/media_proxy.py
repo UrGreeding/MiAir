@@ -200,8 +200,10 @@ class MediaProxyMixin:
         estimate = len(src)
         if duration > 0:
             estimate = int(len(src) * (1 - seek_seconds / duration))
-        # 内存紧时先清这台音箱这首歌上次的快进结果（本来就要换掉），别先挤掉别的音箱正在放的
-        if not self._buffer_memory_ok(estimate, first=self._own_seek_buffers(original_url, udn)):
+        # 这台音箱这首歌上次的快进结果新的放好后会换掉，算作能腾出来的，但这时不删：
+        # 这次放不下或 ffmpeg 失败的话音箱还在放它（删了它的地址就失效，这首歌断掉）
+        own_size = self._buffers_size(self._own_seek_buffers(original_url, udn))
+        if not self._buffer_memory_ok(max(0, estimate - own_size)):
             log.warning(f"Seek: 内存不够放快进结果（约 {estimate} 字节），不快进")
             return None
 
@@ -234,10 +236,10 @@ class MediaProxyMixin:
         seek_buf.download_complete = True
         seek_buf._complete_event.set()
 
-        own = self._own_seek_buffers(original_url, udn)
-        self._cleanup_old_buffers(own)
-        self._cleanup_by_memory(len(seeked_data), own)
-        if self._total_buffer_memory() + len(seeked_data) > self._max_buffer_memory:
+        # 先清别的（不在用的），确认换掉自己上次的之后放得下，再放新的、删旧的
+        own_size = self._buffers_size(self._own_seek_buffers(original_url, udn))
+        self._cleanup_by_memory(max(0, len(seeked_data) - own_size))
+        if self._total_buffer_memory() - own_size + len(seeked_data) > self._max_buffer_memory:
             log.warning(f"Seek: 内存不够放快进结果（{len(seeked_data)} 字节），不快进")
             return None
         seek_bid = secrets.token_urlsafe(16)
@@ -248,6 +250,7 @@ class MediaProxyMixin:
         self._proxy_tokens[token] = (seek_bid, 0, udn)
         # 新的放好了，这台音箱这首歌以前的快进结果不要了（别的音箱放同一首的不动）
         self._drop_seek_buffers(original_url, udn, keep=seek_bid)
+        self._cleanup_old_buffers()          # 个数上限
         url = f"http://{self.hostname}:{self.dlna_port}/media/{token}"
         log.info(
             f"Seek 音频就绪: {len(seeked_data)} bytes "
@@ -320,6 +323,9 @@ class MediaProxyMixin:
         for bid in self._own_seek_buffers(original_url, udn):
             if bid != keep:
                 self._remove_buffer(bid)
+
+    def _buffers_size(self, ids) -> int:
+        return sum(len(self._media_buffers[b].data) for b in ids if b in self._media_buffers)
 
     def _own_seek_buffers(self, original_url: str, udn: str) -> set[str]:
         """这台音箱（udn）这首歌快进生成的缓冲（别的音箱也在用的不算）"""

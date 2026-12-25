@@ -115,6 +115,18 @@ handler = async (url, opt) => {
   console.log(JSON.stringify({ dirtySaved, dirtyAfterChange: vm.runInContext('selectionDirty()', ctx) }));
 })();
 """,
+    # 上一条提示的“5 秒后收起”定时器，不能把后来那条一直要显示的提示收掉
+    "tip_timer": r"""
+const pending = []; let nextId = 1;
+ctx.setTimeout = (f, ms) => { const id = nextId++; pending.push({ id, f }); return id; };
+ctx.clearTimeout = (id) => { const i = pending.findIndex(p => p.id === id); if (i >= 0) pending.splice(i, 1); };
+const tip = el('tip-x'); let removed = 0;
+tip.classList = { add(){}, remove(){ removed++; }, toggle(){}, contains(){ return false; } };
+vm.runInContext("showTip(document.getElementById('tip-x'), '没有变更', 'info', 5000)", ctx);
+vm.runInContext("showTip(document.getElementById('tip-x'), '正在后台重启服务…', 'info', 0)", ctx);
+for (const p of pending.splice(0)) p.f();      // 5 秒到了
+console.log(JSON.stringify({ removed, text: tip.textContent }));
+""",
 }
 
 
@@ -179,3 +191,10 @@ def test_selection_baseline_kept_when_refresh_fails():
         return print("（没有 node，跳过）")
     assert r["dirtySaved"] is False
     assert r["dirtyAfterChange"] is True, "保存后读回失败，之后再改也不算改动"
+
+
+def test_old_tip_timer_does_not_hide_new_tip():
+    r = _run("tip_timer")
+    if r is None:
+        return print("（没有 node，跳过）")
+    assert r["removed"] == 0, "上一条提示的定时器把“正在后台重启服务…”提前收掉了"
