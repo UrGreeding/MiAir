@@ -946,7 +946,6 @@
         document.getElementById('account-state').hidden = form;
         document.getElementById('account-form').hidden = !form;
         document.getElementById('btn-login').hidden = !form;
-        document.getElementById('btn-account-close').textContent = form ? '取消' : '关闭';
         document.getElementById('account-modal-desc').textContent = form
             ? (logged ? '换成别的账号：扫码或手动填 Cookie' : '用米家 App 扫码登录，或手动填 Cookie')
             : '音箱就是从这个账号里找的';
@@ -962,19 +961,6 @@
         document.getElementById('input-userId').value = '';
         document.getElementById('input-passToken').value = '';
         setAccountView(true);
-    }
-    function accountCancel() {
-        // 换账号时点取消：回到「已登录」，不关窗口
-        if (_accountSwitching && _account.loggedIn) {
-            _accountSwitching = false;
-            _qrSid = null;    // 停掉二维码轮询，二维码框回到「扫码登录」按钮
-            document.getElementById('qr-box').innerHTML =
-                '<button class="btn btn-primary" id="btn-qr-start" onclick="startQrLogin()">扫码登录</button>';
-            document.getElementById('qr-status').textContent = '打开米家 App，扫一扫二维码，在手机上确认即可';
-            setAccountView(false);
-            return;
-        }
-        closeAccountModal();
     }
     function openAccountModal() {
         _accountSwitching = false;
@@ -1002,7 +988,6 @@
         document.getElementById('web-login-form').hidden = !form;
         document.getElementById('fg-web-current').hidden = !en;
         document.getElementById('btn-web-login-save').hidden = !form;
-        document.getElementById('btn-web-login-close').textContent = form ? '取消' : '关闭';
         document.getElementById('web-login-user').textContent = _webLogin.user;
         document.getElementById('web-login-modal-desc').textContent = !form ? '打开这个网页要用的账号'
             : en ? '改完以后，别的手机、电脑要用新密码重新登录'
@@ -1018,13 +1003,50 @@
         document.getElementById('modal-web-login').classList.add('active');
     }
     function showWebLoginForm() { setWebLoginView(true); }
-    function webLoginCancel() {
-        if (_webLoginForm && _webLogin.enabled) { setWebLoginView(false); return; }   // 改到一半取消，回到状态
-        closeWebLoginModal();
-    }
     function closeWebLoginModal() {
         document.getElementById('modal-web-login').classList.remove('active');
     }
+
+    // ---------- 弹窗统一关闭：右上角 ×、点外面黑底、按 Esc ----------
+    // 填了东西还没保存，先问一句，免得点歪了白填
+    const _MODAL_CLOSE = {
+        'modal-account': () => closeAccountModal(),
+        'modal-web-login': () => closeWebLoginModal(),
+        'modal-update': () => closeUpdateModal(),
+    };
+    function _modalDirty(id) {
+        const val = k => (document.getElementById(k) || {}).value || '';
+        if (id === 'modal-account') {
+            return !document.getElementById('account-form').hidden && !!(val('input-userId') || val('input-passToken'));
+        }
+        if (id === 'modal-web-login') {
+            return _webLoginForm && !!(val('input-web-current') || val('input-web-new') || val('input-web-new2')
+                || val('input-web-user') !== (_webLogin.user || 'admin'));
+        }
+        return false;
+    }
+    function requestCloseModal(id) {
+        const x = document.querySelector('#' + id + ' .modal-close');
+        if (x && x.disabled) return;                     // 正在更新之类，不许关
+        if (_modalDirty(id) && !confirm('放弃修改？')) return;
+        _MODAL_CLOSE[id]();
+    }
+    document.querySelectorAll('.modal-overlay').forEach(ov => {
+        let downOnOverlay = false;                       // 在框里按下、拖到外面松开（选字）不算
+        ov.addEventListener('pointerdown', e => { downOnOverlay = e.target === ov; });
+        ov.addEventListener('click', e => {
+            if (e.target === ov && downOnOverlay) requestCloseModal(ov.id);
+            downOnOverlay = false;
+        });
+    });
+    document.addEventListener('keydown', e => {
+        if (e.key !== 'Escape') return;
+        const open = [...document.querySelectorAll('.modal-overlay.active')].pop();
+        if (open) requestCloseModal(open.id);
+    });
+    // 禁止缩放：iPhone Safari 不理 user-scalable=no，双指捏合要自己拦
+    ['gesturestart', 'gesturechange'].forEach(t => document.addEventListener(t, e => e.preventDefault()));
+    document.addEventListener('touchmove', e => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
     async function saveWebLogin() {
         const tip = document.getElementById('tip-web-login');
         const btn = document.getElementById('btn-web-login-save');

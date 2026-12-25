@@ -59,7 +59,7 @@ def _cross_site(request: web.Request) -> bool:
 
 LOGIN_HTML = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>MiAir 登录</title>
 <link rel="icon" type="image/png" href="/static/weblogo.png">
 <link rel="apple-touch-icon" href="/static/weblogo.png">

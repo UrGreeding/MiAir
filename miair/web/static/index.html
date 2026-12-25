@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
     <title>MiAir</title>
     <meta name="color-scheme" content="light dark">
     <link rel="icon" type="image/png" href="/static/weblogo.png">
@@ -191,8 +191,14 @@
     <div class="modal-overlay" id="modal-account">
         <div class="modal">
             <div class="modal-header">
-                <div class="modal-title">小米账号</div>
-                <div class="modal-desc" id="account-modal-desc">用米家 App 扫码登录，或手动填 Cookie</div>
+                <div class="modal-head-text">
+                    <div class="modal-title">小米账号</div>
+                    <div class="modal-desc" id="account-modal-desc">用米家 App 扫码登录，或手动填 Cookie</div>
+                </div>
+                <button type="button" class="modal-close" id="btn-account-close" aria-label="关闭" onclick="requestCloseModal('modal-account')">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                        stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>
+                </button>
             </div>
 
             <!-- 已登录时先显示这个；点「换个账号」才出现下面的登录方式 -->
@@ -240,7 +246,6 @@
             <div class="tip" id="tip-account"></div>
 
             <div class="modal-footer">
-                <button class="btn btn-secondary" id="btn-account-close" onclick="accountCancel()">取消</button>
                 <button class="btn btn-primary" id="btn-login" onclick="loginXiaomi()">
                     登录
                 </button>
@@ -252,8 +257,14 @@
     <div class="modal-overlay" id="modal-web-login">
         <div class="modal">
             <div class="modal-header">
-                <div class="modal-title">网页登录</div>
-                <div class="modal-desc" id="web-login-modal-desc">打开这个网页要用的账号</div>
+                <div class="modal-head-text">
+                    <div class="modal-title">网页登录</div>
+                    <div class="modal-desc" id="web-login-modal-desc">打开这个网页要用的账号</div>
+                </div>
+                <button type="button" class="modal-close" id="btn-web-login-close" aria-label="关闭" onclick="requestCloseModal('modal-web-login')">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                        stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>
+                </button>
             </div>
             <div id="web-login-state">
                 <div class="group web-login-group">
@@ -288,7 +299,6 @@
             </div>
             <div class="tip" id="tip-web-login"></div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" id="btn-web-login-close" onclick="webLoginCancel()">关闭</button>
                 <button class="btn btn-primary" id="btn-web-login-save" onclick="saveWebLogin()">保存</button>
             </div>
         </div>
@@ -298,8 +308,14 @@
     <div class="modal-overlay update-modal" id="modal-update">
         <div class="modal">
             <div class="modal-header">
-                <div class="modal-title" id="update-modal-title">发现新版本</div>
-                <div class="modal-desc" id="update-modal-desc"></div>
+                <div class="modal-head-text">
+                    <div class="modal-title" id="update-modal-title">发现新版本</div>
+                    <div class="modal-desc" id="update-modal-desc"></div>
+                </div>
+                <button type="button" class="modal-close" id="btn-update-cancel" aria-label="关闭" onclick="requestCloseModal('modal-update')">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                        stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>
+                </button>
             </div>
 
             <div class="update-version-row">
@@ -329,7 +345,6 @@
             <div id="update-error" style="display:none;"></div>
 
             <div class="modal-footer">
-                <button class="btn btn-secondary" id="btn-update-cancel" onclick="closeUpdateModal()">稍后更新</button>
                 <button class="btn btn-primary" id="btn-update-confirm" onclick="executeUpdate()">
                     一键更新
                 </button>
