@@ -33,6 +33,16 @@ def parse_cookie_string(cookie_str: str) -> dict:
     return result
 
 
+class DeviceListError(Exception):
+    """取设备列表出错（不是列表为空）"""
+
+
+def _is_network_error(e: BaseException) -> bool:
+    """连不上、超时、断开这类网络问题"""
+    return isinstance(e, (aiohttp.ClientConnectionError, aiohttp.ServerTimeoutError,
+                          asyncio.TimeoutError, ConnectionError, OSError))
+
+
 class AuthManager:
     """管理小米账号认证和设备服务"""
 
@@ -43,9 +53,25 @@ class AuthManager:
         self.mina_service: MiNAService | None = None
         self.miio_service: MiIOService | None = None
         self._logged_in = False
+        # 登录一次只让一个协程做：以前几个协程（放歌、查状态、取设备列表）同时发现掉线，
+        # 各自登录，互相覆盖 account / session
+        self._login_lock = asyncio.Lock()
+        self._login_count = 0          # 每登录完一次加一，用来判断排队期间别人是不是刚登录过
 
     async def login(self):
-        """登录小米账号并初始化服务"""
+        """登录小米账号并初始化服务（加锁；排队期间别人刚登录成功就不再重复登录）"""
+        seen = self._login_count
+        async with self._login_lock:
+            if self._login_count != seen and self._logged_in and self.mina_service is not None:
+                log.debug("等登录锁期间已有别的协程登录成功，跳过")
+                return
+            try:
+                await self._do_login()
+            finally:
+                self._login_count += 1
+
+    async def _do_login(self):
+        """真正的登录过程（调用方持有 _login_lock）"""
         os.makedirs(self.config.conf_path, exist_ok=True)
 
         # 创建 aiohttp session（必须设置超时，否则 miservice HTTP 调用可能无限挂起导致卡死）
@@ -196,9 +222,18 @@ class AuthManager:
         self.miio_service = MiIOService(self.account)
 
     async def ensure_login(self):
-        """确保已登录，未登录则尝试登录"""
-        if self.mina_service is None or not self._logged_in:
-            await self.login()
+        """确保已登录，未登录则尝试登录（拿到锁后再看一次，别人刚登录好就不再登录）"""
+        if self.mina_service is not None and self._logged_in:
+            return
+        seen = self._login_count
+        async with self._login_lock:
+            # 排队期间别人已经登录过（不管成没成功）就不再重复：失败时也不让几个协程轮流各失败一次
+            if (self.mina_service is not None and self._logged_in) or self._login_count != seen:
+                return
+            try:
+                await self._do_login()
+            finally:
+                self._login_count += 1
 
     @staticmethod
     def _extract_error_code(err_msg: str) -> str:
@@ -206,12 +241,20 @@ class AuthManager:
         m = re.search(r'\b(\d{4,6})\b', err_msg)
         return m.group(1) if m else ""
 
-    async def get_device_list(self) -> list[dict]:
-        """获取账号下所有设备列表"""
+    async def get_device_list(self, raise_errors: bool = False) -> list[dict]:
+        """获取账号下所有设备列表。
+
+        出错时默认返回 []；raise_errors=True 时抛 DeviceListError，
+        让调用方分得清“列表真的是空的”和“请求出错了”（定期检查靠这个决定要不要重启）。"""
+        def fail(msg):
+            if raise_errors:
+                raise DeviceListError(msg)
+            return []
+
         await self.ensure_login()
         if not self._logged_in:
             log.warning("未成功登录，无法获取设备列表")
-            return []
+            return fail("未登录")
         try:
             if self.account:
                 self.account.now_ua = APP_UA
@@ -219,19 +262,25 @@ class AuthManager:
             return devices or []
         except Exception as e:
             log.warning(f"获取设备列表失败: {e}")
+            if _is_network_error(e):
+                # 网络抖动：重新登录也没用，更不能关掉连接（放歌、查状态的请求也在用它）
+                return fail(f"网络出错: {e}")
             if self.config.cookie:
                 log.error(f"Cookie 可能已过期或失效: {e}")
-                return []
-            await self.close()
+                return fail(str(e))
+            # 账号密码模式：可能是凭证过期，重新登录一次再试。
+            # 以前先 close() 把共享的 session 关了，别的协程正在用的请求跟着失败；
+            # 现在只标记未登录、在原 session 上重新登录（login 有锁，不会和别人撞）
+            self._logged_in = False
             await self.login()
             if not self._logged_in:
-                return []
+                return fail("重新登录失败")
             try:
                 devices = await self.mina_service.device_list()
                 return devices or []
             except Exception as e2:
                 log.error(f"重新登录后仍然失败: {e2}")
-                return []
+                return fail(str(e2))
 
     async def update_speakers_info(self):
         """从云端获取设备信息，更新 speakers 配置"""

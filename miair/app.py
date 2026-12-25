@@ -62,10 +62,15 @@ class MiAir:
             log.warning(f"获取设备列表失败: {e}")
             return []
 
+    # 取设备列表连续出错几次才重启（网络抖一下不重启）
+    _DEVICE_CHECK_MAX_ERRORS = 3
+
     async def _periodic_device_check(self):
-        """每分钟自主检查设备列表，如果为空且启动超过5分钟，则触发重启"""
+        """每分钟自主检查设备列表：启动超过 5 分钟后，列表真的空了就重启；
+        请求出错（网络抖动、超时）要连续 3 次才重启。以前出错也返回 []，一抖就重启"""
         import time
         start_time = time.time()
+        errors = 0
         while True:
             await asyncio.sleep(60)
             
@@ -81,17 +86,25 @@ class MiAir:
             if uptime < 300:
                 continue
 
+            reason = ""
             try:
-                devices = await self.get_all_devices()
+                devices = await self.auth.get_device_list(raise_errors=True)
+                errors = 0
                 if not devices:
-                    log.error("定期检查发现设备列表突然为空，判定为故障，触发自动重启以恢复服务...")
-                    from miair.web.api import _restart_process
-                    try:
-                        asyncio.get_running_loop().call_soon(_restart_process)
-                    except RuntimeError:
-                        _restart_process()
-            except Exception as e:
-                log.warning(f"定期检查设备列表异常: {e}")
+                    reason = "定期检查发现设备列表突然为空，判定为故障，触发自动重启以恢复服务..."
+            except Exception as e:      # DeviceListError（请求出错）或别的意外
+                errors += 1
+                log.warning(f"定期检查设备列表出错（连续第 {errors} 次）: {e}")
+                if errors >= self._DEVICE_CHECK_MAX_ERRORS:
+                    reason = f"定期检查设备列表连续 {errors} 次出错，触发自动重启以恢复服务..."
+            if reason:
+                log.error(reason)
+                errors = 0
+                from miair.web.api import _restart_process
+                try:
+                    asyncio.get_running_loop().call_soon(_restart_process)
+                except RuntimeError:
+                    _restart_process()
 
     async def start(self):
         """启动所有服务"""

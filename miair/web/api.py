@@ -13,7 +13,7 @@ from aiohttp import web
 
 import asyncio
 
-from miair.config import Config, clamp_airplay2_offset
+from miair.config import Config, clamp_airplay2_offset, parse_int, parse_port
 from miair.web.login import WebLogin
 from miair.const import VERSION
 
@@ -298,6 +298,22 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
     async def handle_save_setting(request):
         """保存设置 (账号、密码、cookie、选中的设备)"""
         data = await request.json()
+        if not isinstance(data, dict):
+            return web.json_response({"ok": False, "error": "设置格式不对"}, status=400)
+
+        # 数字项先全部校验，有一个不合法就整个不存（以前空端口会存成 null，重启后 DLNA 永久坏掉）
+        nums = {}
+        for key, label, lo, hi in (("dlna_port", "DLNA 端口", 1, 65535),
+                                   ("web_port", "网页端口", 1, 65535),
+                                   ("resume_delay_seconds", "续播等待秒数", None, None),
+                                   ("default_volume", "开始播放时的音量", None, None)):
+            if key not in data:
+                continue
+            v = parse_port(data[key]) if lo else parse_int(data[key], -10**9, 10**9)
+            if v is None:
+                rng = f"{lo}-{hi} 的整数" if lo else "整数"
+                return web.json_response({"ok": False, "error": f"{label}要填 {rng}"}, status=400)
+            nums[key] = v
 
         # 更新账号信息
         if "account" in data:
@@ -317,18 +333,18 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             config.auto_play_on_set_uri = data["auto_play_on_set_uri"]
 
         # 更新端口配置
-        if "dlna_port" in data:
-            config.dlna_port = data["dlna_port"]
-        if "web_port" in data:
-            config.web_port = data["web_port"]
+        if "dlna_port" in nums:
+            config.dlna_port = nums["dlna_port"]
+        if "web_port" in nums:
+            config.web_port = nums["web_port"]
 
         # 更新实验性功能配置
         if "auto_resume_on_interrupt" in data:
             config.auto_resume_on_interrupt = data["auto_resume_on_interrupt"]
-        if "resume_delay_seconds" in data:
-            config.resume_delay_seconds = max(1, min(15, int(data["resume_delay_seconds"])))
-        if "default_volume" in data:
-            config.default_volume = max(1, min(100, int(data["default_volume"])))
+        if "resume_delay_seconds" in nums:
+            config.resume_delay_seconds = max(1, min(15, nums["resume_delay_seconds"]))
+        if "default_volume" in nums:
+            config.default_volume = max(1, min(100, nums["default_volume"]))
         if "follow_device_volume" in data:
             config.follow_device_volume = data["follow_device_volume"]
         if "auto_restart" in data:
