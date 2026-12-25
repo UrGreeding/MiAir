@@ -74,6 +74,7 @@ class AuthManager:
         # 登录失败后退避：1、2、4… 分钟内不再向小米云登录（最长 10 分钟），成功清零。
         # 手机投着歌时每 5 秒查一次状态，以前每次都完整登录几次，账号密码模式容易被风控
         self._login_fail_n = 0
+        self._skip_token_cache = False   # 下一次登录不用本地缓存的 serviceToken（它刚被小米判失效）
         self._login_retry_at = 0.0
 
     async def login(self):
@@ -139,8 +140,11 @@ class AuthManager:
 
             # 1. 优先检查本地缓存是否已有针对该 uid/ptk 的有效 serviceToken
             cached = self.account.token_store.load_token() if self.account.token_store else None
+            # 小米那边说凭证失效后的重登：本地缓存的就是那个失效的，这次不用它，直接拿 passToken 去换
+            skip_cache, self._skip_token_cache = self._skip_token_cache, False
             if (
-                cached
+                not skip_cache
+                and cached
                 and str(cached.get("userId")) == str(uid)
                 and cached.get("passToken") == ptk
                 and "micoapi" in cached
@@ -311,6 +315,7 @@ class AuthManager:
             # 以前先 close() 把共享的 session 关了，别的协程正在用的请求跟着失败；
             # 现在只标记未登录、在原 session 上重新登录（login 有锁，不会和别人撞）
             self._logged_in = False
+            self._skip_token_cache = True
             await self.login()
             if not self._logged_in:
                 return fail("重新登录失败")

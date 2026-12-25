@@ -214,3 +214,37 @@ def test_stop_retried_and_stream_closed_after_speaker_stopped():
     asyncio.run(run())
     assert ctrl.stops == 2, f"叫停失败后没有再叫一次（叫了 {ctrl.stops} 次）"
     assert srv.notified == [2], f"关流通知不对: {srv.notified}"
+
+
+def test_play_grace_starts_after_successful_push():
+    """推送失败重试了几次（每次小米云 1~4 秒）才成功：10 秒宽限期要从成功那一刻算。
+    以前从第一次推送开始算，重试完宽限期已过，音箱还在连流就被当成“被打断”，又重推一次"""
+    import time as _t
+    real = _t.time
+    clock = [0.0]
+
+    class Ctrl(FakeController):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        async def play_url(self, url):
+            self.calls += 1
+            clock[0] += 6.0                 # 每次推送花 6 秒
+            return self.calls >= 3
+
+    async def run():
+        ctrl = Ctrl()
+        s = _speaker(ctrl)
+        s._start_poll = lambda: None
+        old_wait = sa.PLAY_RETRY_WAIT
+        sa.PLAY_RETRY_WAIT = 0
+        _t.time = lambda: real() + clock[0]
+        try:
+            await s._play_locked("http://127.0.0.1/x.wav", None)
+            return s._play_grace_until - _t.time()
+        finally:
+            _t.time = real
+            sa.PLAY_RETRY_WAIT = old_wait
+    left = asyncio.run(run())
+    assert left > 9, f"推送成功后只剩 {left:.1f}s 宽限期"

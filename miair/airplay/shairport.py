@@ -77,6 +77,7 @@ SILENT_PEAK = 64
 RESTART_BACKOFF_SEC = 2.0       # shairport 意外退出后等多久重启，连续出事按次数加倍（最多 30 秒）
 RESTART_RESET_SEC = 60.0        # 重启后正常跑满这么久，次数清零
 MDNS_FIRST_CHECK_SEC = 10.0
+NQPTP_CHECK_SEC = 60.0          # 多久看一次 nqptp 还在不在（没了就拉起来）
 MDNS_RETRY_SEC = 10.0
 MDNS_CHECK_EVERY_SEC = 300.0
 MDNS_QUERY_TIMEOUT_MS = 3000
@@ -358,7 +359,8 @@ class ShairportAirPlayServer:
             self._threads = [x for x in self._threads if x.is_alive()]
             self._threads.append(t)
 
-        if not nqptp_running():
+        self._nqptp_expected = nqptp_running()     # 起来时在跑，之后没了才去拉（看守线程）
+        if not self._nqptp_expected:
             log.warning("AirPlay 2: 没找到 nqptp 进程，iPhone 的 AirPlay 2 会连不上；只剩 AirPlay 1 能用")
         log.info(f"AirPlay 2 服务已启动 (shairport-sync): {self.device_name}")
         log.info(f"  端口: {self.rtsp_port}，提前量: {self.latency_offset:+.2f}s")
@@ -443,9 +445,38 @@ class ShairportAirPlayServer:
                 if self._restart_count and time.time() - self._spawned_at > RESTART_RESET_SEC:
                     self._restart_count = 0
                 self._idle_check(time.time())
+                self._nqptp_check(time.time())
             except Exception as e:
                 # 出错（比如写配置失败）不能让看守线程死掉，不然之后再也不自动重启
                 log.error(f"AirPlay 2: 看守线程出错（接着看）: {e!r}")
+
+    def _nqptp_check(self, now: float):
+        """nqptp 中途退出（内存紧被杀、崩了）就拉起来。以前只在容器入口起一次，
+        没了之后手机能搜到、但 AirPlay 2 连不上，要等容器重启"""
+        if not getattr(self, "_nqptp_expected", False) or now < getattr(self, "_nqptp_next_check", 0.0):
+            return
+        self._nqptp_next_check = now + NQPTP_CHECK_SEC
+        old = getattr(self, "_nqptp_proc", None)
+        if old is not None:
+            old.poll()                     # 上次自己拉起的退出了就收掉，不留僵尸
+        if nqptp_running():
+            return
+        exe = shutil.which("nqptp")
+        if not exe:
+            return
+        log.warning("AirPlay 2: nqptp 不在了（对时用，没有它 iPhone 连不上），重新拉起")
+        try:
+            logf = open("/tmp/nqptp.log", "ab")
+        except OSError:
+            logf = subprocess.DEVNULL
+        try:
+            self._nqptp_proc = subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=logf,
+                                                stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            log.error(f"AirPlay 2: nqptp 拉不起来: {e!r}")
+        finally:
+            if logf is not subprocess.DEVNULL:
+                logf.close()
 
     # ---- 手机搜不到时自动恢复广播 ----
 

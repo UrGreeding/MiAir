@@ -435,6 +435,68 @@ def test_backlog_before_connect_is_cut():
 
 
 
+async def _gap_run(burst_spread: float):
+    """断档 1.1 秒后补来半秒（burst_spread 秒内陆续到），量音箱收到的总量比真实时间多多少、最长空了多久"""
+    srv = asm.AudioStreamServer("127.0.0.1", 0)
+    await srv.start()
+    srv.start_streaming()
+    stop = threading.Event()
+
+    def produce():
+        t0, i = time.monotonic(), 0
+        gap_at, gap_len, burst = 1.5, 1.1, 0.5
+        while not stop.is_set():
+            if time.monotonic() - t0 >= gap_at:
+                time.sleep(gap_len)                       # 断档
+                n = int(burst / CHUNK_SEC)
+                for _ in range(n):                        # 补来半秒
+                    srv.write_pcm(_chunk(i)); i += 1
+                    if burst_spread:
+                        time.sleep(burst_spread / n)
+                base = time.monotonic(); n0 = i
+                while not stop.is_set():                  # 之后照实时
+                    srv.write_pcm(_chunk(i)); i += 1
+                    d = base + (i - n0) * CHUNK_SEC - time.monotonic()
+                    if d > 0:
+                        time.sleep(d)
+                return
+            srv.write_pcm(_chunk(i)); i += 1
+            d = t0 + i * CHUNK_SEC - time.monotonic()
+            if d > 0:
+                time.sleep(d)
+    th = threading.Thread(target=produce, daemon=True)
+    r, w = await _open_speaker(srv.port)
+    d = _Dechunk(r)
+    try:
+        await d.read(44)
+        th.start()
+        t_start = time.monotonic()
+        got, last_t, max_gap = 0, time.monotonic(), 0.0
+        while time.monotonic() - t_start < 5.0:
+            blk = await asyncio.wait_for(d.read(1024), 5)
+            now = time.monotonic()
+            max_gap = max(max_gap, now - last_t)
+            last_t = now
+            got += len(blk)
+        elapsed = time.monotonic() - t_start
+        return max_gap, got / BPS - elapsed
+    finally:
+        stop.set()
+        w.close()
+        srv.stop_streaming()
+        await srv.stop()
+
+
+def test_gap_debt_taken_back_when_burst_trickles_in():
+    """声音回来时补来的那截不是一下子全到，而是零点几秒内陆续到（音箱一边收一边拉走，
+    miair 队列里从来攒不到 0.1 秒）：以前只在第一块回来时看一眼队列，一点没扣回，
+    音箱里多出补的那截静音，每暂停/快进一次晚一截"""
+    max_gap, extra = asyncio.run(_gap_run(burst_spread=0.15))
+    assert max_gap < 0.45, f"断档时音箱有 {max_gap:.2f}s 没收到任何东西"
+    assert extra < 0.25, f"收到的比真实时间多了 {extra:+.2f}s（补的静音没扣回来，会越拖越晚）"
+    assert extra > -0.45, f"扣多了 {extra:+.2f}s（音箱会断粮）"
+
+
 def test_source_gap_keeps_speaker_fed():
     """暂停/快进时 shairport 有一秒多什么都不出，然后一下子补来半秒（.10 2026-12-25 01:35:53 实测：
     音箱那 2 秒只拉到 0.9 秒的量）。音箱没东西可放就会停下重新缓冲，从此一直晚一秒多，

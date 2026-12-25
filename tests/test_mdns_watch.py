@@ -87,3 +87,36 @@ def test_no_respawn_while_playing():
     srv._playing = True
     assert _fast(srv._mdns_check_once) is True
     assert "respawn" not in actions and "avahi" not in actions, actions
+
+
+def test_nqptp_restarted_when_it_dies():
+    """nqptp（AirPlay 2 对时）中途退出（内存紧被杀、崩了）：以前没人管，手机能搜到但连不上，
+    要等容器重启。应该：看守线程发现没了就拉起来；刚拉过的一分钟内不重复拉"""
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    srv._running = True
+    srv._nqptp_expected = True             # 启动时 nqptp 在跑
+    started = []
+
+    class P:
+        def __init__(self, args, **kw):
+            started.append(args)
+
+        def poll(self):
+            return None
+    old = (sp.nqptp_running, sp.shutil.which, sp.subprocess.Popen)
+    sp.nqptp_running = lambda *a: False
+    sp.shutil.which = lambda name: "/usr/local/bin/" + name
+    sp.subprocess.Popen = P
+    try:
+        srv._nqptp_check(1000.0)
+        srv._nqptp_check(1010.0)          # 一分钟内不再拉
+        n1 = len(started)
+        srv._nqptp_check(1100.0)          # 过了一阵还是没有，再拉
+        n2 = len(started)
+        sp.nqptp_running = lambda *a: True
+        srv._nqptp_check(1300.0)          # 在跑了，不动
+        n3 = len(started)
+    finally:
+        sp.nqptp_running, sp.shutil.which, sp.subprocess.Popen = old
+    assert n1 == 1 and started[0][0].endswith("nqptp"), started
+    assert n2 == 2 and n3 == 2, (n1, n2, n3)

@@ -166,6 +166,8 @@ class SpeakerAirPlay:
                 log.info(f"AirPlay 推送到 {self.device_name} 没成功，{PLAY_RETRY_WAIT:g}s 后重试")
                 await asyncio.sleep(PLAY_RETRY_WAIT)
             if success:
+                # 宽限期从推送成功算：重试过几次的话，前面那 10 秒已经用掉了
+                self._play_grace_until = time.time() + 10.0
                 log.info(f"AirPlay 音频已在 {self.device_name} 开始播放: {stream_url}")
                 self._start_poll()
                 if self.config:

@@ -58,6 +58,8 @@ _CONNECT_KEEP_SEC = 0.3
 # 声音回来后，补了多少就从积压里扣回多少（最多扣到只剩 _GAP_KEEP_SEC），总量和真实时间对得上
 _GAP_FILL_SEC = 0.25
 _GAP_KEEP_SEC = 0.1
+# 声音回来后多长时间里按到达速度扣回补的静音（补来的那截是零点几秒内陆续到的）
+_GAP_SETTLE_SEC = 2.0
 # 发给音箱的那一步：一次最多交 0.1 秒；系统发送缓存固定 32KB（不让它自己涨到几 MB）、
 # aiohttp 的写缓冲 16KB。这几处加起来不到半秒，卡住时声音只能堆在上面那个会扔旧的队列里（不然积压藏在这几处，门槛就管不住了）。
 _BATCH_MAX_SEC = 0.1
@@ -479,79 +481,101 @@ class AudioStreamServer:
         gen_closed = [False]
 
         def _reader_thread():
-            """专用线程：从队列批量读取 PCM 并通知事件循环"""
+            """专用线程：从队列批量读取 PCM 并通知事件循环。
+
+            断档（shairport 一阵子不出声，暂停、快进时常见）超过 _GAP_FILL_SEC 就补静音，
+            补的量按真实经过的时间算，让音箱一直有得放（音箱断粮会停下重新缓冲，从此一直晚）。
+            声音回来后 shairport 会把断掉的那段陆续补来：_GAP_SETTLE_SEC 内收到的比真实时间多出来的
+            （留 _GAP_KEEP_SEC 余量），最多扣掉补过的静音那么多，扔最旧的。以前只在第一块回来时
+            看一眼队列，补来的那截已经直接发给音箱了，几乎扣不回来"""
             nonlocal writer_done
-            empty_streak = 0
-            ended = False
             bps = self._bytes_per_sec()
             frame = self._channels * self._sample_width
-            fill_after = max(1, int(_GAP_FILL_SEC / 0.02))
             keep = int(_GAP_KEEP_SEC * bps)
-            debt = 0           # 断档时补了多少静音（字节），声音回来后要扣回
+            last_rx = time.monotonic()     # 上次收到声音的时间
+            filled_upto = None             # 断档中：静音补到了哪个时间点
+            debt = 0                       # 补了还没扣回的静音（字节）
             filled_ms = 0
+            settle_t0 = None               # 声音回来的时间（扣回窗口开始）
+            settle_sent = 0                # 回来后发出去的字节
+            dropped = 0
+
+            def settle(chunk: bytes, now: float) -> bytes:
+                nonlocal debt, settle_t0, settle_sent, dropped, filled_ms
+                if settle_t0 is None:
+                    return chunk
+                over = settle_sent + len(chunk) - int((now - settle_t0) * bps) - keep
+                if over > 0 and debt > 0:
+                    n = min(over, debt, len(chunk)) // frame * frame
+                    chunk = chunk[n:]
+                    debt -= n
+                    dropped += n
+                settle_sent += len(chunk)
+                if debt <= 0 or now - settle_t0 >= _GAP_SETTLE_SEC:
+                    log.info(f"音频流: 断档补了约 {filled_ms}ms 静音，声音回来后扣回 {dropped * 1000 // bps}ms")
+                    settle_t0, debt, filled_ms, dropped = None, 0, 0, 0
+                return chunk
+
+            def push(items: list[bytes]):
+                with data_lock:
+                    pending_data.extend(items)
+                    taken.clear()
+                loop.call_soon_threadsafe(data_ready.set)
+
             try:
-                while (self._active and not self._abort and not ended
+                while (self._active and not self._abort
                        and gen == self._conn_gen and not gen_closed[0]):
                     if not taken.wait(0.1):
                         continue
+                    now = time.monotonic()
+                    # 没断档时一直等到该补静音的时候（以前固定 20ms 醒一次，每块之间白醒）
+                    wait = 0.02 if filled_upto is not None else max(0.005, last_rx + _GAP_FILL_SEC - now)
                     try:
-                        chunk = self._audio_queue.get(timeout=0.02)
-                        if chunk is None:
-                            break
-                        if debt > 0:
-                            # 补过静音：积压里超出 keep 的部分扣回来（扔最旧的），最多扣补的那么多
-                            dropped = 0
-                            while chunk is not None and debt > 0 and self._audio_queue.queued_bytes >= keep:
-                                n = min(len(chunk), debt) // frame * frame
-                                if n <= 0:
-                                    break
-                                debt -= n
-                                dropped += n
-                                chunk = chunk[n:]
-                                if chunk:
-                                    break
-                                try:
-                                    chunk = self._audio_queue.get_nowait()
-                                except queue.Empty:
-                                    chunk = None
-                            log.info(f"音频流: 断档补了约 {filled_ms}ms 静音，声音回来后扣回 {dropped * 1000 // bps}ms")
-                            debt, filled_ms = 0, 0
-                            if chunk is None:
-                                break
-                            if not chunk:
-                                continue
-                        # 本地批量收集，避免每个 chunk 都加锁；一批最多 0.1 秒
-                        local_batch = [chunk]
-                        size = len(chunk)
-                        while size < batch_max:
-                            try:
-                                extra = self._audio_queue.get_nowait()
-                            except queue.Empty:
-                                break
-                            if extra is None:
-                                ended = True
-                                break
-                            local_batch.append(extra)
-                            size += len(extra)
-                        with data_lock:
-                            pending_data.extend(local_batch)
-                            taken.clear()
-                        loop.call_soon_threadsafe(data_ready.set)
-                        empty_streak = 0
+                        chunk = self._audio_queue.get(timeout=wait)
                     except queue.Empty:
-                        empty_streak += 1
-                        # 断档超过 _GAP_FILL_SEC：补静音（第一次把断掉的那段一起补上），让音箱一直有得放
-                        if empty_streak >= fill_after:
-                            n = fill_after if empty_streak == fill_after else 1
-                            silence = b'\x00' * (bps // 50 // frame * frame) * n
-                            if empty_streak <= 3 * 50:          # 断档 3 秒内补的才算要扣回的（再长就是真没声音了）
-                                debt += len(silence)
-                                filled_ms += len(silence) * 1000 // bps
-                            with data_lock:
-                                pending_data.append(silence)
-                                taken.clear()
-                            loop.call_soon_threadsafe(data_ready.set)
+                        now = time.monotonic()
+                        if now - last_rx >= _GAP_FILL_SEC:
+                            start = last_rx if filled_upto is None else filled_upto
+                            n = int((now - start) * bps) // frame * frame
+                            if n > 0:
+                                filled_upto = start + n / bps
+                                if now - last_rx <= 3.0:   # 断档 3 秒内补的才扣回（再长就是真没声音了）
+                                    debt += n
+                                    filled_ms += n * 1000 // bps
+                                push([b'\x00' * n])
                         continue
+                    if chunk is None:
+                        break
+                    now = time.monotonic()
+                    last_rx = now
+                    if filled_upto is not None:            # 断档结束，声音回来了
+                        filled_upto = None
+                        if debt > 0:
+                            settle_t0, settle_sent, dropped = now, 0, 0
+                    # 本地批量收集，避免每个 chunk 都加锁；一批最多 0.1 秒
+                    batch = []
+                    size = 0
+                    ended = False
+                    while True:
+                        chunk = settle(chunk, now)
+                        if chunk:
+                            batch.append(chunk)
+                            size += len(chunk)
+                        if size >= batch_max:
+                            break
+                        try:
+                            chunk = self._audio_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if chunk is None:
+                            ended = True
+                            break
+                        now = time.monotonic()
+                        last_rx = now
+                    if batch:
+                        push(batch)
+                    if ended:
+                        break
             except Exception as e:
                 log.error(f"WAV reader 异常: {e}")
             finally:

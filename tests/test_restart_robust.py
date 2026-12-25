@@ -591,3 +591,40 @@ def test_cookie_mode_device_list_relogins_once():
     with tempfile.TemporaryDirectory() as d:
         devs, logins = asyncio.run(run(d))
     assert devs == [{"miotDID": "1"}] and logins == [1], (devs, logins)
+
+
+def test_cookie_mode_relogin_skips_cached_service_token():
+    """Cookie 模式的 serviceToken 在小米那边失效了：重新登录要用 passToken 去换新的，
+    以前又读回本地缓存里同一个旧凭证，标成“登录成功”，之后照样失败、退避也被清零"""
+    import json as _json
+    from miair.auth import AuthManager
+    from miair.config import Config
+
+    async def run(d):
+        cfg = Config(conf_path=d, cookie="userId=1; passToken=x")
+        with open(cfg.mi_token_home, "w", encoding="utf-8") as f:
+            _json.dump({"userId": "1", "passToken": "x", "micoapi": ["s", "t"]}, f)
+        a = AuthManager(cfg)
+        urls = []
+
+        class Sess:
+            closed = False
+
+            def get(self, url, **kw):
+                urls.append(url)
+                raise RuntimeError("换凭证的请求")
+
+            async def close(self):
+                pass
+        a.session = Sess()
+
+        class Mina:
+            async def device_list(self):
+                raise Exception("Error 401: token expired")
+        a.mina_service = Mina()
+        a._logged_in = True
+        await a.get_device_list()
+        return urls
+    with tempfile.TemporaryDirectory() as d:
+        urls = asyncio.run(run(d))
+    assert any("serviceLogin" in u for u in urls), "重新登录又用了本地缓存的旧凭证，没去换新的"

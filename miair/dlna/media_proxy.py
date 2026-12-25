@@ -37,13 +37,13 @@ class MediaProxyMixin:
     def _total_buffer_memory(self) -> int:
         return sum(len(b.data) for b in self._media_buffers.values())
 
-    def _buffer_memory_ok(self, extra: int) -> bool:
-        """下载往内存里再放 extra 字节前问一下：超了总上限先清不在用的，还超就不行"""
+    def _buffer_memory_ok(self, extra: int, first: set[str] | None = None) -> bool:
+        """下载往内存里再放 extra 字节前问一下：超了总上限先清不在用的（first 里的最先清），还超就不行"""
         if getattr(self, "_stopped", False):
             return False
         if self._total_buffer_memory() + extra <= self._max_buffer_memory:
             return True
-        self._cleanup_by_memory(extra)
+        self._cleanup_by_memory(extra, first)
         return self._total_buffer_memory() + extra <= self._max_buffer_memory
 
     def _drop_stale_downloads(self, keep_url: str = ""):
@@ -200,7 +200,8 @@ class MediaProxyMixin:
         estimate = len(src)
         if duration > 0:
             estimate = int(len(src) * (1 - seek_seconds / duration))
-        if not self._buffer_memory_ok(estimate):
+        # 内存紧时先清这台音箱这首歌上次的快进结果（本来就要换掉），别先挤掉别的音箱正在放的
+        if not self._buffer_memory_ok(estimate, first=self._own_seek_buffers(original_url, udn)):
             log.warning(f"Seek: 内存不够放快进结果（约 {estimate} 字节），不快进")
             return None
 
@@ -233,8 +234,9 @@ class MediaProxyMixin:
         seek_buf.download_complete = True
         seek_buf._complete_event.set()
 
-        self._cleanup_old_buffers()
-        self._cleanup_by_memory(len(seeked_data))
+        own = self._own_seek_buffers(original_url, udn)
+        self._cleanup_old_buffers(own)
+        self._cleanup_by_memory(len(seeked_data), own)
         if self._total_buffer_memory() + len(seeked_data) > self._max_buffer_memory:
             log.warning(f"Seek: 内存不够放快进结果（{len(seeked_data)} 字节），不快进")
             return None
@@ -315,13 +317,34 @@ class MediaProxyMixin:
     def _drop_seek_buffers(self, original_url: str, udn: str, keep: str = ""):
         """删掉这台音箱（udn）这首歌以前快进生成的缓冲。原曲那个不动；
         别的音箱放同一首歌的快进结果也不动（看它的代理地址是给谁的）"""
+        for bid in self._own_seek_buffers(original_url, udn):
+            if bid != keep:
+                self._remove_buffer(bid)
+
+    def _own_seek_buffers(self, original_url: str, udn: str) -> set[str]:
+        """这台音箱（udn）这首歌快进生成的缓冲（别的音箱也在用的不算）"""
         originals = set(self._url_to_buffer.values())
         mine = {bid for bid, _, u in self._proxy_tokens.values() if u == udn}
         others = {bid for bid, _, u in self._proxy_tokens.values() if u != udn}
-        for bid, b in list(self._media_buffers.items()):
-            if (bid != keep and b.remote_url == original_url and bid not in originals
-                    and bid in mine and bid not in others):
-                self._remove_buffer(bid)
+        return {bid for bid, b in self._media_buffers.items()
+                if b.remote_url == original_url and bid not in originals
+                and bid in mine and bid not in others}
+
+    def _playing_seek_buffers(self) -> set[str]:
+        """每台音箱最新的那份快进结果，而且音箱还在放那首歌（多半正在放）"""
+        newest: dict[str, tuple[float, str]] = {}
+        originals = set(self._url_to_buffer.values())
+        renderers = getattr(self, "renderers", {})
+        for bid, _, u in self._proxy_tokens.values():
+            if bid in originals or bid not in self._media_buffers:
+                continue
+            r = renderers.get(u)
+            if r is None or getattr(r, "current_uri", "") != self._media_buffers[bid].remote_url:
+                continue
+            t = self._buffer_created_time.get(bid, 0.0)
+            if u not in newest or t >= newest[u][0]:
+                newest[u] = (t, bid)
+        return {bid for _, bid in newest.values()}
 
     def _protected_buffer_ids(self) -> set[str]:
         """正在用的原曲缓冲（各渲染器当前和下一首对应的那个），清理时不能删。
@@ -334,33 +357,38 @@ class MediaProxyMixin:
                     ids.add(bid)
         return ids
 
-    def _cleanup_candidates(self) -> list[str]:
+    def _cleanup_candidates(self, first: set[str] | None = None) -> list[str]:
         """可以清的缓冲，先清的排前面：
-        先是快进结果（不在 _url_to_buffer 里的），按从老到新；再是不在用的原曲缓冲。
-        正在用的原曲（当前 / 下一首）不在里面"""
-        protected = self._protected_buffer_ids()
+        first 里的（快进的那台音箱自己上次的结果）；再是快进结果（不在 _url_to_buffer 里的），
+        按从老到新；再是不在用的原曲缓冲。
+        正在用的原曲（当前 / 下一首）、别的音箱最新的快进结果不在里面"""
+        first = first or set()
+        protected = self._protected_buffer_ids() | (self._playing_seek_buffers() - first)
         originals = set(self._url_to_buffer.values())
-        seek_ids, orig_ids = [], []
+        first_ids, seek_ids, orig_ids = [], [], []
         for bid in self._media_buffers:          # dict 按加入顺序，前面的老
-            if bid in protected:
+            if bid in first:
+                first_ids.append(bid)
+            elif bid in protected:
                 continue
-            (orig_ids if bid in originals else seek_ids).append(bid)
-        return seek_ids + orig_ids
+            else:
+                (orig_ids if bid in originals else seek_ids).append(bid)
+        return first_ids + seek_ids + orig_ids
 
-    def _cleanup_old_buffers(self):
+    def _cleanup_old_buffers(self, first: set[str] | None = None):
         """清理旧缓冲，保持数量不超过 _MAX_BUFFERS 且内存不超限"""
-        candidates = self._cleanup_candidates()
+        candidates = self._cleanup_candidates(first)
         while len(self._media_buffers) >= _MAX_BUFFERS and candidates:
             self._remove_buffer(candidates.pop(0))
         # 按内存上限清理
-        self._cleanup_by_memory()
+        self._cleanup_by_memory(0, first)
 
-    def _cleanup_by_memory(self, extra: int = 0):
+    def _cleanup_by_memory(self, extra: int = 0, first: set[str] | None = None):
         """清理缓冲直到总内存用量（加上马上要放的 extra）低于上限（正在用的原曲不清）"""
         total_mem = self._total_buffer_memory() + extra
         if total_mem <= self._max_buffer_memory:
             return
-        candidates = self._cleanup_candidates()
+        candidates = self._cleanup_candidates(first)
         while total_mem > self._max_buffer_memory and candidates:
             bid = candidates.pop(0)
             buf = self._media_buffers.get(bid)

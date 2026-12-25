@@ -528,7 +528,11 @@ def test_multi_download_ok_and_prefix_tracked():
         try:
             buf = MediaBuffer(str(source.make_url("/f")))
             await buf.start_download(session)
-            await asyncio.sleep(0.6)
+            # 等预分配好（分段已经发出去、第一段还卡着 1 秒）再看；以前固定等 0.6 秒，机器忙时还没分配
+            for _ in range(500):
+                if len(buf.data) == len(body):
+                    break
+                await asyncio.sleep(0.01)
             mid = (len(buf.data), buf.contiguous_bytes)
             await buf.wait_for_completion(timeout=30)
             return buf, mid
@@ -1354,11 +1358,19 @@ def test_estimate_duration_cancel_kills_ffmpeg():
     async def run():
         proc = _HangProc()
         srv, r, a, fake_exec = _probe_srv(proc)
+        started = asyncio.Event()
+
+        async def exec_and_mark(*args, **kw):
+            p = await fake_exec(*args, **kw)
+            started.set()
+            return p
         old = asyncio.create_subprocess_exec
-        asyncio.create_subprocess_exec = fake_exec
+        asyncio.create_subprocess_exec = exec_and_mark
         try:
             t = asyncio.get_running_loop().create_task(srv._estimate_duration(a))
-            await asyncio.sleep(0.1)
+            # 等 ffmpeg 真起来了再取消（以前固定等 0.1 秒，机器忙时写临时文件还没完，时好时坏）
+            await asyncio.wait_for(started.wait(), 10)
+            await asyncio.sleep(0.01)
             t.cancel()
             try:
                 await t
@@ -1393,3 +1405,28 @@ def test_subscribe_multiple_callback_urls():
     status, urls = asyncio.run(run())
     assert status == 200, status
     assert urls == ["http://192.0.2.5:4000/cb1"], urls
+
+
+def test_seek_memory_tight_drops_own_old_seek_not_other_speakers():
+    """内存紧时 A 再快进：先删 A 自己上次的快进结果，不能先挤掉 B 正在放的那份
+    （以前按“快进结果从老到新”删，B 的更老就先被删，B 断流）"""
+    async def run():
+        srv, r, a = _seek_two_udn_srv()
+        srv._max_buffer_memory = 1000 + 300 + 300 + 100
+
+        async def fake_ffmpeg(data, secs, ct):
+            return b"\x01" * 300
+        srv._ffmpeg_seek = fake_ffmpeg
+        ub = await srv.create_seek_url(a, 80.0, 100.0, "uuid:b")      # B 先快进（更老），估 200 字节
+        bid_b = _seek_bid(srv, ub)
+        ua = await srv.create_seek_url(a, 80.0, 100.0, "uuid:a")
+        bid_a = _seek_bid(srv, ua)
+        ua2 = await srv.create_seek_url(a, 80.0, 100.0, "uuid:a")      # 估 200 字节，放不下
+        b_alive = bid_b in srv._media_buffers and len(srv._media_buffers[bid_b].data) == 300
+        a_old_gone = bid_a not in srv._media_buffers
+        r.close()
+        await srv.stop()
+        return ua2, b_alive, a_old_gone
+    ua2, b_alive, a_old_gone = asyncio.run(run())
+    assert ua2 and a_old_gone
+    assert b_alive, "A 快进挤掉了 B 正在放的快进结果"

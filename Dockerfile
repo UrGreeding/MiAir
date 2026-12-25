@@ -18,8 +18,9 @@
 
 ARG FFMPEG_VERSION=n7.1.1
 ARG PYAV_VERSION=14.4.0
-ARG SHAIRPORT_REF=master
-ARG NQPTP_REF=main
+# 固定到测过的发布版本（以前跟 master/main，每周自动编译可能拿到两边不配套的开发代码）；升级时手动改
+ARG SHAIRPORT_REF=5.9
+ARG NQPTP_REF=1.2.9
 
 FROM python:3.12-slim AS build
 ARG FFMPEG_VERSION
