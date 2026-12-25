@@ -435,7 +435,7 @@ def test_backlog_before_connect_is_cut():
 
 
 
-async def _gap_run(burst_spread: float):
+async def _gap_run(burst_spread: float, paced_speaker: bool = False):
     """断档 1.1 秒后补来半秒（burst_spread 秒内陆续到），量音箱收到的总量比真实时间多多少、最长空了多久"""
     srv = asm.AudioStreamServer("127.0.0.1", 0)
     await srv.start()
@@ -478,7 +478,13 @@ async def _gap_run(burst_spread: float):
             max_gap = max(max_gap, now - last_t)
             last_t = now
             got += len(blk)
+            if paced_speaker:                 # 音箱照实时速度拉（自己缓冲满了），多出来的留在 miair 队列里
+                ahead = t_start + got / BPS - 0.3 - time.monotonic()
+                if ahead > 0:
+                    await asyncio.sleep(ahead)
         elapsed = time.monotonic() - t_start
+        if paced_speaker:
+            return max_gap, _backlog(srv)
         return max_gap, got / BPS - elapsed
     finally:
         stop.set()
@@ -562,3 +568,10 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_gap_debt_taken_back_when_speaker_pulls_at_realtime():
+    """防回归：音箱自己缓冲满了、照实时速度拉时，补来的那截也要扣回，不能留在 miair 队列里。
+    （第 4 轮检查担心这种情况扣不回；实测系统发送缓存先把那截收下了，扣回照常，队列积压 0）"""
+    max_gap, backlog = asyncio.run(_gap_run(burst_spread=0.15, paced_speaker=True))
+    assert backlog < 0.25, f"声音回来后 miair 队列里还积着 {backlog:.2f}s（补的静音没扣回来）"
