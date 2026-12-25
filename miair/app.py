@@ -76,15 +76,16 @@ class MiAir:
             return True
         return self._should_run() and not self.dlna_running
 
-    def request_restart_services(self) -> None:
-        """在后台重启 DLNA / AirPlay（网页、广播、对时都不动）；连着保存几次只按最后的设置重启"""
+    def request_restart_services(self, force: bool = False) -> None:
+        """在后台重启 DLNA / AirPlay（网页、广播、对时都不动）；连着保存几次只按最后的设置重启。
+        force：网页上点“重启服务”，设置没变也重启（放着没反应时用）"""
         self._restart_pending += 1
         self.restarting = True              # 网页马上就能看到“正在重启”
-        self._restart_task = asyncio.get_running_loop().create_task(self._restart_queued())
+        self._restart_task = asyncio.get_running_loop().create_task(self._restart_queued(force))
 
-    async def _restart_queued(self):
+    async def _restart_queued(self, force: bool = False):
         try:
-            await self.restart_services()
+            await self.restart_services(force=force)
         finally:
             # 后面还有排着的就一直算“正在重启”，网页不会先看到“好了”
             self._restart_pending = max(0, self._restart_pending - 1)
@@ -109,16 +110,18 @@ class MiAir:
         if ctls:
             await asyncio.gather(*(one(c) for c in ctls))
 
-    async def restart_services(self):
+    async def restart_services(self, force: bool = False):
         async with self._restart_lock:
             if self._stopping:
                 return
             key = self.restart_key()
-            if not self.needs_restart():
+            if not force and not self.needs_restart():
                 return
-            old = self._applied_key
+            # 手动重启：连小米登录也重新来一遍（放着没反应多半是这头出了问题）
+            old = None if force else self._applied_key
             self.restarting = True
-            log.info("设置改了，在后台重启 DLNA / AirPlay 服务（网页不动）...")
+            log.info("手动重启服务：在后台重启 DLNA / AirPlay（网页不动）..." if force
+                     else "设置改了，在后台重启 DLNA / AirPlay 服务（网页不动）...")
             try:
                 await self._stop_playing_speakers()
                 if self.airplay_manager:

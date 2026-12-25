@@ -87,6 +87,7 @@ html { touch-action: manipulation; }   /* 不许双击放大 */
 .btn-primary.busy:disabled { background: var(--accent); }
 .btn-secondary { background: var(--surface-2); color: var(--text); }
 .btn-secondary:hover:not(:disabled) { background: var(--border); }
+.btn-row { flex-shrink: 0; height: 34px; padding: 0 16px; font-size: 15px; }   /* 设置行右边的小按钮 */
 .btn-ghost { background: var(--surface-solid); color: var(--accent); box-shadow: var(--shadow); padding: 0 12px; font-weight: 500; }
 .btn-ghost:hover:not(:disabled) { background: var(--surface-hover); }
 .btn-success { background: var(--green); color: #fff; }

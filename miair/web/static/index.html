@@ -91,16 +91,14 @@
                                 <span class="unit">秒</span>
                             </div>
                         </div>
-                        <label class="row">
+                        <div class="row">
                             <div class="row-text">
-                                <div class="row-title">出问题时自动重启</div>
-                                <div class="row-desc">服务或网络出故障时自动重新启动</div>
+                                <div class="row-title">重启服务</div>
+                                <div class="row-desc" id="restart-services-desc">放着没反应时点一下，几秒钟；正在放的会断一下</div>
                             </div>
-                            <span class="switch">
-                                <input type="checkbox" id="chk-auto-restart">
-                                <span class="slider"></span>
-                            </span>
-                        </label>
+                            <button type="button" class="btn btn-secondary btn-row" id="btn-restart-services"
+                                onclick="restartServicesNow()"><span>重启</span></button>
+                        </div>
                     </div>
                 </section>
 

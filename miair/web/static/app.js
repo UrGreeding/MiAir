@@ -125,9 +125,6 @@
         if (data.follow_device_volume !== undefined) {
             document.getElementById('chk-follow-volume').checked = data.follow_device_volume;
         }
-        if (data.auto_restart !== undefined) {
-            document.getElementById('chk-auto-restart').checked = data.auto_restart;
-        }
         if (data.airplay_mode) document.getElementById('input-airplay-mode').value = data.airplay_mode;
         if (data.airplay2_latency_offset !== undefined) {
             document.getElementById('input-airplay2-offset').value = data.airplay2_latency_offset;
@@ -622,6 +619,35 @@
         showTip(tip, '已保存，马上生效', 'success');
     }
 
+    // 「重启服务」：设置没变也在后台把 AirPlay / DLNA 重新起一遍（网页不动），好了在那一行说一声
+    async function restartServicesNow() {
+        const btn = document.getElementById('btn-restart-services');
+        const desc = document.getElementById('restart-services-desc');
+        const span = btn.querySelector('span');
+        const old = desc.textContent;
+        btn.disabled = true;
+        span.textContent = '重启中…';
+        desc.textContent = '正在后台重启 AirPlay 和 DLNA…';
+        let msg;
+        try {
+            const resp = await fetch('./api/restart-services', { method: 'POST' });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.ok) {
+                msg = '没重启：' + (data.error || ('服务器出错 ' + resp.status));
+            } else {
+                const res = await waitServicesReady(60);
+                msg = res.ok ? '服务已重启好' : (res.error ? '重启了，但服务没起来：' + res.error
+                                                          : '还在重启，稍后刷新页面看看');
+            }
+        } catch (e) {
+            msg = '没重启：连不上 miair';
+        }
+        btn.disabled = false;
+        span.textContent = '重启';
+        desc.textContent = msg;
+        setTimeout(() => { if (desc.textContent === msg) desc.textContent = old; }, 8000);
+    }
+
     // 后台重启时每秒看一次服务状态：不在重启了就算做完了，再看有没有起来
     async function waitServicesReady(maxSec) {
         for (let i = 0; i < maxSec; i++) {
@@ -651,7 +677,7 @@
     }
 
     const EXPERIMENTAL_FIELDS = ['chk-auto-resume', 'input-resume-delay', 'input-default-volume',
-        'chk-follow-volume', 'chk-auto-restart', 'input-dlna-port', 'input-web-port',
+        'chk-follow-volume', 'input-dlna-port', 'input-web-port',
         'input-airplay-mode', 'input-airplay2-offset'];
     function snapshotExperimental() {
         const snap = {};
@@ -702,7 +728,6 @@
             resume_delay_seconds: intOrNull('input-resume-delay'),
             default_volume: intOrNull('input-default-volume'),
             follow_device_volume: document.getElementById('chk-follow-volume').checked,
-            auto_restart: document.getElementById('chk-auto-restart').checked,
             dlna_port: intOrNull('input-dlna-port'),
             web_port: intOrNull('input-web-port'),
             airplay_mode: document.getElementById('input-airplay-mode').value,

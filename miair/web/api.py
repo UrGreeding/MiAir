@@ -389,6 +389,15 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
         asyncio.get_running_loop().call_soon(_restart_process)
         return resp
 
+    async def handle_restart_services(request):
+        """网页上点“重启服务”：设置没变也在后台把 DLNA / AirPlay 重新起一遍（网页不动、不重启容器）"""
+        should_run = getattr(app_instance, "_should_run", None)
+        if should_run is not None and not should_run():
+            return web.json_response({"ok": False, "error": "还没登录小米账号或没选音箱，没有服务可以重启"})
+        app_instance.restarting = True       # 网页马上就能看到“正在重启”
+        app_instance.request_restart_services(force=True)
+        return web.json_response({"ok": True, "restart": "services", "message": "正在后台重启服务"})
+
     async def handle_get_devices(request):
         """获取小米账号下所有设备列表"""
         if not config.cookie:
@@ -631,6 +640,7 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
     web_app.router.add_get("/", handle_index)
     web_app.router.add_get("/api/setting", handle_get_setting)
     web_app.router.add_post("/api/setting", handle_save_setting)
+    web_app.router.add_post("/api/restart-services", handle_restart_services)
     web_app.router.add_get("/api/devices", handle_get_devices)
     web_app.router.add_get("/api/speakers", handle_get_speakers)
     web_app.router.add_post("/api/speakers/{did}/rename", handle_rename_speaker)
