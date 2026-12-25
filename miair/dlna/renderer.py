@@ -537,6 +537,21 @@ class DLNARenderer:
             return True
         return False
 
+    async def _give_up_transition(self, my_op: int):
+        """切歌半路放弃：音箱已经停了，状态还是自己标的“切换中”就改成停止并通知手机。
+        不改的话一直卡在切换中（轮询碰到切换中直接跳过）。
+        序号变了说明有更新的操作（播放/停止/换歌），状态归它管，不动"""
+        async with self._lock:
+            if (self._closed or self._op_seq != my_op
+                    or self.transport_state != TRANSPORT_STATE_TRANSITIONING):
+                return
+            self.transport_state = TRANSPORT_STATE_STOPPED
+            # 音箱停了，位置停在停下的地方
+            if self._play_start_time > 0:
+                self._accumulated_time += time.time() - self._play_start_time
+                self._play_start_time = 0.0
+        self._spawn(self.notify_state_change())
+
     async def next_track(self) -> bool:
         """播放下一曲"""
         if self._closed:
@@ -561,6 +576,7 @@ class DLNARenderer:
             if self._op_seq != my_op or self.next_uri != want_uri:
                 # 等音箱停的这 1 秒里手机自己换了歌/停了，不能再用旧的「下一首」盖掉
                 log.info(f"[{self.friendly_name}] 切下一曲期间有新操作，放弃自动切歌")
+                await self._give_up_transition(my_op)
                 return False
 
             # 更新播放信息
@@ -764,15 +780,21 @@ class DLNARenderer:
         return self.volume
 
     async def _refresh_volume(self):
+        started_at = self._volume_at
         try:
-            v = await self.speaker.get_volume()
+            # strict：读失败回 None，不拿上次记着的值（默认 50）冒充真音量
+            v = await self.speaker.get_volume(strict=True)
+            if self._volume_at != started_at:
+                # 读的这段时间手机设了音量（或轮询更新了），读回来的是旧值，不要
+                return
             if isinstance(v, int) and 0 < v <= 100 and not self.mute and v != self.volume:
                 self.volume = v
                 await self.notify_state_change()
         except Exception as e:
             log.debug(f"[{self.friendly_name}] 读音箱音量失败: {e!r}")
         finally:
-            self._volume_at = time.time()      # 失败了也算读过，不一直打小米云
+            if self._volume_at == started_at:
+                self._volume_at = time.time()  # 失败了也算读过，不一直打小米云
             self._volume_refreshing = False
 
     async def set_mute(self, mute: bool) -> bool:

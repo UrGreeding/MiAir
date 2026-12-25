@@ -185,8 +185,9 @@ class SpeakerController:
                     return False
             return False
 
-    async def get_volume(self) -> int:
-        """获取当前音量"""
+    async def get_volume(self, strict: bool = False) -> int | None:
+        """获取当前音量。读失败时：默认回上次记着的音量；strict=True 回 None
+        （DLNA 后台刷新用，不能拿记着的值当真音量通知手机）"""
         try:
             await self.auth.ensure_login()
             status = await self.auth.mina_service.player_get_status(self.device_id)
@@ -214,8 +215,8 @@ class SpeakerController:
                     return volume
                 except Exception as e2:
                     log.error(f"重新登录后 get_volume 仍然失败: {e2}")
-                    return self._last_volume
-            return self._last_volume
+                    return None if strict else self._last_volume
+            return None if strict else self._last_volume
 
     async def get_status(self) -> dict:
         """获取播放状态
