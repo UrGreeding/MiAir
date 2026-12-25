@@ -143,6 +143,9 @@ class DeviceServer(MediaProxyMixin, TranscodeMixin, AudioSeekMixin, UpnpHandlers
         """停止 HTTP 服务"""
         # 先立标志：停的过程中和之后，还在跑的播放/快进拿不到新地址，也不会再建 session
         self._stopped = True
+        # 正在推流的连接先断掉（取声音的 ffmpeg 一直在推，等网页框架自己关会超时，旧的还在跑）
+        for udn in list(self._active_proxy_tasks):
+            self.abort_proxy_for_renderer(udn)
         # 停止轮询
         if self._poll_task:
             self._poll_task.cancel()

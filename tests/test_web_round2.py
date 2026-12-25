@@ -87,6 +87,19 @@ handler = async () => json({ has_account: true, renderers_count: 0, device_list:
   console.log(JSON.stringify({ initial: before, after30s: r.deviceListFetches - before }));
 })();
 """,
+    # 保存音箱后：要按存好的设置重画列表、更新改动基准（不然按钮一直深蓝、提示不消失）
+    "selection_saved_rebaseline": r"""
+vm.runInContext("renderDeviceList([{miotDID: '1', hardware: 'LX05', name: 'a'}], '1')", ctx);
+const dirtyBefore = vm.runInContext('selectionDirty()', ctx);   // 页面上取消了勾选（查不到选中项）
+handler = async (url, opt) => {
+  if (opt && opt.method === 'POST') return json({ ok: true, restart: false });
+  return json({ mi_did: '', device_list: [{ miotDID: '1', hardware: 'LX05', name: 'a' }] });
+};
+(async () => {
+  await vm.runInContext('(async () => afterSave(await fetch("./api/setting", {method:"POST"}), document.getElementById("btn-save"), document.getElementById("tip-save"), "保存音箱"))()', ctx);
+  console.log(JSON.stringify({ dirtyBefore, dirtyAfter: vm.runInContext('selectionDirty()', ctx) }));
+})();
+""",
 }
 
 
@@ -135,3 +148,11 @@ def test_rename_not_saved_on_blur():
     """改名框失焦就单独保存：之后保存一个无关的设置会意外重启服务；名字要跟“保存音箱”一起存"""
     src = open(APP_JS, encoding="utf-8").read()
     assert 'onblur="renameDevice' not in src
+
+
+def test_selection_rebaselined_after_save():
+    r = _run("selection_saved_rebaseline")
+    if r is None:
+        return print("（没有 node，跳过）")
+    assert r["dirtyBefore"] is True
+    assert r["dirtyAfter"] is False, "保存音箱后还算“有改动”，按钮一直深蓝"

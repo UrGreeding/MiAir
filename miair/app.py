@@ -143,11 +143,32 @@ class MiAir:
             finally:
                 self.restarting = self._restart_pending > 0
 
+    async def _start_initial_services(self):
+        """程序刚启动时起 DLNA / AirPlay。拿着重启锁：网页先开起来了，这时点保存，
+        后台重启要等启动做完再看要不要重启，不能两套一起起（抢端口，旧的那套没人管）"""
+        async with self._restart_lock:
+            key = self.restart_key()
+            if self._should_run():
+                await self._start_dlna_services()
+            else:
+                if not self.config.account and not self.config.cookie:
+                    log.info("未配置小米账号，请打开 Web 管理界面进行配置")
+                elif not self.config.mi_did:
+                    log.info("未选择音箱设备，请打开 Web 管理界面选择设备")
+                log.info(f"请访问 http://{self.config.hostname}:{self.config.web_port} 进行配置")
+            self._applied_key = self._key_after_start(key)
+
     def _key_after_start(self, key: tuple) -> tuple:
-        """启动时会把音箱的名字从小米云填进来；只差名字就用启动后的，
-        不然下次保存一个无关的设置也算“名字变了”又重启一次"""
-        after = self.restart_key()
-        return after if after[:-1] == key[:-1] else key
+        """已生效的设置：名字取实际起好的服务用的名字（启动时会从小米云把名字填进来；
+        重启中途又改了名字的话，配置里是新名字、服务还是旧的，下次保存要能看出来再重启）"""
+        if not self.dlna_running:
+            return key
+        started = dict(key[-1])
+        for did, udn in self._did_to_udn.items():
+            r = self.renderers.get(udn)
+            if r is not None:
+                started[did] = r.friendly_name
+        return key[:-1] + (tuple(sorted(started.items())),)
 
     def get_renderer_by_did(self, did: str) -> DLNARenderer | None:
         """根据 DID 获取渲染器"""
@@ -174,14 +195,23 @@ class MiAir:
                 return cache
             if not cache and now - at < self._DEVICE_FAIL_BACKOFF_SEC:
                 return cache
-        try:
-            await self.auth.ensure_login()
-            devices = await self.auth.get_device_list() or []
-        except Exception as e:
-            log.warning(f"获取设备列表失败: {e}")
-            devices = []
-        self._device_cache, self._device_cache_at, self._device_cache_key = devices, time.monotonic(), key
-        return devices
+        # 已经有一个请求在等小米云了（刚启动开了几个页面）：等它的结果，不再打一次
+        pending = getattr(self, "_device_fetch", None)
+        if pending is not None and not pending.done() and getattr(self, "_device_fetch_key", None) == key:
+            return await asyncio.shield(pending)
+
+        async def fetch():
+            try:
+                await self.auth.ensure_login()
+                devices = await self.auth.get_device_list() or []
+            except Exception as e:
+                log.warning(f"获取设备列表失败: {e}")
+                devices = []
+            self._device_cache, self._device_cache_at, self._device_cache_key = devices, time.monotonic(), key
+            return devices
+        self._device_fetch = asyncio.ensure_future(fetch())
+        self._device_fetch_key = key
+        return await asyncio.shield(self._device_fetch)
 
     # 取设备列表连续出错几次才重启（网络抖一下不重启）
     _DEVICE_CHECK_MAX_ERRORS = 3
@@ -246,16 +276,7 @@ class MiAir:
         log.info(f"Web 管理界面: http://{self.config.hostname}:{self.config.web_port}")
 
         # 2. 如果已有账号和设备配置，启动 DLNA 和 AirPlay 服务
-        key = self.restart_key()
-        if self._should_run():
-            await self._start_dlna_services()
-        else:
-            if not self.config.account and not self.config.cookie:
-                log.info("未配置小米账号，请打开 Web 管理界面进行配置")
-            elif not self.config.mi_did:
-                log.info("未选择音箱设备，请打开 Web 管理界面选择设备")
-            log.info(f"请访问 http://{self.config.hostname}:{self.config.web_port} 进行配置")
-        self._applied_key = self._key_after_start(key)
+        await self._start_initial_services()
 
         self._device_check_task = asyncio.create_task(self._periodic_device_check())
 
@@ -288,8 +309,10 @@ class MiAir:
                 if hasattr(self, 'speaker_manager'):
                     self.speaker_manager.controllers.clear()
 
-                # 如果开启了自动重启，则尝试重启
-                if self.config.auto_restart:
+                # 如果开启了自动重启，则尝试重启（程序刚起来 10 分钟内不重启：网络不通时会一直重启）
+                from miair.auth import AUTO_RESTART_MIN_UPTIME, _PROCESS_START
+                import time as _t
+                if self.config.auto_restart and _t.monotonic() - _PROCESS_START >= AUTO_RESTART_MIN_UPTIME:
                     log.warning("未获取到设备列表，正在尝试自动重启程序...")
                     from miair.web.api import _restart_process
                     asyncio.get_running_loop().call_later(5, _restart_process)

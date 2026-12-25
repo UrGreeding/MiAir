@@ -80,6 +80,9 @@ def test_restart_stops_playing_speaker_first():
             speaker = dl_ctl
             _play_check_task = None
 
+            def close(self):
+                pass
+
         app.airplay_manager = Mgr()
         app.renderers = {"u": R()}
 
@@ -288,5 +291,192 @@ def test_stop_dlna_services_closes_renderers():
         app.renderers = {"u": R()}
         await app._stop_dlna_services()
         assert closed == [1], "旧渲染器没关"
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_save_during_startup_does_not_start_twice():
+    """容器刚起来、还在登录拉设备时网页点了保存：不能和启动同时再起一套服务"""
+    async def run(d):
+        app = _app(d)
+        gate = asyncio.Event()
+        starts = []
+
+        async def start():
+            starts.append(1)
+            await gate.wait()
+            app.dlna_running = True
+        app._start_dlna_services = start
+        t = asyncio.get_running_loop().create_task(app._start_initial_services())
+        await asyncio.sleep(0.05)
+        app.request_restart_services()          # 设置没变，只是点了保存
+        await asyncio.sleep(0.05)
+        gate.set()
+        await t
+        for _ in range(50):
+            if not app.restarting:
+                break
+            await asyncio.sleep(0.02)
+        assert starts == [1], f"起了 {len(starts)} 套服务"
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_rename_during_restart_not_lost():
+    """后台重启还在做时又改了音箱名字：这次改名要再重启一次生效，不能被当成已经生效"""
+    async def run(d):
+        app = _app(d)
+        sp = app.config.get_speaker("1")
+        sp.dlna_name = "客厅"
+        gate = asyncio.Event()
+        names_started = []
+
+        class R:
+            transport_state = "STOPPED"
+
+            def __init__(self, name):
+                self.friendly_name = name
+                self._play_check_task = None
+
+            def close(self):
+                pass
+
+        async def start():
+            name = app.config.get_speaker("1").get_dlna_name()
+            names_started.append(name)
+            if len(names_started) == 1:
+                await gate.wait()
+            app.renderers = {"u1": R(name)}
+            app._did_to_udn = {"1": "u1"}
+            app.dlna_running = True
+        app._start_dlna_services = start
+        app._applied_key = None
+        app.request_restart_services()
+        await asyncio.sleep(0.05)
+        sp.dlna_name = "卧室"                    # 重启做到一半，又改了名字并保存
+        if app.needs_restart():
+            app.request_restart_services()
+        gate.set()
+        for _ in range(100):
+            if not app.restarting and app._restart_pending == 0:
+                break
+            await asyncio.sleep(0.02)
+        assert names_started[-1] == "卧室", f"新名字没生效: {names_started}"
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_airplay_start_failure_releases_resources():
+    """AirPlay 起到一半失败：要把已经占的音频端口、端口槽都还回来"""
+    from miair.airplay import speaker_airplay as sa
+
+    async def run():
+        stopped = []
+
+        class SA:
+            def __init__(self, *a, **k):
+                pass
+
+            async def start(self):
+                raise RuntimeError("起 shairport 失败")
+
+            async def stop(self):
+                stopped.append(1)
+
+        old = sa.SpeakerAirPlay
+        sa.SpeakerAirPlay = SA
+        try:
+            mgr = sa.AirPlayManager("h", config=None)
+            mgr._shared_zeroconf = object()       # 不让它去建 zeroconf
+
+            class Ctl:
+                speaker = type("S", (), {"get_dlna_name": lambda self: "x"})()
+            await mgr.start_for_speakers({"1": Ctl()})
+        finally:
+            sa.SpeakerAirPlay = old
+        assert stopped == [1], "起失败后没清理"
+    asyncio.run(run())
+
+
+def test_shairport_start_survives_spawn_failure():
+    """起 shairport 那一下出错（写配置失败等）：不能让整个 start 抛错留下占着的端口，交给看守线程再试"""
+    import inspect
+    from miair.airplay import shairport as sp
+    src = inspect.getsource(sp.ShairportAirPlayServer.start)
+    assert "self._spawn_safe()" in src
+
+
+def test_airplay_stop_cancels_inflight_work():
+    """停 AirPlay 服务（后台重启）时：在途的“叫音箱播放”要作废、发音量的任务要停"""
+    from miair.airplay import speaker_airplay as sa
+
+    async def run():
+        obj = sa.SpeakerAirPlay.__new__(sa.SpeakerAirPlay)
+        obj._airplay_active = True
+        obj._poll_task = None
+        obj.airplay_server = None
+        obj._port_key = "did:1"
+        obj._gen = 5
+        obj._vol_task = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+        obj.device_name = "x"
+        await obj.stop()
+        await asyncio.sleep(0)
+        return obj._gen, obj._vol_task
+    gen, vt = asyncio.run(run())
+    assert gen != 5, "停服务后在途的播放还会叫音箱放旧地址"
+    assert vt is None or vt.cancelled(), "发音量的任务还在跑"
+
+
+def test_nqptp_zombie_not_counted_as_running():
+    """nqptp 崩了变成僵尸（状态 Z），名字还在：不能当成“在跑”，不然该有的警告就没了"""
+    from miair.airplay import shairport as sp
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "77"))
+        open(os.path.join(d, "77", "comm"), "w").write("nqptp\n")
+        open(os.path.join(d, "77", "stat"), "w").write("77 (nqptp) Z 1 77 77 0 -1\n")
+        assert not sp.nqptp_running(d)
+        open(os.path.join(d, "77", "stat"), "w").write("77 (nqptp) S 1 77 77 0 -1\n")
+        assert sp.nqptp_running(d)
+
+
+def test_entrypoint_uses_image_pyc_and_detaches_daemons():
+    """启动脚本：不把编译缓存改到数据目录（镜像里预编译好的才用得上）；
+    avahi、nqptp 两次 fork 挂到 tini 名下，退出了有人收"""
+    src = open(os.path.join(os.path.dirname(__file__), "..", "docker", "entrypoint.sh"), encoding="utf-8").read()
+    code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+    assert "PYTHONPYCACHEPREFIX" not in code
+    assert "unset PYTHONDONTWRITEBYTECODE" not in code
+    assert "( avahi-daemon" in code and "( nqptp" in code
+
+
+def test_login_failure_auto_restart_limited():
+    """开了“出问题自动重启”、密码填错：以前每次登录失败都重启容器，网页只能开几秒，改不回来。
+    账号本身的问题（密码错、要验证码）重启也没用，不重启；别的错误程序刚起来 10 分钟内也不重启"""
+    from miair import auth
+    assert not auth.should_restart_after_login_failure("70016", "", uptime=3600)
+    assert not auth.should_restart_after_login_failure("87001", "", uptime=3600)
+    assert not auth.should_restart_after_login_failure("", "missing userId", uptime=3600)
+    assert not auth.should_restart_after_login_failure("", "timeout", uptime=30)
+    assert auth.should_restart_after_login_failure("", "timeout", uptime=3600)
+
+
+def test_concurrent_device_list_requests_share_one_call():
+    """刚启动开了几个页面：同时来的取设备列表请求只打一次小米云"""
+    async def run(d):
+        app = _app(d)
+        calls = []
+
+        class Auth:
+            async def ensure_login(self):
+                pass
+
+            async def get_device_list(self, **kw):
+                calls.append(1)
+                await asyncio.sleep(0.1)
+                return [{"miotDID": "1"}]
+        app.auth = Auth()
+        res = await asyncio.gather(*(app.get_all_devices() for _ in range(4)))
+        assert all(r == [{"miotDID": "1"}] for r in res), res
+        assert len(calls) == 1, f"同时 4 个请求打了 {len(calls)} 次小米云"
     with tempfile.TemporaryDirectory() as d:
         asyncio.run(run(d))

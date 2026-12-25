@@ -47,6 +47,8 @@ class DLNARenderer:
 
         # 音量/静音
         self.volume = default_volume
+        self._volume_at = 0.0                  # 记着的音量上次从音箱读到 / 设好的时间
+        self._volume_refreshing = False
         self.mute = False
         self._pre_mute_volume = default_volume
 
@@ -543,6 +545,9 @@ class DLNARenderer:
             self._op_seq += 1
             my_op = self._op_seq
             want_uri = self.next_uri
+            # 先停音箱再放下一首要 1 秒多：先标成“切换中”，轮询读到“停了”不会再判一次自然播完又切一次
+            async with self._lock:
+                self.transport_state = TRANSPORT_STATE_TRANSITIONING
             # 先停止当前播放
             if self.abort_proxy_func:
                 self.abort_proxy_func(self.udn)
@@ -631,6 +636,7 @@ class DLNARenderer:
         if self._closed:
             return False
         self._op_seq += 1
+        my_op = self._op_seq
         async with self._lock:
             self._accumulated_time = 0.0
             self._play_start_time = time.time()
@@ -639,11 +645,29 @@ class DLNARenderer:
             play_url = self._video_play_url(0.0) or self.current_uri
             if play_url == self.current_uri and self.proxy_url_func:
                 play_url = self.proxy_url_func(self.current_uri, self.udn) or self.current_uri
+            async with self._lock:
+                if self._op_seq != my_op or self._closed:
+                    return False
+                self.transport_state = TRANSPORT_STATE_TRANSITIONING
             # 暂停后按上一首：暂停时屏蔽了代理，要放行
             self._unblock_proxy()
             ok = await self.speaker.play_url(play_url)
             if self._closed:
                 return False
+            # 和下一首一样：音箱真的放了，状态、宽限期、进度检查都要跟上
+            async with self._lock:
+                if self._op_seq != my_op:
+                    return False          # 等音箱回话时手机又按了别的
+                if ok:
+                    self.transport_state = TRANSPORT_STATE_PLAYING
+                    self._user_stopped = False
+                    self._play_start_time = time.time()
+                    self._play_grace_until = time.time() + 8.0
+                    if self._play_check_task:
+                        self._play_check_task.cancel()
+                    self._play_check_task = self._spawn(self._check_play_status())
+                else:
+                    self.transport_state = TRANSPORT_STATE_STOPPED
         await self.notify_state_change()
         return ok
 
@@ -719,15 +743,37 @@ class DLNARenderer:
         success = await self.speaker.set_volume(volume)
         if success:
             self.volume = volume
+            self._volume_at = time.time()
             if volume > 0:
                 self.mute = False
                 self._music_volume = volume
         return success
 
+    # 记着的音量多久算旧：旧了手机再查时，后台从音箱读一次
+    _VOLUME_STALE_SEC = 30.0
+
     async def get_volume(self) -> int:
         """获取音量：直接回记着的值。手机隔一两秒就查一次，以前每次都打小米云；
-        音箱上实际的音量由状态轮询（speaker_sync._sync_renderer_state）顺手更新进来"""
+        音箱上实际的音量由状态轮询（speaker_sync._sync_renderer_state）顺手更新进来。
+        轮询只在放歌时跑：刚连上、没在放时记着的是配置的默认值，这时后台读一次真的"""
+        if (self.speaker and not self._volume_refreshing
+                and time.time() - self._volume_at > self._VOLUME_STALE_SEC):
+            self._volume_refreshing = True
+            if self._spawn(self._refresh_volume()) is None:
+                self._volume_refreshing = False
         return self.volume
+
+    async def _refresh_volume(self):
+        try:
+            v = await self.speaker.get_volume()
+            if isinstance(v, int) and 0 < v <= 100 and not self.mute and v != self.volume:
+                self.volume = v
+                await self.notify_state_change()
+        except Exception as e:
+            log.debug(f"[{self.friendly_name}] 读音箱音量失败: {e!r}")
+        finally:
+            self._volume_at = time.time()      # 失败了也算读过，不一直打小米云
+            self._volume_refreshing = False
 
     async def set_mute(self, mute: bool) -> bool:
         """设置静音"""

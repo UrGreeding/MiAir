@@ -1,6 +1,7 @@
 """小米账号认证管理"""
 
 import asyncio
+import time
 import base64
 import hashlib
 import json
@@ -41,6 +42,19 @@ def _is_network_error(e: BaseException) -> bool:
     """连不上、超时、断开这类网络问题"""
     return isinstance(e, (aiohttp.ClientConnectionError, aiohttp.ServerTimeoutError,
                           asyncio.TimeoutError, ConnectionError, OSError))
+
+
+_PROCESS_START = time.monotonic()
+# 程序起来多久之后登录失败才自动重启（防止重启一轮又失败、一直重启，网页都打不开）
+AUTO_RESTART_MIN_UPTIME = 600
+
+
+def should_restart_after_login_failure(err_code: str, err_msg: str, uptime: float) -> bool:
+    """登录失败要不要自动重启：账号本身的问题（密码错、要验证码、要额外验证）重启也没用；
+    别的错误（网络等）只在程序已经跑了一阵之后才重启"""
+    if err_code in ("70016", "87001") or "captcha" in (err_msg or "").lower() or "userId" in (err_msg or ""):
+        return False
+    return uptime >= AUTO_RESTART_MIN_UPTIME
 
 
 class AuthManager:
@@ -208,7 +222,8 @@ class AuthManager:
                 else:
                     log.error(f"登录失败: {e}")
 
-                if self.config.auto_restart:
+                if self.config.auto_restart and should_restart_after_login_failure(
+                        err_code, err_msg, time.monotonic() - _PROCESS_START):
                     log.warning("检测到登录失败，正在尝试自动重启程序以恢复服务...")
                     from miair.web.api import _restart_process
                     try:

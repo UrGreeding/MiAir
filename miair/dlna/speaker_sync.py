@@ -88,6 +88,12 @@ class SpeakerSyncMixin:
         self, udn: str, renderer: DLNARenderer, status: dict
     ):
         """同步单个渲染器状态"""
+        if renderer._track_duration <= 0 and renderer.current_uri:
+            # 手机没给曲长：歌下好了就从文件头读一个（每首只读一次）。不知道曲长时
+            # 只能按“放了 10 秒以上就当放完”猜，被小爱打断也不续播
+            est = await self._estimate_duration(renderer.current_uri)
+            if est > 0 and renderer._track_duration <= 0:
+                renderer._track_duration = est
         volume_changed = self._sync_volume_from_status(renderer, status)
         speaker_status = status.get("status", 0)
         new_state = {
@@ -136,6 +142,7 @@ class SpeakerSyncMixin:
             return False
         changed = vol != renderer.volume
         renderer.volume = vol
+        renderer._volume_at = time.time()
         if status.get("status") == 1 and renderer.transport_state == TRANSPORT_STATE_PLAYING:
             # 只有在放歌时读到的才算放歌音量；被小爱打断时读到的是小爱的
             renderer._music_volume = vol

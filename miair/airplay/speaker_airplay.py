@@ -108,6 +108,11 @@ class SpeakerAirPlay:
     async def stop(self):
         """停止该音箱的 AirPlay 服务"""
         self._airplay_active = False
+        # 在途的“叫音箱播放 / 停止”回来一看号变了就放弃（不然后台重启后还会叫音箱放旧地址）
+        self._gen += 1
+        vt, self._vol_task = self._vol_task, None
+        if vt and not vt.done():
+            vt.cancel()
         if self._poll_task:
             self._poll_task.cancel()
             try:
@@ -414,6 +419,7 @@ class AirPlayManager:
                 # 已经存在，跳过
                 continue
 
+            speaker_airplay = None
             try:
                 speaker_airplay = SpeakerAirPlay(
                     self.hostname, controller, self._shared_zeroconf,
@@ -423,6 +429,12 @@ class AirPlayManager:
                 self.speaker_airplays[did] = speaker_airplay
             except Exception as e:
                 log.error(f"为音箱 {controller.speaker.get_dlna_name()} 启动 AirPlay 失败: {e}")
+                # 起到一半的（音频端口、端口槽）还回来，不然下次重启绑不上 5011
+                try:
+                    if speaker_airplay is not None:
+                        await speaker_airplay.stop()
+                except Exception as e2:
+                    log.warning(f"清理没起来的 AirPlay 出错: {e2!r}")
 
         log.info(f"共启动了 {len(self.speaker_airplays)} 个音箱的 AirPlay 服务")
 

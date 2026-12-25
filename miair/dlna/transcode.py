@@ -208,8 +208,10 @@ class TranscodeMixin:
         except asyncio.TimeoutError:
             log.error("视频取声音超时（20 秒没出数据）")
             return web.Response(status=504, text="Extract Timeout")
-        except (ConnectionError, asyncio.CancelledError):
-            pass  # 音箱断开 / 切歌
+        except ConnectionError:
+            pass  # 音箱断开
+        except asyncio.CancelledError:
+            raise  # 切歌、暂停、关服务中止了这个连接：下面杀掉 ffmpeg，再把取消传出去
         finally:
             if proc.returncode is None:
                 try:

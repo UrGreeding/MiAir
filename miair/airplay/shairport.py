@@ -103,10 +103,18 @@ def nqptp_running(proc_root: str = "/proc") -> bool:
     for pid in pids:
         try:
             with open(os.path.join(proc_root, pid, "comm")) as f:
-                if f.read().strip() == "nqptp":
-                    return True
+                if f.read().strip() != "nqptp":
+                    continue
         except OSError:
             continue
+        # 崩了没被收走的僵尸（状态 Z）名字还在，不算在跑
+        try:
+            with open(os.path.join(proc_root, pid, "stat")) as f:
+                if f.read().rsplit(")", 1)[-1].split()[:1] == ["Z"]:
+                    continue
+        except OSError:
+            pass
+        return True
     return False
 
 
@@ -341,7 +349,9 @@ class ShairportAirPlayServer:
 
         self.rtsp_port = self._want_port or _free_tcp_port()
         self._running = True
-        self._spawn()
+        # 起不来（写配置失败、内存不够）不抛出去：音频端口已经占了，抛出去就没人还了；
+        # 看守线程会接着试
+        self._spawn_safe()
         for target in (self._meta_loop, self._watch_loop, self._mdns_loop):
             t = threading.Thread(target=target, daemon=True)
             t.start()

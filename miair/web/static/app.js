@@ -626,6 +626,8 @@
     async function reloadSettingsInPlace(saved) {
         const keepExp = saved !== 'experimental' && experimentalDirty() ? snapshotExperimental() : null;
         const keepSel = saved !== 'selection' && selectionDirty();
+        // 刚存好的音箱这一块：基准作废，按存好的设置重画（不然页面上的值和旧基准比，一直算“有改动”）
+        if (saved === 'selection') _initialSelectedDids = null;
         initialLoaded = false;
         _lastDeviceListAt = Date.now();
         await fetchSetting(!keepSel);

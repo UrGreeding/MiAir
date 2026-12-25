@@ -191,6 +191,13 @@ class MediaProxyMixin:
             log.warning("Seek: 缓冲里没有数据")
             return None
 
+        # 同一首歌上次快进的结果不要了（马上要换成这次的）；再问一下放不放得下这次的结果
+        # （和原曲差不多大）。以前快进结果不算进总上限，连着快进两三次就可能把容器撑爆
+        self._drop_seek_buffers(original_url, keep=buffer_id)
+        if not self._buffer_memory_ok(len(src)):
+            log.warning(f"Seek: 内存不够放快进结果（约 {len(src)} 字节），不快进")
+            return None
+
         fmt = self._detect_audio_format(src)
         log.info(
             f"Seek 开始: {seek_seconds:.1f}/{duration:.1f}s, "
@@ -221,6 +228,10 @@ class MediaProxyMixin:
         seek_buf._complete_event.set()
 
         self._cleanup_old_buffers()
+        self._cleanup_by_memory(len(seeked_data))
+        if self._total_buffer_memory() + len(seeked_data) > self._max_buffer_memory:
+            log.warning(f"Seek: 内存不够放快进结果（{len(seeked_data)} 字节），不快进")
+            return None
         seek_bid = secrets.token_urlsafe(16)
         self._media_buffers[seek_bid] = seek_buf
         self._buffer_created_time[seek_bid] = time.time()
@@ -233,6 +244,56 @@ class MediaProxyMixin:
             f"(原 {buf.total_size}, seek {seek_seconds:.1f}/{duration:.1f}s)"
         )
         return url
+
+    async def _estimate_duration(self, url: str) -> float:
+        """已经下好的歌：用 ffmpeg 读文件头得到曲长（不解码，几十毫秒）；拿不到回 0。
+        每个缓冲只读一次"""
+        bid = self._url_to_buffer.get(url)
+        buf = self._media_buffers.get(bid) if bid else None
+        if not buf or not buf.download_complete or not buf.data:
+            return 0.0
+        cached = getattr(buf, "_duration_est", None)
+        if cached is not None:
+            return cached
+        buf._duration_est = 0.0
+        import re
+        import tempfile
+        data = buf.data
+        fd, path = tempfile.mkstemp(prefix="miair_probe_")
+        try:
+            def write():
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+            await asyncio.to_thread(write)
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-hide_banner", "-i", path,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE)
+            try:
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=10)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return 0.0
+            m = re.search(rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", err or b"")
+            if m:
+                h, mi, se = int(m.group(1)), int(m.group(2)), float(m.group(3))
+                buf._duration_est = h * 3600 + mi * 60 + se
+                log.info(f"手机没给曲长，从文件读出 {buf._duration_est:.1f}s")
+        except Exception as e:
+            log.debug(f"读曲长失败: {e!r}")
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return buf._duration_est
+
+    def _drop_seek_buffers(self, original_url: str, keep: str = ""):
+        """删掉这首歌以前快进生成的缓冲（原曲那个不动）"""
+        for bid, b in list(self._media_buffers.items()):
+            if bid != keep and b.remote_url == original_url and self._url_to_buffer.get(original_url) != bid:
+                self._remove_buffer(bid)
 
     def _protected_buffer_ids(self) -> set[str]:
         """正在用的原曲缓冲（各渲染器当前和下一首对应的那个），清理时不能删。

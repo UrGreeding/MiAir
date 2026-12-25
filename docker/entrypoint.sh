@@ -24,8 +24,10 @@ if [ "${MIAIR_AIRPLAY2:-1}" = "1" ] && command -v shairport-sync >/dev/null 2>&1
         echo "[entrypoint] dbus 启动失败：$(head -n 2 /tmp/dbus.err | tr '\n' ' ')"
     fi
 
-    # 前台模式丢后台，失败原因留在 /tmp/avahi.log（--daemonize 时报错进 syslog，看不到）
-    avahi-daemon --no-chroot --no-drop-root >/tmp/avahi.log 2>&1 &
+    # 前台模式丢后台，失败原因留在 /tmp/avahi.log（--daemonize 时报错进 syslog，看不到）。
+    # 套一层子 shell：它马上退出，avahi 挂到 1 号进程 tini 名下，退出了由 tini 收；
+    # 不套的话下面 exec 成 python 后它是 python 的子进程，被 MiAir 重启 avahi 时杀掉就成了僵尸
+    ( avahi-daemon --no-chroot --no-drop-root >/tmp/avahi.log 2>&1 & )
     i=0
     while [ $i -lt 20 ] && ! avahi-daemon --check >/dev/null 2>&1; do sleep 0.25; i=$((i + 1)); done
     if avahi-daemon --check >/dev/null 2>&1; then
@@ -36,9 +38,9 @@ if [ "${MIAIR_AIRPLAY2:-1}" = "1" ] && command -v shairport-sync >/dev/null 2>&1
     fi
 
     if command -v nqptp >/dev/null 2>&1; then
-        nqptp >/tmp/nqptp.log 2>&1 &
+        ( nqptp >/tmp/nqptp.log 2>&1 & )       # 同上，挂到 tini 名下
         sleep 0.5
-        if kill -0 $! 2>/dev/null; then
+        if grep -qx nqptp /proc/[0-9]*/comm 2>/dev/null; then
             echo "[entrypoint] nqptp 已启动"
         else
             echo "[entrypoint] nqptp 启动失败（UDP 319/320 被占用？）："
@@ -47,9 +49,8 @@ if [ "${MIAIR_AIRPLAY2:-1}" = "1" ] && command -v shairport-sync >/dev/null 2>&1
     fi
 fi
 
-# 编译缓存放到配置目录（映射在宿主上，重启、换镜像都还在）：镜像里不带 .pyc 省空间，
-# 不缓存的话每次启动都要重新编译，.10 上要多花 6 秒多 CPU。换了镜像源文件变了会自动重编。
-export PYTHONPYCACHEPREFIX="${MIAIR_PYCACHE:-$CONF/.pycache}"
-unset PYTHONDONTWRITEBYTECODE
+# 编译缓存（.pyc）镜像里已经预编译好了，直接用（换了镜像第一次启动也不用重编）。
+# 以前放在配置目录 conf/.pycache，现在用不上了，删掉
+rm -rf "$CONF/.pycache"
 
 exec python /app/miair.py --conf-path "$CONF"

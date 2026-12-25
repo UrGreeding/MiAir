@@ -732,6 +732,7 @@ def test_get_volume_no_cloud_call():
     async def run():
         srv, r, sp = _setup()
         r.volume = 42
+        r._volume_at = time.time()       # 刚从音箱读过（旧了会在后台读一次，见下一个测试）
         xml, code = await handle_soap_request(r, RC, "GetVolume", {"InstanceID": "0"})
         await srv.stop()
         return xml, code, sp.vol_calls
@@ -897,3 +898,174 @@ if __name__ == "__main__":
                 fail += 1
                 print("失败", n, type(e).__name__, str(e)[:300])
     print(f"通过 {ok}，失败 {fail}")
+
+
+# ---------------------------------------------------------------- 第 1 轮检查补的
+
+def test_previous_track_updates_state_like_next():
+    """暂停后按上一首：音箱真的放了，手机也要看到“在放”；要有宽限期、要起进度检查"""
+    async def run():
+        srv, r, sp = _setup()
+        await r.set_av_transport_uri("http://192.0.2.1/a.mp3", "")
+        r.transport_state = rmod.TRANSPORT_STATE_PLAYING
+        await r.pause()
+        assert r._user_stopped
+        ok = await r.previous_track()
+        state, stopped = r.transport_state, r._user_stopped
+        grace = r._play_grace_until - time.time()
+        has_check = r._play_check_task is not None
+        r.close()
+        await srv.stop()
+        assert ok
+        assert state == rmod.TRANSPORT_STATE_PLAYING, f"上一首放了，状态还是 {state}"
+        assert not stopped, "还记着“用户暂停”，轮询不会把状态改回在放"
+        assert grace > 5, "没有宽限期，音箱加载那几秒会被当成被打断"
+        assert has_check, "没起进度检查"
+    asyncio.run(run())
+
+
+def test_previous_track_aborted_by_newer_op():
+    """上一首叫音箱放的时候手机按了停止：回来后不能再改成“在放”"""
+    async def run():
+        srv, r, sp = _setup()
+        await r.set_av_transport_uri("http://192.0.2.1/a.mp3", "")
+        r.transport_state = rmod.TRANSPORT_STATE_PLAYING
+        orig = sp.play_url
+
+        async def play_url(url):
+            r._op_seq += 1                       # 等音箱回话时来了新操作（停止）
+            r.transport_state = rmod.TRANSPORT_STATE_STOPPED
+            return await orig(url)
+        sp.play_url = play_url
+        await r.previous_track()
+        state = r.transport_state
+        r.close()
+        await srv.stop()
+        assert state == rmod.TRANSPORT_STATE_STOPPED, f"新操作之后又被改成了 {state}"
+    asyncio.run(run())
+
+
+def test_next_track_marks_transitioning_while_stopping():
+    """切下一首那 1 秒（先停音箱再放）：状态先改成切换中，轮询不会再判一次“自然播完”又切一次"""
+    async def run():
+        srv, r, sp = _setup()
+        await r.set_av_transport_uri("http://192.0.2.1/a.mp3", "")
+        await r.set_next_av_transport_uri("http://192.0.2.1/b.mp3", "")
+        r.transport_state = rmod.TRANSPORT_STATE_PLAYING
+        seen = []
+        orig = sp.stop
+
+        async def stop(**kw):
+            seen.append(r.transport_state)
+            return await orig(**kw)
+        sp.stop = stop
+        await r.next_track()
+        r.close()
+        await srv.stop()
+        assert seen and seen[0] == rmod.TRANSPORT_STATE_TRANSITIONING, seen
+    asyncio.run(run())
+
+
+def test_get_volume_reads_real_volume_once():
+    """手机刚连上就查音量：先回记着的，同时在后台从音箱读一次真的；30 秒内不再读"""
+    from miair.dlna.soap_handler import handle_soap_request
+
+    async def run():
+        srv, r, sp = _setup()
+        r.volume = 50                         # 配置里的默认值，不是音箱真实音量（假音箱是 30）
+        await handle_soap_request(r, RC, "GetVolume", {"InstanceID": "0"})
+        await asyncio.sleep(0.05)
+        v1 = r.volume
+        for _ in range(5):
+            await handle_soap_request(r, RC, "GetVolume", {"InstanceID": "0"})
+        await asyncio.sleep(0.05)
+        calls = sp.vol_calls
+        r.close()
+        await srv.stop()
+        return v1, calls
+    v1, calls = asyncio.run(run())
+    assert v1 == 30, f"一直回默认音量 {v1}，不是音箱真实的 30"
+    assert calls == 1, f"读了 {calls} 次小米云"
+
+
+def test_repeated_seek_keeps_one_seek_buffer_and_respects_cap():
+    """连着快进：同一首歌旧的快进结果要先删掉；放不下就不快进（以前快进结果不算进总内存上限）"""
+    from miair.dlna.media_buffer import MediaBuffer
+
+    async def run():
+        srv, r, sp = _setup()
+        size = 3 * 1024 * 1024
+
+        async def fake_ffmpeg(data, secs, ct):
+            return b"\x01" * (size - 1000)
+        srv._ffmpeg_seek = fake_ffmpeg
+        a = "http://192.0.2.1/a.flac"
+        r.current_uri = a                                 # 原曲正在用，不能删
+        buf = MediaBuffer(a)
+        buf.data = bytearray(b"\x02" * size)
+        buf.total_size = size
+        buf.download_complete = True
+        buf._complete_event.set()
+        srv._media_buffers["b1"] = buf
+        srv._url_to_buffer[a] = "b1"
+        srv._max_buffer_memory = 7 * 1024 * 1024          # 原曲 + 一份快进结果放得下，两份放不下
+        u1 = await srv.create_seek_url(a, 10.0, 100.0, UDN)
+        u2 = await srv.create_seek_url(a, 20.0, 100.0, UDN)
+        n_seek = sum(1 for bid, b in srv._media_buffers.items() if b.remote_url == a and bid != "b1")
+        total = srv._total_buffer_memory()
+        srv._max_buffer_memory = 4 * 1024 * 1024          # 连一份快进结果都放不下了
+        u3 = await srv.create_seek_url(a, 30.0, 100.0, UDN)
+        total3 = srv._total_buffer_memory()
+        r.close()
+        await srv.stop()
+        return u1, u2, n_seek, total, u3, total3
+    u1, u2, n_seek, total, u3, total3 = asyncio.run(run())
+    assert u1 and u2
+    assert n_seek == 1, f"同一首歌留着 {n_seek} 份快进结果"
+    assert total <= 7 * 1024 * 1024, total
+    assert u3 is None and total3 <= 4 * 1024 * 1024 + 3 * 1024 * 1024, (u3, total3)
+
+
+def test_device_server_stop_aborts_active_streams():
+    """关 DLNA 服务时先断开正在推流的连接（取声音的 ffmpeg 一直在推，等网页框架关要超时）"""
+    async def run():
+        srv, r, sp = _setup()
+        t = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+        srv._active_proxy_tasks.setdefault(UDN, set()).add(t)
+        r.close()
+        await srv.stop()
+        await asyncio.sleep(0)
+        return t.cancelled()
+    assert asyncio.run(run()), "关服务时没断开正在推流的连接"
+
+
+def test_extract_cancel_propagates():
+    """取声音的连接被中止：杀掉 ffmpeg 后要把“取消”传出去，不能当成正常结束回一个没准备好的响应"""
+    import inspect
+    from miair.dlna import transcode
+    src = inspect.getsource(transcode)
+    assert "except (ConnectionError, asyncio.CancelledError):" not in src
+
+
+def test_unknown_duration_estimated_from_buffer():
+    """手机没给曲长：歌下好后用 ffmpeg 从文件头读出曲长；放到一半被小爱打断照样续播"""
+    from miair.dlna.media_buffer import MediaBuffer
+
+    async def run():
+        srv, r, sp = _setup(Cfg())
+        _playing(r, 0.0, 15.0)                          # 不知道曲长，放了 15 秒
+        buf = MediaBuffer(r.current_uri)
+        buf.data = bytearray(_make_audio(30))
+        buf.total_size = len(buf.data)
+        buf.download_complete = True
+        buf._complete_event.set()
+        srv._media_buffers["b1"] = buf
+        srv._url_to_buffer[r.current_uri] = "b1"
+        await srv._sync_renderer_state(UDN, r, {"status": 0})
+        dur, queued = r._track_duration, UDN in srv._resume_tasks
+        r.close()
+        await srv.stop()
+        return dur, queued
+    dur, queued = asyncio.run(run())
+    assert 28 <= dur <= 32, f"没读出曲长: {dur}"
+    assert queued, "放到一半被打断，却当成放完了，没续播"
