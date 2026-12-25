@@ -128,7 +128,7 @@ class _Speaker:
         self.calls.append(("play", url))
         return True
 
-    async def stop(self):
+    async def stop(self, **kw):              # 快进前只停一次：stop(also_pause=False)
         self.calls.append(("stop",))
         return True
 

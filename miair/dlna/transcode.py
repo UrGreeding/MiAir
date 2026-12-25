@@ -42,9 +42,11 @@ class TranscodeMixin:
         return self._ffmpeg_path
 
     async def _ffmpeg_seek(
-        self, data: bytearray, seek_seconds: float, content_type: str
-    ) -> bytearray | None:
-        """用 ffmpeg 生成从 seek 位置开始的有效音频流"""
+        self, data: bytes | bytearray, seek_seconds: float, content_type: str
+    ) -> bytes | None:
+        """用 ffmpeg 生成从 seek 位置开始的有效音频流。
+
+        临时文件的写/读（最多 40MB）放到线程里做，不卡事件循环；读出来直接用 bytes，不再复制"""
         ffmpeg = self._check_ffmpeg()
         if not ffmpeg:
             return None
@@ -64,20 +66,21 @@ class TranscodeMixin:
 
         in_fd, in_path = tempfile.mkstemp(suffix=suffix, prefix="miair_si_")
         out_fd, out_path = tempfile.mkstemp(suffix=suffix, prefix="miair_so_")
+        os.close(in_fd)
+        os.close(out_fd)
         proc = None
         try:
-            with os.fdopen(in_fd, "wb") as f:
-                f.write(data)
-            os.close(out_fd)
+            await asyncio.to_thread(self._write_file, in_path, data)
 
             proc = await asyncio.create_subprocess_exec(
                 ffmpeg, "-y",
+                "-hide_banner", "-loglevel", "error", "-nostdin",
                 "-ss", str(seek_seconds),
                 "-i", in_path,
                 "-c", "copy",
                 "-f", out_fmt,
                 out_path,
-                stdout=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
@@ -85,8 +88,7 @@ class TranscodeMixin:
             if proc.returncode != 0:
                 return None
 
-            with open(out_path, "rb") as f:
-                result = bytearray(f.read())
+            result = await asyncio.to_thread(self._read_file, out_path)
             return result if len(result) > 0 else None
 
         except asyncio.TimeoutError:
@@ -154,10 +156,31 @@ class TranscodeMixin:
         if request.method == "HEAD":
             return web.Response(status=200, headers={"Content-Type": "audio/mpeg"})
 
+        # 登记到本音箱的活跃连接：暂停/停止/切歌时 abort_proxy_for_renderer 能把它取消，
+        # finally 里会杀 ffmpeg（以前没登记，ffmpeg 一直跑到音箱自己断开）
+        if udn:
+            current_task = asyncio.current_task()
+            tasks = self._active_proxy_tasks.setdefault(udn, set())
+            tasks.add(current_task)
+            current_task.add_done_callback(
+                lambda t: self._active_proxy_tasks.get(udn, set()).discard(t))
+
         ffmpeg = self._check_ffmpeg() or "ffmpeg"
         proc = await asyncio.create_subprocess_exec(
             *self.extract_cmd(ffmpeg, remote_url, start),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        # stderr 在后台一直读掉（只留最后一点用来报错），不读的话 ffmpeg 报错多时管道写满会卡住
+        err_tail = bytearray()
+
+        async def drain_stderr():
+            while True:
+                line = await proc.stderr.read(4096)
+                if not line:
+                    return
+                err_tail.extend(line)
+                del err_tail[:-1024]
+        err_task = asyncio.get_running_loop().create_task(drain_stderr())
         response = web.StreamResponse(status=200, headers={
             "Content-Type": "audio/mpeg", "Cache-Control": "no-cache", "Connection": "close"})
         sent = 0
@@ -165,7 +188,11 @@ class TranscodeMixin:
         try:
             first = await asyncio.wait_for(proc.stdout.read(65536), timeout=20)
             if not first:
-                err = (await proc.stderr.read()).decode("utf-8", "ignore")[:300]
+                try:
+                    await asyncio.wait_for(asyncio.shield(err_task), timeout=2)
+                except Exception:
+                    pass
+                err = bytes(err_tail).decode("utf-8", "ignore")[-300:]
                 log.error(f"视频取声音失败: {err}")
                 return web.Response(status=502, text="Extract Failed")
             await response.prepare(request)
@@ -193,17 +220,22 @@ class TranscodeMixin:
                     await asyncio.wait_for(proc.wait(), timeout=5)
                 except Exception:
                     pass
+            err_task.cancel()
             log.info(f"视频取声音结束，已送 {sent // 1024} KB")
         return response
 
     async def _convert_buffer_to_wav(self, buf: MediaBuffer) -> bool:
         """将缓冲中的音频一次性转换为 WAV (PCM) 格式
-        
+
         WAV 转码极快（纯解码+写PCM），一首5分钟的歌通常1-2秒内完成。
-        转完后直接替换缓冲数据，后续当普通文件提供服务。
+        转好的 WAV 留在临时文件里（buf._wav_path），代理直接发文件；缓冲里还是原来的数据
+        （快进也用原数据，小得多）。以前把 WAV 读进内存再复制一份，40MB 的 FLAC 峰值 160MB。
+        临时文件在缓冲清理（MediaBuffer.cleanup）时删。
         """
         if buf._converted:
             return True
+        if getattr(self, "_stopped", False):
+            return False
         if buf._converting:
             # 另一个请求正在转码，等待完成
             try:
@@ -222,11 +254,10 @@ class TranscodeMixin:
         input_path = None
         output_path = None
         
+        keep_output = False
         try:
-            import tempfile
-            
             # 写入临时输入文件（异步避免大文件写入阻塞事件循环）
-            with tempfile.NamedTemporaryFile(suffix='.input', delete=False) as f:
+            with tempfile.NamedTemporaryFile(suffix='.input', prefix="miair_wi_", delete=False) as f:
                 input_path = f.name
             await asyncio.to_thread(self._write_file, input_path, buf.data)
             output_path = input_path + '.wav'
@@ -250,7 +281,8 @@ class TranscodeMixin:
             
             process = await asyncio.create_subprocess_exec(
                 *cmd,
-                stdout=asyncio.subprocess.PIPE,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE
             )
             
@@ -281,22 +313,27 @@ class TranscodeMixin:
                 log.error("WAV 转码未产生输出文件")
                 return False
             
-            # 异步读取转码结果（避免大文件读取阻塞事件循环）
-            wav_data = await asyncio.to_thread(self._read_file, output_path)
-            
-            if not wav_data:
+            wav_size = os.path.getsize(output_path)
+            if not wav_size:
                 log.error("WAV 转码输出文件为空")
                 return False
-            
-            # 替换缓冲数据
-            buf.data = bytearray(wav_data)
-            buf.total_size = len(buf.data)
-            buf.content_type = "audio/wav"
+            if not buf.download_complete:
+                # 转码期间缓冲被清掉了（切歌/停服）：结果不要了
+                return False
+
+            # 不读进内存：记下文件路径，代理直接从文件发
+            if buf._wav_path:
+                try:
+                    os.unlink(buf._wav_path)
+                except OSError:
+                    pass
+            buf._wav_path = output_path
             buf._converted = True
-            
+            keep_output = True
+
             log.info(
-                f"WAV 转码完成: {buf.total_size} bytes "
-                f"(原 {original_size} bytes, {buf.total_size / max(original_size, 1):.1f}x)"
+                f"WAV 转码完成: {wav_size} bytes "
+                f"(原 {original_size} bytes, {wav_size / max(original_size, 1):.1f}x)，从临时文件发"
             )
             return True
             
@@ -304,8 +341,8 @@ class TranscodeMixin:
             log.error(f"WAV 转码异常: {e}")
             return False
         finally:
-            # 清理临时文件和状态
-            for p in (input_path, output_path):
+            # 清理临时文件和状态（转好的 WAV 留给代理发）
+            for p in (input_path, None if keep_output else output_path):
                 if p:
                     try:
                         os.unlink(p)

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import re
 import secrets
 import time
@@ -15,13 +16,65 @@ log = logging.getLogger("miair")
 
 # 最多同时保留的音频缓冲数（含 seek 缓冲）
 _MAX_BUFFERS = 10
+# 快进时等原曲下完最多等这么久（秒）；手机的 Seek 请求在等着回，不能太长
+_SEEK_WAIT = 15.0
+# 下载没完时快进：目标位置后面至少还要有这么多已下好的数据才用
+_SEEK_READY_MARGIN = 512 * 1024
 
 
 class MediaProxyMixin:
     """从 DeviceServer 拆出来的方法（原样搬过来），DeviceServer 继承它"""
 
-    def _get_proxy_session(self) -> aiohttp.ClientSession:
-        """获取/创建用于下载的持久 session，带连接池限制和超时"""
+    def _spawn_bg(self, coro) -> asyncio.Task:
+        """起后台任务并留引用（不留引用的任务可能半路被回收），stop() 时统一取消"""
+        task = asyncio.get_running_loop().create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    def _total_buffer_memory(self) -> int:
+        return sum(len(b.data) for b in self._media_buffers.values())
+
+    def _buffer_memory_ok(self, extra: int) -> bool:
+        """下载往内存里再放 extra 字节前问一下：超了总上限先清不在用的，还超就不行"""
+        if getattr(self, "_stopped", False):
+            return False
+        if self._total_buffer_memory() + extra <= self._max_buffer_memory:
+            return True
+        self._cleanup_by_memory(extra)
+        return self._total_buffer_memory() + extra <= self._max_buffer_memory
+
+    def _drop_stale_downloads(self, keep_url: str = ""):
+        """快速切歌时：不是任何音箱当前/下一首、还没下完的缓冲删掉（会停掉下载）。
+        以前旧歌一直在后台下，切几首内存就叠起来了"""
+        protected = self._protected_buffer_ids()
+        for bid, buf in list(self._media_buffers.items()):
+            if bid in protected or buf.download_complete or buf.error:
+                continue
+            if keep_url and buf.remote_url == keep_url:
+                continue
+            log.info(f"切歌了，停掉没用的下载: {buf.remote_url[:80]}")
+            self._remove_buffer(bid)
+
+    def _new_buffer(self, remote_url: str) -> tuple[str, MediaBuffer] | tuple[None, None]:
+        """新建一个原曲缓冲并开始下载；服务停了返回 (None, None)"""
+        if getattr(self, "_stopped", False):
+            return None, None
+        self._drop_stale_downloads(keep_url=remote_url)
+        self._cleanup_old_buffers()
+        buffer_id = secrets.token_urlsafe(16)
+        buf = MediaBuffer(remote_url)
+        buf.memory_guard = self._buffer_memory_ok
+        self._media_buffers[buffer_id] = buf
+        self._url_to_buffer[remote_url] = buffer_id
+        self._buffer_created_time[buffer_id] = time.time()
+        self._spawn_bg(buf.start_download(self._get_proxy_session()))
+        return buffer_id, buf
+
+    def _get_proxy_session(self) -> aiohttp.ClientSession | None:
+        """获取/创建用于下载的持久 session，带连接池限制和超时；服务停了返回 None"""
+        if getattr(self, "_stopped", False):
+            return None
         if not self._proxy_session or self._proxy_session.closed:
             connector = aiohttp.TCPConnector(
                 limit=50,  # 连接池上限（默认100太大，10太小会卡住多线程下载）
@@ -35,21 +88,20 @@ class MediaProxyMixin:
 
     def start_buffering(self, remote_url: str):
         """预缓冲：在 SetAVTransportURI 时提前开始下载"""
+        if getattr(self, "_stopped", False):
+            return
         if remote_url in self._url_to_buffer:
             buf = self._media_buffers.get(self._url_to_buffer[remote_url])
             if buf and not buf.error:
+                self._drop_stale_downloads(keep_url=remote_url)
                 return  # 已在缓冲
-        self._cleanup_old_buffers()
-        buffer_id = secrets.token_urlsafe(16)
-        buf = MediaBuffer(remote_url)
-        self._media_buffers[buffer_id] = buf
-        self._url_to_buffer[remote_url] = buffer_id
-        self._buffer_created_time[buffer_id] = time.time()
-        asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
-        log.info(f"预缓冲已启动: {remote_url[:80]}...")
+        if self._new_buffer(remote_url)[0]:
+            log.info(f"预缓冲已启动: {remote_url[:80]}...")
 
-    def create_proxy_url(self, remote_url: str, udn: str = "") -> str:
-        """为远端 URL 创建本地代理 URL（复用已有缓冲或新建）"""
+    def create_proxy_url(self, remote_url: str, udn: str = "") -> str | None:
+        """为远端 URL 创建本地代理 URL（复用已有缓冲或新建）；服务停了返回 None"""
+        if getattr(self, "_stopped", False):
+            return None
         buffer_id = self._url_to_buffer.get(remote_url)
         if buffer_id and buffer_id in self._media_buffers:
             buf = self._media_buffers[buffer_id]
@@ -63,13 +115,9 @@ class MediaProxyMixin:
                 return remote_url          # 太大的不缓冲，音箱直接拉原地址
 
         # 创建新缓冲
-        self._cleanup_old_buffers()
-        buffer_id = secrets.token_urlsafe(16)
-        buf = MediaBuffer(remote_url)
-        self._media_buffers[buffer_id] = buf
-        self._url_to_buffer[remote_url] = buffer_id
-        self._buffer_created_time[buffer_id] = time.time()   # 以前漏了：按时间的清理永远清不到
-        asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
+        buffer_id, buf = self._new_buffer(remote_url)
+        if not buffer_id:
+            return None
 
         token = secrets.token_urlsafe(16)
         self._proxy_tokens[token] = (buffer_id, 0, udn)
@@ -79,11 +127,16 @@ class MediaProxyMixin:
     async def create_seek_url(
         self, original_url: str, seek_seconds: float, duration: float, udn: str = ""
     ) -> str | None:
-        """为 Seek 创建格式正确的音频代理 URL（支持 FLAC/MP3 等）"""
-        if duration <= 0 or seek_seconds < 0:
+        """为 Seek 创建格式正确的音频代理 URL（支持 FLAC/MP3 等）。
+
+        duration <= 0 表示不知道曲长：只用 ffmpeg 按秒定位，不按比例截（比例算不准，
+        会从错误的位置放）；ffmpeg 不行就返回 None，调用方从头放。服务停了返回 None。"""
+        if getattr(self, "_stopped", False):
+            return None
+        if seek_seconds < 0:
             log.warning(f"Seek: 无效的时间参数 {seek_seconds}/{duration}")
             return None
-        if seek_seconds >= duration:
+        if duration > 0 and seek_seconds >= duration:
             log.warning(f"Seek: 时间超出范围 {seek_seconds}/{duration}")
             return None
 
@@ -93,41 +146,52 @@ class MediaProxyMixin:
         # 找不到缓冲（或者已经被清掉）就新建一个
         if buf is None:
             log.info("Seek: 未找到缓冲，尝试创建新缓冲...")
-            self._cleanup_old_buffers()
-            buffer_id = secrets.token_urlsafe(16)
-            buf = MediaBuffer(original_url)
-            self._media_buffers[buffer_id] = buf
-            self._url_to_buffer[original_url] = buffer_id
-            self._buffer_created_time[buffer_id] = time.time()
-            # 启动下载
-            asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
+            buffer_id, buf = self._new_buffer(original_url)
+            if not buffer_id:
+                return None
             log.info("Seek: 已启动新缓冲下载")
 
         if buf.error:
             log.warning(f"Seek: 缓冲出错: {buf.error}")
             return None
 
-        # 等缓冲下完（最多 15 秒）。以前新建缓冲后马上看 total_size，
+        # 等缓冲下完（有上限）。以前新建缓冲后马上看 total_size，
         # 那时还没拿到响应头，必定是 0，快进直接失败
         if not buf.download_complete:
             log.info("Seek: 等待缓冲完成...")
             try:
-                await asyncio.wait_for(buf._complete_event.wait(), timeout=15.0)
+                await asyncio.wait_for(buf._complete_event.wait(), timeout=_SEEK_WAIT)
             except asyncio.TimeoutError:
-                log.warning("Seek: 缓冲等待超时，尝试使用当前可用数据")
-                # 如果缓冲未完成但有足够数据（至少2MB），继续处理
-                if len(buf.data) < 2 * 1024 * 1024:
-                    log.warning(f"Seek: 缓冲数据不足 ({len(buf.data)} bytes)")
-                    return None
+                pass
+        if getattr(self, "_stopped", False):
+            return None
         if buf.error:
             log.warning(f"Seek: 缓冲出错: {buf.error}")
             return None
-        if not buf.data:
+
+        partial = not buf.download_complete
+        if partial:
+            # 还没下完：只有目标位置落在“从头连续下好”的范围里才用，而且只用下好的那段。
+            # 以前看 len(data) >= 2MB 就用，可分段下载一开始就整块预分配，
+            # 拿的是带空洞（全 0）的数据
+            ready = buf.contiguous_bytes
+            if duration <= 0 or buf.total_size <= 0:
+                log.warning("Seek: 还没下完，又不知道曲长/大小，没法判断目标位置下好没有")
+                return None
+            target = int(buf.total_size * seek_seconds / duration)
+            if target + _SEEK_READY_MARGIN > ready:
+                log.warning(f"Seek: 目标位置还没下到（目标约 {target}，已连续下好 {ready}）")
+                return None
+            log.warning(f"Seek: 缓冲没下完，先用已下好的 {ready} 字节（后面会提前结束）")
+            # 复制一份：下载还在往原来的 bytearray 里追加，不能拿它给线程去写文件
+            src = bytes(memoryview(buf.data)[:ready])
+        else:
+            src = buf.data
+        if not src:
             log.warning("Seek: 缓冲里没有数据")
             return None
 
-        seek_ratio = seek_seconds / duration
-        fmt = self._detect_audio_format(buf.data)
+        fmt = self._detect_audio_format(src)
         log.info(
             f"Seek 开始: {seek_seconds:.1f}/{duration:.1f}s, "
             f"格式={fmt}, content_type={buf.content_type}, "
@@ -135,13 +199,14 @@ class MediaProxyMixin:
         )
 
         # 1) 尝试 ffmpeg（最可靠）
-        seeked_data = await self._ffmpeg_seek(
-            buf.data, seek_seconds, buf.content_type
-        )
+        seeked_data = await self._ffmpeg_seek(src, seek_seconds, buf.content_type)
+        if getattr(self, "_stopped", False):
+            return None
 
-        # 2) 回退: 格式感知的纯 Python seek
-        if seeked_data is None:
-            seeked_data = self._format_seek(buf.data, seek_ratio, buf.content_type)
+        # 2) 回退: 格式感知的纯 Python seek（按比例截）。不知道曲长、或者只有半截数据时
+        #    比例是错的，不做
+        if seeked_data is None and duration > 0 and not partial:
+            seeked_data = self._format_seek(src, seek_seconds / duration, buf.content_type)
 
         if seeked_data is None or len(seeked_data) == 0:
             log.warning(f"Seek: 无法生成有效的 seeked 音频数据 (格式={fmt})")
@@ -201,9 +266,9 @@ class MediaProxyMixin:
         # 按内存上限清理
         self._cleanup_by_memory()
 
-    def _cleanup_by_memory(self):
-        """清理缓冲直到总内存用量低于上限（正在用的原曲不清）"""
-        total_mem = sum(len(buf.data) for buf in self._media_buffers.values())
+    def _cleanup_by_memory(self, extra: int = 0):
+        """清理缓冲直到总内存用量（加上马上要放的 extra）低于上限（正在用的原曲不清）"""
+        total_mem = self._total_buffer_memory() + extra
         if total_mem <= self._max_buffer_memory:
             return
         candidates = self._cleanup_candidates()
@@ -378,6 +443,12 @@ class MediaProxyMixin:
             log.error(f"音频缓冲未就绪: {buf.error}")
             return web.Response(status=502, text="Buffer Error")
 
+        # 转好的 WAV 在临时文件里：直接发文件（aiohttp 自带 Range），不放进内存。
+        # 以前读进内存再复制一份 bytearray，40MB 的 FLAC 转出来峰值 160MB，128MB 的容器扛不住
+        wav_path = buf._wav_path
+        if wav_path and base_offset == 0 and os.path.exists(wav_path):
+            return web.FileResponse(wav_path, headers={"Content-Type": "audio/wav"})
+
         data = buf.data
         total_file_size = len(data)
         content_type = buf.content_type
@@ -417,13 +488,16 @@ class MediaProxyMixin:
             response = web.StreamResponse(status=200, headers=resp_headers)
 
         bytes_sent = 0
+        # 用 memoryview 切片发，不再每块复制两次（data[a:b] 一次、bytes() 一次）。
+        # 发的时候 data 不会被原地改：只有下完的缓冲才发，之后清理/转码都是换新对象
+        mv = memoryview(data)
         try:
             await response.prepare(request)
             pos = actual_start
             end = actual_start + content_length
             while pos < end:
                 chunk_end = min(pos + 65536, end)
-                chunk = bytes(data[pos:chunk_end])
+                chunk = mv[pos:chunk_end]
                 await response.write(chunk)
                 bytes_sent += len(chunk)
                 pos = chunk_end
@@ -470,10 +544,11 @@ class MediaProxyMixin:
         
         await response.prepare(request)
         pos = 0
+        mv = memoryview(data)
         try:
             while pos < content_length:
                 chunk_end = min(pos + 65536, content_length)
-                chunk = bytes(data[pos:chunk_end])
+                chunk = mv[pos:chunk_end]
                 await response.write(chunk)
                 pos = chunk_end
             await response.write_eof()

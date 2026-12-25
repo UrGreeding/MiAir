@@ -89,7 +89,9 @@ def test_auto_resume_respects_user_pause():
         srv.renderers = {"u": r}
         t = asyncio.create_task(srv._auto_resume_after_delay("u", 0.3))
         await asyncio.sleep(0.1)
-        r._last_control_time = time.time()             # 手机按了暂停（控制操作）
+        # 手机按了暂停：改变状态的指令会记 _last_user_op_time（手机的查询只刷新
+        # _last_control_time，不算用户操作，见 test_dlna_round2）
+        r._last_user_op_time = time.time()
         await t
         assert not played, "你按了暂停，到点还是自动续播了"
     asyncio.run(run())

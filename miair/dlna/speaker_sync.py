@@ -15,6 +15,11 @@ from miair.dlna.renderer import DLNARenderer
 
 log = logging.getLogger("miair")
 
+# 播放位置离曲末不到这么多秒时音箱停了，算自然播完
+_NATURAL_END_MARGIN = 3.0
+# 不知道曲长时：一直正常在放、至少放了这么久才停，算自然播完
+_UNKNOWN_DURATION_MIN_PLAY = 10.0
+
 
 class SpeakerSyncMixin:
     """从 DeviceServer 拆出来的方法（原样搬过来），DeviceServer 继承它"""
@@ -83,6 +88,7 @@ class SpeakerSyncMixin:
         self, udn: str, renderer: DLNARenderer, status: dict
     ):
         """同步单个渲染器状态"""
+        volume_changed = self._sync_volume_from_status(renderer, status)
         speaker_status = status.get("status", 0)
         new_state = {
             0: TRANSPORT_STATE_STOPPED,
@@ -90,26 +96,24 @@ class SpeakerSyncMixin:
             2: TRANSPORT_STATE_PAUSED,
         }.get(speaker_status, TRANSPORT_STATE_STOPPED)
 
-        if renderer.transport_state == new_state:
-            return
-
         old_state = renderer.transport_state
-
-        # TRANSITIONING 保护：play()/seek() 正在执行中，轮询结果是过时的，跳过同步
-        if old_state == TRANSPORT_STATE_TRANSITIONING:
-            return
-
-        # 宽限期内：音箱还没真正开始播放（转码中），不覆盖 PLAYING 状态
-        if (
-            renderer._play_grace_until > 0
-            and time.time() < renderer._play_grace_until
-            and old_state == TRANSPORT_STATE_PLAYING
-            and new_state != TRANSPORT_STATE_PLAYING
-        ):
-            return
-
-        # 跳过从 PAUSED 到 PLAYING 的状态更新
-        if old_state == TRANSPORT_STATE_PAUSED and new_state == TRANSPORT_STATE_PLAYING:
+        skip = (
+            renderer.transport_state == new_state
+            # TRANSITIONING 保护：play()/seek() 正在执行中，轮询结果是过时的，跳过同步
+            or old_state == TRANSPORT_STATE_TRANSITIONING
+            # 宽限期内：音箱还没真正开始播放（转码中），不覆盖 PLAYING 状态
+            or (
+                renderer._play_grace_until > 0
+                and time.time() < renderer._play_grace_until
+                and old_state == TRANSPORT_STATE_PLAYING
+                and new_state != TRANSPORT_STATE_PLAYING
+            )
+            # 跳过从 PAUSED 到 PLAYING 的状态更新
+            or (old_state == TRANSPORT_STATE_PAUSED and new_state == TRANSPORT_STATE_PLAYING)
+        )
+        if skip:
+            if volume_changed:
+                await renderer.notify_state_change()       # 音箱上调了音量，告诉手机
             return
 
         renderer.transport_state = new_state
@@ -119,6 +123,38 @@ class SpeakerSyncMixin:
 
         await renderer.notify_state_change()
         log.info(f"[{renderer.friendly_name}] 状态同步: {log_message}")
+
+    @staticmethod
+    def _sync_volume_from_status(renderer: DLNARenderer, status: dict) -> bool:
+        """轮询拿到的音量记下来（手机查 GetVolume 直接回这个，不再每次打小米云）。
+        返回音量有没有变。读到 0 不信：get_status 缺字段时也是 0，静音由 SetMute 自己管"""
+        try:
+            vol = int(status.get("volume", 0))
+        except (TypeError, ValueError):
+            return False
+        if not 0 < vol <= 100 or renderer.mute:
+            return False
+        changed = vol != renderer.volume
+        renderer.volume = vol
+        if status.get("status") == 1 and renderer.transport_state == TRANSPORT_STATE_PLAYING:
+            # 只有在放歌时读到的才算放歌音量；被小爱打断时读到的是小爱的
+            renderer._music_volume = vol
+        return changed
+
+    def _is_natural_end(self, renderer: DLNARenderer, old_state: str) -> bool:
+        """音箱从“放着”变成“停了”，是放完了还是被打断（叫了小爱等）？
+        - 知道曲长：放到离曲末不到 3 秒算放完，之前就停了算打断
+        - 不知道曲长：之前一直在正常放（PLAYING，不在刚开始的宽限期里）且放了一阵，算放完。
+          当成打断的话续播会从头再放，永远循环；当成放完最多是被小爱打断后手机切到下一首"""
+        if old_state != TRANSPORT_STATE_PLAYING:
+            return False
+        elapsed = renderer._accumulated_time
+        if renderer._play_start_time > 0:
+            elapsed += time.time() - renderer._play_start_time
+        duration = renderer._track_duration
+        if duration > 0:
+            return elapsed >= duration - _NATURAL_END_MARGIN
+        return elapsed >= _UNKNOWN_DURATION_MIN_PLAY
 
     def _handle_state_transition(
         self, udn: str, renderer: DLNARenderer,
@@ -134,6 +170,25 @@ class SpeakerSyncMixin:
         if new_state == TRANSPORT_STATE_PLAYING and old_state == TRANSPORT_STATE_PAUSED:
             renderer._play_start_time = time.time()
             return f"{old_state} -> {new_state}"
+
+        if new_state == TRANSPORT_STATE_STOPPED and self._is_natural_end(renderer, old_state):
+            # 自然播完：报 STOPPED、位置放在曲末（手机据此判断放完、自己切下一首），不续播
+            if renderer._track_duration > 0:
+                renderer._accumulated_time = renderer._track_duration
+            elif renderer._play_start_time > 0:
+                renderer._accumulated_time += time.time() - renderer._play_start_time
+            renderer._play_start_time = 0.0
+            renderer._stuck_paused_since = 0.0
+            if renderer._play_check_task:
+                renderer._play_check_task.cancel()
+                renderer._play_check_task = None
+            if udn in self._resume_tasks:
+                self._resume_tasks.pop(udn).cancel()
+            if renderer.next_uri:
+                # 手机预设了下一首：直接切（和快放完时 _check_play_status 的做法一样）
+                renderer._spawn(renderer.next_track())
+                return f"{old_state} -> {new_state} (自然播完，切下一首)"
+            return f"{old_state} -> {new_state} (自然播完)"
 
         if new_state == TRANSPORT_STATE_STOPPED and old_state in (
             TRANSPORT_STATE_PLAYING, TRANSPORT_STATE_PAUSED
@@ -155,9 +210,12 @@ class SpeakerSyncMixin:
                 if udn in self._resume_tasks:
                     self._resume_tasks[udn].cancel()
                 delay = self.config.resume_delay_seconds
-                self._resume_tasks[udn] = asyncio.create_task(
-                    self._auto_resume_after_delay(udn, delay)
-                )
+                task = asyncio.create_task(self._auto_resume_after_delay(udn, delay))
+                self._resume_tasks[udn] = task
+                # 跑完自己从字典里拿掉（只拿掉自己，免得把后来排的新任务删了）
+                task.add_done_callback(
+                    lambda t, u=udn: self._resume_tasks.pop(u, None)
+                    if self._resume_tasks.get(u) is t else None)
                 log.info(
                     f"[{renderer.friendly_name}] 将在 {delay} 秒后自动恢复播放"
                 )
@@ -171,16 +229,24 @@ class SpeakerSyncMixin:
 
     async def _auto_resume_after_delay(self, udn: str, delay: int):
         """实验性功能：延迟后自动恢复播放"""
+        # 手机有没有动过，看两样：渲染器的操作序号（设地址/播放/暂停/停止/快进/切歌都会加）
+        # 和“改变状态的指令”时间（还包括调音量）。手机每秒的 GetPositionInfo 等查询、
+        # 续订事件都不算——以前用 _last_control_time，查询也刷新它，续播永远不触发
+        def user_touched(r, seq0, t0) -> bool:
+            return (getattr(r, "_op_seq", 0) != seq0
+                    or getattr(r, "_last_user_op_time", 0.0) > t0)
+
         try:
             scheduled_at = time.time()
             r0 = self.renderers.get(udn)
             music_vol = getattr(r0, "_music_volume", None) if r0 else None
+            seq0 = getattr(r0, "_op_seq", 0)
             await asyncio.sleep(delay)
             renderer = self.renderers.get(udn)
-            if not renderer:
+            if not renderer or renderer is not r0:
                 return
-            if getattr(renderer, "_last_control_time", 0.0) > scheduled_at:
-                # 等的这几秒里手机自己按过暂停/播放等，以手机为准
+            if user_touched(renderer, seq0, scheduled_at):
+                # 等的这几秒里手机自己按过暂停/播放/调音量等，以手机为准
                 log.info(f"[{renderer.friendly_name}] 等待期间手机有操作，不自动续播")
                 return
 
@@ -188,17 +254,14 @@ class SpeakerSyncMixin:
             if renderer.transport_state == TRANSPORT_STATE_PAUSED:
                 log.info(f"[{renderer.friendly_name}] 自动恢复播放")
                 ok = await renderer.play()
+                seq1 = getattr(renderer, "_op_seq", 0)          # play() 自己加了一次
                 if ok and music_vol is not None:
                     # 小爱说话用它自己的音量，续播后音箱停在那个音量，设回放歌时的
                     await asyncio.sleep(0.5)
-                    if renderer._last_control_time <= scheduled_at:
+                    if not user_touched(renderer, seq1, scheduled_at):
                         if await renderer.set_volume(music_vol):
                             log.info(f"[{renderer.friendly_name}] 续播后音量设回 {music_vol}%")
                             await renderer.notify_state_change()
-            
-            # 清除任务引用
-            if udn in self._resume_tasks:
-                del self._resume_tasks[udn]
         except asyncio.CancelledError:
             # 任务被取消，正常情况
             pass

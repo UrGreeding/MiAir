@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
-import threading
+import os
+import re
+from typing import Callable
 
 import aiohttp
 
@@ -41,10 +43,29 @@ class MediaBuffer:
         self._converted: bool = False   # 已转换标志
         self._convert_event = asyncio.Event()  # 转换完成事件
         self._supports_range: bool = False  # 服务器是否支持Range请求
+        # 分段下载时每段的 (起点, 终点) 和已写入字节数；单线程下载时为 None（数据按顺序追加）
+        self._chunks: list[tuple[int, int]] | None = None
+        self._chunk_done: list[int] = []
+        # 由 DeviceServer 设置：再放 n 字节进内存行不行（所有缓冲加起来不超上限）
+        self.memory_guard: Callable[[int], bool] | None = None
+        # 要转 WAV 的音箱：转好的 WAV 放这个临时文件，直接从文件发（不放内存）
+        self._wav_path: str | None = None
 
     @property
     def downloaded_size(self) -> int:
         return len(self.data)
+
+    @property
+    def contiguous_bytes(self) -> int:
+        """从头开始连续下好的字节数。分段下载一开始就整块预分配，len(data) 不代表下了多少"""
+        if self.download_complete or self._chunks is None:
+            return len(self.data)
+        n = 0
+        for (start, end), done in zip(self._chunks, self._chunk_done):
+            n += done
+            if done < end - start + 1:
+                break
+        return n
 
     async def start_download(self, session: aiohttp.ClientSession):
         """启动后台下载任务"""
@@ -154,6 +175,12 @@ class MediaBuffer:
                     self.error = TOO_BIG
                     log.info("音频超过缓冲上限，不缓冲，让音箱直接拉原地址")
                     return
+                if self.memory_guard and not self.memory_guard(len(chunk)):
+                    # 所有缓冲加起来超了总内存上限（容器只有 128MB）
+                    self.data = bytearray()
+                    self.error = TOO_BIG
+                    log.info("缓冲总内存到上限，这首不缓冲，让音箱直接拉原地址")
+                    return
                 self.data.extend(chunk)
 
         if not self.total_size:
@@ -174,16 +201,22 @@ class MediaBuffer:
         for i in range(0, total_size, chunk_size):
             end = min(i + chunk_size - 1, total_size - 1)
             chunks.append((i, end))
-        
-        # 初始化数据缓冲区
-        self.data = bytearray(total_size)
-        # 保护 bytearray 并发写入的锁
-        write_lock = threading.Lock()
-        
-        # 并发下载所有分块
+
+        if self.memory_guard and not self.memory_guard(total_size):
+            self.error = TOO_BIG
+            log.info("缓冲总内存到上限，这首不缓冲，让音箱直接拉原地址")
+            return
+
+        # 初始化数据缓冲区（整块预分配；真正下好多少看 contiguous_bytes）
+        data = bytearray(total_size)
+        self.data = data
+        self._chunk_done = [0] * len(chunks)
+        self._chunks = chunks
+
+        # 并发下载所有分块（都在事件循环里跑，写同一个 bytearray 的不同段，不需要锁）
         semaphore = asyncio.Semaphore(_DOWNLOAD_THREADS)
-        
-        async def download_chunk(start: int, end: int):
+
+        async def download_chunk(idx: int, start: int, end: int) -> bool:
             async with semaphore:
                 headers = {
                     "User-Agent": _UA,
@@ -196,21 +229,40 @@ class MediaBuffer:
                         timeout=aiohttp.ClientTimeout(total=120, connect=10),
                         allow_redirects=True,
                     ) as resp:
-                        if resp.status not in (200, 206):
-                            log.error(f"分块下载失败: HTTP {resp.status}")
+                        # 只接 206 且 Content-Range 正好是要的那段：以前 200 也接，
+                        # 服务器不管 Range 回整个文件时切片赋值把缓冲撑大、数据全乱
+                        if resp.status != 206:
+                            log.warning(f"分块下载: 服务器回 HTTP {resp.status}，不是分段")
                             return False
-                        
-                        # 读取数据并写入缓冲区（加锁保护）
-                        chunk_data = await resp.read()
-                        with write_lock:
-                            self.data[start:start + len(chunk_data)] = chunk_data
+                        m = re.match(r"bytes\s+(\d+)-(\d+)/", resp.headers.get("Content-Range", ""))
+                        if not m or int(m.group(1)) != start or int(m.group(2)) != end:
+                            log.warning(
+                                f"分块下载: Content-Range 不对 "
+                                f"({resp.headers.get('Content-Range')!r}，要 {start}-{end})")
+                            return False
+                        # 边读边写进预分配的缓冲，不再整段读出来再复制
+                        pos = start
+                        with memoryview(data) as mv:
+                            async for piece in resp.content.iter_chunked(65536):
+                                n = len(piece)
+                                if pos + n > end + 1:
+                                    log.warning(f"分块下载: 数据比要的长 ({start}-{end})")
+                                    return False
+                                mv[pos:pos + n] = piece
+                                pos += n
+                                self._chunk_done[idx] = pos - start
+                        if pos != end + 1:
+                            log.warning(f"分块下载: 数据不完整 {pos - start}/{end - start + 1}")
+                            return False
                         return True
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
                     log.error(f"分块下载失败 ({start}-{end}): {e}")
                     return False
-        
+
         # 启动所有下载任务
-        tasks = [download_chunk(start, end) for start, end in chunks]
+        tasks = [download_chunk(i, start, end) for i, (start, end) in enumerate(chunks)]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         
         # 检查是否所有分块都下载成功
@@ -224,6 +276,8 @@ class MediaBuffer:
         else:
             # 有分块下载失败，尝试使用单线程重新下载
             log.warning(f"多线程下载部分失败 ({success_count}/{len(chunks)})，回退到单线程")
+            self._chunks = None
+            self._chunk_done = []
             self.data = bytearray()  # 清空缓冲区
             await self._do_single_thread_download(session)
 
@@ -246,114 +300,14 @@ class MediaBuffer:
             self.data = bytearray()
 
     def cleanup(self):
-        """清理：取消下载任务、释放内存"""
+        """清理：取消下载任务、释放内存、删掉转好的 WAV 临时文件"""
         if self._download_task and not self._download_task.done():
             self._download_task.cancel()
         self.data = bytearray()
         self.download_complete = False
-
-    async def convert_to_mp3(self) -> bool:
-        """将音频转换为mp3格式（用于不支持无损格式的音箱）"""
-        # 检查是否已经转换过或正在转换
-        if self._converted:
-            return True
-        if self._converting:
-            # 使用 Event 等待转换完成，最多60秒
+        path, self._wav_path = self._wav_path, None
+        if path:
             try:
-                await asyncio.wait_for(self._convert_event.wait(), timeout=60)
-            except asyncio.TimeoutError:
+                os.unlink(path)
+            except OSError:
                 pass
-            return self._converted
-        
-        # 检查是否已经是mp3
-        if self.content_type == "audio/mpeg" or self.content_type == "audio/mp3":
-            self._converted = True
-            return True
-        
-        self._converting = True
-        input_path = None
-        output_path = None
-        
-        try:
-            import tempfile
-            import os
-            
-            # 创建临时文件
-            with tempfile.NamedTemporaryFile(suffix='.input', delete=False) as input_file:
-                input_path = input_file.name
-                input_file.write(self.data)
-            
-            output_path = input_path + '.mp3'
-            
-            # 使用ffmpeg转换 - 优化参数提高速度
-            cmd = [
-                'ffmpeg', '-y', 
-                '-i', input_path,
-                '-vn',  # 禁用视频
-                '-codec:a', 'libmp3lame',
-                '-q:a', '5',  # 降低质量以提高速度 (0=最高质量, 9=最低)
-                '-ar', '44100',  # 标准采样率
-                '-ac', '2',  # 立体声
-                '-threads', '0',  # 使用所有可用线程
-                output_path
-            ]
-            
-            log.info(f"开始转换音频为mp3: {self.content_type} ({len(self.data)} bytes)")
-            
-            # 使用异步执行避免阻塞
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(), 
-                    timeout=60
-                )
-            except asyncio.TimeoutError:
-                try:
-                    process.kill()
-                except Exception:
-                    pass
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except (asyncio.TimeoutError, Exception):
-                    log.warning("ffmpeg转换进程杀死后等待超时")
-                log.error("ffmpeg转换超时")
-                return False
-            
-            if process.returncode != 0:
-                stderr_str = stderr.decode('utf-8', errors='ignore') if stderr else ""
-                log.error(f"ffmpeg转换失败: {stderr_str[:200]}")
-                return False
-            
-            # 读取转换后的文件
-            with open(output_path, 'rb') as f:
-                converted_data = f.read()
-            
-            # 更新数据
-            original_size = len(self.data)
-            self.data = bytearray(converted_data)
-            self.total_size = len(self.data)
-            self.content_type = "audio/mpeg"
-            self._converted = True
-            
-            log.info(f"音频转换完成: {self.total_size} bytes (原 {original_size} bytes)")
-            return True
-            
-        except Exception as e:
-            log.error(f"音频转换失败: {e}")
-            return False
-        finally:
-            # 统一清理临时文件和状态
-            import os
-            for p in (input_path, output_path):
-                if p:
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
-            self._converting = False
-            self._convert_event.set()

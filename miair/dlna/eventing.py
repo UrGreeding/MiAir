@@ -10,6 +10,9 @@ from xml.sax.saxutils import escape
 
 log = logging.getLogger("miair")
 
+# 每台渲染器最多留这么多订阅：手机反复重连只订不退时，满了踢掉最老的
+_MAX_SUBSCRIPTIONS = 32
+
 
 class Subscription:
     """一个事件订阅"""
@@ -38,6 +41,8 @@ class EventManager:
         self._cleanup_task: asyncio.Task | None = None
         self._session: aiohttp.ClientSession | None = None
         self._session_idle_since: float = 0.0  # session 空闲开始时间
+        # 正在发的 NOTIFY 任务，留引用免得发到一半被回收
+        self._tasks: set[asyncio.Task] = set()
         _SESSION_IDLE_TIMEOUT = 300  # session 空闲 5 分钟后关闭
 
     def _get_session(self) -> aiohttp.ClientSession:
@@ -59,6 +64,13 @@ class EventManager:
     def subscribe(self, callback_url: str, timeout: int = 1800) -> str:
         """创建新订阅"""
         sid = f"uuid:{uuid.uuid4()}"
+        # 先清过期的，还满就踢最老的（dict 按加入顺序，前面的老）
+        for old in [k for k, v in self._subscriptions.items() if v.expired]:
+            del self._subscriptions[old]
+        while len(self._subscriptions) >= _MAX_SUBSCRIPTIONS:
+            old = next(iter(self._subscriptions))
+            del self._subscriptions[old]
+            log.info(f"订阅太多，踢掉最老的: SID={old}")
         self._subscriptions[sid] = Subscription(sid, callback_url, timeout)
         log.info(f"新订阅: SID={sid} callback={callback_url} timeout={timeout}s")
         return sid
@@ -91,7 +103,8 @@ class EventManager:
                 continue
             # fire-and-forget: 创建任务但不等待，避免慢订阅者阻塞事件通知
             task = asyncio.create_task(self._send_notify(sub, event_xml))
-            task.add_done_callback(lambda t: None)  # 阻止未捕获异常警告
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
         for sid in expired_sids:
             del self._subscriptions[sid]
@@ -140,6 +153,9 @@ class EventManager:
 
     async def stop(self):
         """停止事件管理器"""
+        for t in list(self._tasks):
+            t.cancel()
+        self._tasks.clear()
         if self._cleanup_task:
             self._cleanup_task.cancel()
             try:

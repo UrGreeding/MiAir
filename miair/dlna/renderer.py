@@ -87,6 +87,39 @@ class DLNARenderer:
         self._stuck_paused_since: float = 0.0
         # 标记是否已应用过默认音量（避免切歌时重复重置）
         self._volume_initialized: bool = False
+        # 手机最后一次发“改变状态”的指令（播放/暂停/调音量等，不含 Get* 查询）的时间；
+        # 自动续播用它判断等待期间手机有没有动过
+        self._last_user_op_time: float = 0.0
+        # close() 之后为 True：服务在关停，所有操作直接返回、不再叫音箱、不再建任务
+        self._closed: bool = False
+        # 自己起的零散任务（自动切歌、默认音量、通知等），留引用免得被回收，close() 时一起取消
+        self._tasks: set[asyncio.Task] = set()
+
+    def _spawn(self, coro) -> asyncio.Task | None:
+        """起一个后台任务并留引用；关了就不再起"""
+        if self._closed:
+            coro.close()
+            return None
+        task = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def close(self):
+        """服务关停时调用（同步）：之后 play/seek/切歌都直接返回 False，取消自己的任务"""
+        self._closed = True
+        self._op_seq += 1          # 正在准备的播放回来一看序号变了也会放弃
+        if self._play_check_task:
+            self._play_check_task.cancel()
+            self._play_check_task = None
+        for t in list(self._tasks):
+            t.cancel()
+        self._tasks.clear()
+
+    def _unblock_proxy(self):
+        """要叫音箱去拉地址之前放行代理（暂停/切歌时 abort 会把本音箱加进屏蔽名单，拉了会 403）"""
+        if self.resume_proxy_func:
+            self.resume_proxy_func(self.udn)
 
     # 视频格式扩展名列表
     VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.m4v', '.3gp', '.ts', '.mts', '.m2ts'}
@@ -169,16 +202,17 @@ class DLNARenderer:
                     if near_end_count >= 2:
                         log.info(f"[{self.friendly_name}] 歌曲即将结束，剩余 {self._track_duration - current_position:.1f} 秒")
                         # 主动触发下一曲
-                        asyncio.get_running_loop().create_task(self.next_track())
+                        self._spawn(self.next_track())
                         break
                 else:
                     near_end_count = 0
 
     async def play(self) -> bool:
         """开始播放 (DLNA Play)"""
+        if self._closed:
+            return False
         # 恢复代理访问（暂停时会屏蔽，此处解除以便音箱重新拉取音频）
-        if self.resume_proxy_func:
-            self.resume_proxy_func(self.udn)
+        self._unblock_proxy()
 
         needs_transcode = self._needs_transcode()
         play_url = None
@@ -215,14 +249,16 @@ class DLNARenderer:
                 play_url = video_url
                 log.info(f"[{self.friendly_name}] 视频取声音 URL: {play_url}")
             elif self.proxy_url_func:
-                play_url = self.proxy_url_func(self.current_uri, self.udn)
+                play_url = self.proxy_url_func(self.current_uri, self.udn) or self.current_uri
                 log.info(f"[{self.friendly_name}] 代理 URL: {play_url}")
 
             # 有累计播放时间就要从那里继续（快进）；生成快进地址要等缓冲、跑 ffmpeg，
             # 可能几十秒，放到锁外做（和 seek() 一样），不然这段时间状态轮询、暂停都被卡住
             need_seek = resume_position > 0 and self.seek_url_func and not video_url
             seek_uri = self.current_uri
-            track_duration = self._track_duration if self._track_duration > 0 else 3600.0
+            # 不知道曲长就传 0：快进只用 ffmpeg 按秒定位，不按比例截（以前按 3600 秒算比例，
+            # 从错误的位置放）；ffmpeg 不行就从头放
+            track_duration = self._track_duration if self._track_duration > 0 else 0.0
 
         seek_url = None
         if need_seek:
@@ -230,6 +266,8 @@ class DLNARenderer:
             seek_url = await self.seek_url_func(seek_uri, resume_position, track_duration, self.udn)
 
         async with self._lock:
+            if self._closed:
+                return False
             if self._op_seq != my_op:
                 # 等快进地址期间手机又发了停止/暂停/换歌，以后来的为准
                 log.info(f"[{self.friendly_name}] 播放准备期间有新操作，放弃这次播放")
@@ -261,6 +299,8 @@ class DLNARenderer:
 
         # 发送实际播放指令
         async with self._lock:
+            if self._closed:
+                return False
             if self._op_seq != my_op:
                 # 准备期间（seek 等缓冲、转码）手机又发了停止/暂停/换歌，以后来的为准
                 log.info(f"[{self.friendly_name}] 播放准备期间有新操作，放弃这次播放")
@@ -269,14 +309,16 @@ class DLNARenderer:
                 self._play_grace_until = 0.0
                 return False
             success = await self.speaker.play_url(play_url)
+            if self._closed:
+                return False
             if success:
                 self.transport_state = TRANSPORT_STATE_PLAYING
                 self._play_start_time = time.time()
                 if not needs_transcode:
                     self._play_grace_until = time.time() + 8.0
                 log.info(f"[{self.friendly_name}] 播放成功")
-                self._play_check_task = asyncio.create_task(self._check_play_status())
-                asyncio.create_task(self._apply_default_volume())
+                self._play_check_task = self._spawn(self._check_play_status())
+                self._spawn(self._apply_default_volume())
             else:
                 self.transport_state = TRANSPORT_STATE_STOPPED
                 self._play_grace_until = 0.0
@@ -397,6 +439,8 @@ class DLNARenderer:
         耗时的 seek_url_func 调用在锁外执行，避免长时间持有锁导致
         轮询任务阻塞和位置计算混乱。
         """
+        if self._closed:
+            return False
         if unit == "REL_TIME":
             seconds = self._parse_time(target)
             # 记下操作序号：等快进地址的几秒里手机按了停止/暂停/换歌，拿到地址后就不再叫音箱放
@@ -414,13 +458,16 @@ class DLNARenderer:
                 async with self._lock:
                     duration = self._track_duration
                     current_uri = self.current_uri
-                if duration > 0 and current_uri:
+                # 不知道曲长（duration=0）也试：快进地址那边只用 ffmpeg 按秒定位，不按比例截
+                if current_uri and (duration <= 0 or seconds < duration):
                     seek_url = await self.seek_url_func(
                         current_uri, seconds, duration, self.udn
                     )
 
             # 然后在锁内修改状态
             async with self._lock:
+                if self._closed:
+                    return False
                 if self._op_seq != my_op:
                     log.info(f"[{self.friendly_name}] Seek to {target} 期间有了新操作（停止/暂停/换歌），这次快进作废")
                     return False
@@ -436,29 +483,40 @@ class DLNARenderer:
                     
                     self.transport_state = TRANSPORT_STATE_TRANSITIONING
                     
-                    # 如果当前正在播放，先停止
+                    # 如果当前正在播放，先停止（马上就要放新地址，只停一次不再暂停，少叫一次小米云）
                     if was_playing:
-                        await self.speaker.stop()
-                    
+                        await self.speaker.stop(also_pause=False)
+                    if self._closed:
+                        return False
+
+                    # 暂停时快进：暂停把本音箱屏蔽了，不放行的话音箱拉快进地址会 403
+                    self._unblock_proxy()
                     success = await self.speaker.play_url(seek_url)
+                    if self._closed:
+                        return False
                     if success:
                         self._accumulated_time = seconds
                         
                         # 如果之前是暂停状态，seek后暂停在当前位置
                         if was_paused:
                             await self.speaker.pause()
+                            # 和 pause() 一样重新屏蔽，防止不理暂停的型号接着拉
+                            if self.abort_proxy_func:
+                                self.abort_proxy_func(self.udn)
                             self._play_start_time = 0.0
                             self.transport_state = TRANSPORT_STATE_PAUSED
                             log.info(f"[{self.friendly_name}] Seek 成功（保持暂停）")
                         else:
                             self._play_start_time = time.time()
                             self.transport_state = TRANSPORT_STATE_PLAYING
+                            # 音箱加载新地址要几秒，这段时间轮询读到“停了”不算
+                            self._play_grace_until = time.time() + 8.0
                             log.info(f"[{self.friendly_name}] Seek 成功")
                     else:
                         self.transport_state = TRANSPORT_STATE_STOPPED
                         log.error(f"[{self.friendly_name}] Seek 播放失败")
                     # 在锁外发送通知
-                    asyncio.get_running_loop().create_task(self.notify_state_change())
+                    self._spawn(self.notify_state_change())
                     return success
 
                 # 拿不到快进地址：正在播（或正在准备播）时音箱还在原位置放，
@@ -477,8 +535,10 @@ class DLNARenderer:
             return True
         return False
 
-    async def next_track(self):
+    async def next_track(self) -> bool:
         """播放下一曲"""
+        if self._closed:
+            return False
         if self.next_uri:
             self._op_seq += 1
             my_op = self._op_seq
@@ -491,10 +551,12 @@ class DLNARenderer:
                 log.info(f"[{self.friendly_name}] 已停止当前播放，准备切换到下一曲")
                 # 增加延迟到 1.0s，确保音箱完全停止播放并清空硬件缓存
                 await asyncio.sleep(1.0)
+            if self._closed:
+                return False
             if self._op_seq != my_op or self.next_uri != want_uri:
                 # 等音箱停的这 1 秒里手机自己换了歌/停了，不能再用旧的「下一首」盖掉
                 log.info(f"[{self.friendly_name}] 切下一曲期间有新操作，放弃自动切歌")
-                return
+                return False
 
             # 更新播放信息
             self.current_uri = self.next_uri
@@ -508,36 +570,46 @@ class DLNARenderer:
             self._current_is_video = (self._is_video_uri(self.current_uri)
                                       or self._is_video_metadata(self.current_uri_metadata))
 
+            success = False
             if self.speaker:
                 play_url = self._video_play_url(0.0) or self.current_uri
                 if play_url == self.current_uri and self.proxy_url_func:
-                    play_url = self.proxy_url_func(self.current_uri, self.udn)
+                    play_url = self.proxy_url_func(self.current_uri, self.udn) or self.current_uri
                 async with self._lock:
-                    if self._op_seq != my_op:
-                        return
+                    if self._op_seq != my_op or self._closed:
+                        return False
                     self.transport_state = TRANSPORT_STATE_TRANSITIONING
+                # 上面 abort 把本音箱加进了屏蔽名单，叫音箱拉新歌前要放行，不然 403
+                self._unblock_proxy()
                 success = await self.speaker.play_url(play_url)
+                if self._closed:
+                    return False
                 async with self._lock:
                     if success:
                         self.transport_state = TRANSPORT_STATE_PLAYING
                         self._play_start_time = time.time()
+                        # 音箱加载新歌要几秒，这段时间轮询读到“停了”不算
+                        self._play_grace_until = time.time() + 8.0
                         # 启动播放状态检查任务
                         if self._play_check_task:
                             self._play_check_task.cancel()
                             self._play_check_task = None
-                        self._play_check_task = asyncio.create_task(self._check_play_status())
+                        self._play_check_task = self._spawn(self._check_play_status())
                     else:
                         self.transport_state = TRANSPORT_STATE_STOPPED
         else:
             # 没有预设下一首 — 模拟"自然播完"信号
             # 将位置设到曲末，让控制端判定为自然结束并自动推进播放列表
             # 先停止当前播放，确保不会卡在最后三秒
+            success = True
             if self.speaker:
                 await self.speaker.stop()
                 log.info(f"[{self.friendly_name}] 已停止当前播放，模拟自然播完")
                 # 添加短暂延迟，确保音箱完全停止播放
                 await asyncio.sleep(0.5)
-            
+            if self._closed:
+                return False
+
             async with self._lock:
                 if self._track_duration > 0:
                     self._accumulated_time = self._track_duration
@@ -552,18 +624,28 @@ class DLNARenderer:
                 f"模拟自然播完 (位置={self._format_time(self._accumulated_time)})"
             )
         await self.notify_state_change()
+        return success
 
-    async def previous_track(self):
+    async def previous_track(self) -> bool:
         """上一曲 (重新播放当前曲)"""
+        if self._closed:
+            return False
+        self._op_seq += 1
         async with self._lock:
             self._accumulated_time = 0.0
             self._play_start_time = time.time()
+        ok = True
         if self.speaker and self.current_uri:
             play_url = self._video_play_url(0.0) or self.current_uri
             if play_url == self.current_uri and self.proxy_url_func:
-                play_url = self.proxy_url_func(self.current_uri, self.udn)
-            await self.speaker.play_url(play_url)
+                play_url = self.proxy_url_func(self.current_uri, self.udn) or self.current_uri
+            # 暂停后按上一首：暂停时屏蔽了代理，要放行
+            self._unblock_proxy()
+            ok = await self.speaker.play_url(play_url)
+            if self._closed:
+                return False
         await self.notify_state_change()
+        return ok
 
     async def set_next_av_transport_uri(self, uri: str, metadata: str = ""):
         """设置下一首的 URI"""
@@ -643,15 +725,9 @@ class DLNARenderer:
         return success
 
     async def get_volume(self) -> int:
-        """获取音量"""
-        if not self.speaker:
-            return self.volume
-        vol = await self.speaker.get_volume()
-        self.volume = vol
-        if self.transport_state == TRANSPORT_STATE_PLAYING and vol > 0:
-            # 只有在放歌时读到的才算放歌音量；被小爱打断时读到的是小爱的
-            self._music_volume = vol
-        return vol
+        """获取音量：直接回记着的值。手机隔一两秒就查一次，以前每次都打小米云；
+        音箱上实际的音量由状态轮询（speaker_sync._sync_renderer_state）顺手更新进来"""
+        return self.volume
 
     async def set_mute(self, mute: bool) -> bool:
         """设置静音"""
