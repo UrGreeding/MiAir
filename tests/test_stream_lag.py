@@ -563,6 +563,48 @@ def test_source_gap_keeps_speaker_fed():
     assert abs(extra) < 0.3, f"收到的声音比真实时间多/少了 {extra:+.2f}s（补的静音没扣回来）"
 
 
+async def _late_start_run(first_audio_after: float):
+    """音箱连上了，手机过一会儿才出第一声（AirPlay 2 刚开始要先缓冲），量第一声之前音箱收到多少静音"""
+    srv = asm.AudioStreamServer("127.0.0.1", 0)
+    await srv.start()
+    srv.start_streaming()
+    stop = threading.Event()
+
+    def produce():
+        time.sleep(first_audio_after)
+        t0, i = time.monotonic(), 1                     # 从 1 起编号：0 号块全是 0，和静音分不出
+        while not stop.is_set():
+            srv.write_pcm(_chunk(i)); i += 1
+            d = t0 + (i - 1) * CHUNK_SEC - time.monotonic()
+            if d > 0:
+                time.sleep(d)
+    th = threading.Thread(target=produce, daemon=True)
+    r, w = await _open_speaker(srv.port)
+    d = _Dechunk(r)
+    try:
+        await d.read(44)
+        th.start()
+        silent = 0
+        while True:
+            blk = await asyncio.wait_for(d.read(4), 5)
+            if blk != b"\x00\x00\x00\x00":
+                return silent / BPS
+            silent += 4
+    finally:
+        stop.set()
+        w.close()
+        srv.stop_streaming()
+        await srv.stop()
+
+
+def test_no_silence_before_first_audio():
+    """2026-12-25 21:09：AirPlay 开始放，手机 0.9 秒后才出第一声，miair 先塞给音箱 0.88 秒静音，
+    声音来了是照实时速度来的、扣不回来，整首歌都比歌词晚这么多。
+    还没出过声时音箱等着就行（它还没开始放，等一下不会卡），不该补静音"""
+    silent = asyncio.run(_late_start_run(0.9))
+    assert silent < 0.1, f"第一声之前音箱收到了 {silent:.2f}s 静音，整首歌都会晚这么多"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

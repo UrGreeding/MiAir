@@ -492,7 +492,10 @@ class AudioStreamServer:
             bps = self._bytes_per_sec()
             frame = self._channels * self._sample_width
             keep = int(_GAP_KEEP_SEC * bps)
-            last_rx = time.monotonic()     # 上次收到声音的时间
+            # 上次收到声音的时间。还没出过声时是 None：音箱还没开始放，等一下不会卡，不补静音
+            # （以前从连上算起，AirPlay 2 开头要缓冲零点几秒，先塞给音箱一截静音，
+            # 声音来了是照实时速度来的、扣不回来，整首歌都晚这么多；2026-12-25 21:09 塞了 0.88 秒）
+            last_rx = None
             filled_upto = None             # 断档中：静音补到了哪个时间点
             debt = 0                       # 补了还没扣回的静音（字节）
             filled_ms = 0
@@ -529,12 +532,15 @@ class AudioStreamServer:
                         continue
                     now = time.monotonic()
                     # 没断档时一直等到该补静音的时候（以前固定 20ms 醒一次，每块之间白醒）
-                    wait = 0.02 if filled_upto is not None else max(0.005, last_rx + _GAP_FILL_SEC - now)
+                    if last_rx is None:
+                        wait = 0.1
+                    else:
+                        wait = 0.02 if filled_upto is not None else max(0.005, last_rx + _GAP_FILL_SEC - now)
                     try:
                         chunk = self._audio_queue.get(timeout=wait)
                     except queue.Empty:
                         now = time.monotonic()
-                        if now - last_rx >= _GAP_FILL_SEC:
+                        if last_rx is not None and now - last_rx >= _GAP_FILL_SEC:
                             start = last_rx if filled_upto is None else filled_upto
                             n = int((now - start) * bps) // frame * frame
                             if n > 0:
