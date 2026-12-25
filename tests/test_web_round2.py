@@ -100,6 +100,21 @@ handler = async (url, opt) => {
   console.log(JSON.stringify({ dirtyBefore, dirtyAfter: vm.runInContext('selectionDirty()', ctx) }));
 })();
 """,
+    # 保存音箱后读回设置失败（网络抖了）：改动基准不能一直空着，不然之后怎么改按钮都不亮
+    "selection_saved_refresh_failed": r"""
+vm.runInContext("renderDeviceList([{miotDID: '1', hardware: 'LX05', name: 'a'}], '1')", ctx);
+handler = async (url, opt) => {
+  if (opt && opt.method === 'POST') return json({ ok: true, restart: false });
+  throw new Error('网络断了');
+};
+(async () => {
+  await vm.runInContext('(async () => afterSave(await fetch("./api/setting", {method:"POST"}), document.getElementById("btn-save"), document.getElementById("tip-save"), "保存音箱"))()', ctx);
+  const dirtySaved = vm.runInContext('selectionDirty()', ctx);
+  // 之后又勾上了一台
+  ctx.document.querySelectorAll = (sel) => sel === '.device-item.selected' ? [{ dataset: { did: '1' } }] : [];
+  console.log(JSON.stringify({ dirtySaved, dirtyAfterChange: vm.runInContext('selectionDirty()', ctx) }));
+})();
+""",
 }
 
 
@@ -156,3 +171,11 @@ def test_selection_rebaselined_after_save():
         return print("（没有 node，跳过）")
     assert r["dirtyBefore"] is True
     assert r["dirtyAfter"] is False, "保存音箱后还算“有改动”，按钮一直深蓝"
+
+
+def test_selection_baseline_kept_when_refresh_fails():
+    r = _run("selection_saved_refresh_failed")
+    if r is None:
+        return print("（没有 node，跳过）")
+    assert r["dirtySaved"] is False
+    assert r["dirtyAfterChange"] is True, "保存后读回失败，之后再改也不算改动"

@@ -53,6 +53,8 @@ class MiAir:
         self.last_restart_error = ""       # 上次后台重启没起来的原因，网页显示
         self.last_start_error = ""
         self._stopping = False
+        self._start_retry_n = 0
+        self._start_retry_at = 0.0
 
     def restart_key(self) -> tuple:
         """改了就要重启 DLNA / AirPlay 服务才生效的设置。
@@ -127,6 +129,8 @@ class MiAir:
                     # 换了账号：重新登录
                     await self.auth.close()
                     self.auth = AuthManager(self.config)
+                # 重启服务本身已经按间隔来了（或者是用户点了保存）：登录退避清掉，这次马上登录
+                self.auth._login_retry_at = 0.0
                 self.speaker_manager = SpeakerManager(self.config, self.auth)
                 if self._should_run() and not self._stopping:
                     await self._start_dlna_services()
@@ -224,7 +228,13 @@ class MiAir:
         errors = 0
         while True:
             await asyncio.sleep(60)
-            
+
+            # 服务该跑却没跑（开机时网络还没通、登录失败）：在程序里隔一阵再试，不重启容器
+            try:
+                self._retry_start_if_down(time.time())
+            except Exception as e:
+                log.warning(f"重试起服务出错: {e!r}")
+
             # 如果没有开启自动重启，不执行此逻辑
             if not self.config.auto_restart:
                 continue
@@ -256,6 +266,24 @@ class MiAir:
                     asyncio.get_running_loop().call_soon(_restart_process)
                 except RuntimeError:
                     _restart_process()
+
+    # 服务没起来时隔多久再试：1、2、4、8 分钟，最长 10 分钟
+    _START_RETRY_MAX_SEC = 600
+
+    def _retry_start_if_down(self, now: float):
+        """该跑的服务没跑（开机时网络还没通、登录失败）就在后台重启一次服务，越试越稀；
+        起好了就清零。以前靠重启整个进程一直试，现在刚启动 10 分钟内不重启进程，靠这里"""
+        if not self._should_run() or self.dlna_running:
+            self._start_retry_n = 0
+            self._start_retry_at = 0.0
+            return
+        if self.restarting or now < getattr(self, "_start_retry_at", 0.0):
+            return
+        self._start_retry_n = getattr(self, "_start_retry_n", 0) + 1
+        wait = min(self._START_RETRY_MAX_SEC, 60 * 2 ** (self._start_retry_n - 1))
+        self._start_retry_at = now + wait
+        log.info(f"DLNA / AirPlay 服务没在跑，第 {self._start_retry_n} 次重新起（下次最早 {wait // 60} 分钟后）")
+        self.request_restart_services()
 
     async def start(self):
         """启动所有服务"""

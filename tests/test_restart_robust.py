@@ -480,3 +480,114 @@ def test_concurrent_device_list_requests_share_one_call():
         assert len(calls) == 1, f"同时 4 个请求打了 {len(calls)} 次小米云"
     with tempfile.TemporaryDirectory() as d:
         asyncio.run(run(d))
+
+
+def test_services_retried_when_start_failed_at_boot():
+    """开机时网络还没通，登录 / 拿设备列表失败：要在程序里隔一阵再试（1、2、4… 分钟，最长 10 分钟），
+    不能等用户去网页点保存；起好了就不再试"""
+    async def run(d):
+        app = _app(d)
+        app.dlna_running = False
+        reqs = []
+        app.request_restart_services = lambda: reqs.append(1)
+        t0 = 1000.0
+        app._retry_start_if_down(t0)            # 第一次检查：马上试
+        app._retry_start_if_down(t0 + 30)       # 不到 1 分钟：不试
+        app._retry_start_if_down(t0 + 61)       # 1 分钟后：再试
+        app._retry_start_if_down(t0 + 61 + 100) # 退避到 2 分钟，100 秒时不试
+        app._retry_start_if_down(t0 + 61 + 121)
+        n = len(reqs)
+        app.dlna_running = True
+        app._retry_start_if_down(t0 + 10000)
+        return n, len(reqs), app._start_retry_n
+    with tempfile.TemporaryDirectory() as d:
+        n, n2, retry_n = asyncio.run(run(d))
+    assert n == 3, f"试了 {n} 次"
+    assert n2 == 3 and retry_n == 0, "起好了还在试 / 计数没清"
+
+
+def test_login_failure_backs_off():
+    """登录失败后一段时间内不再向小米云登录（手机还在投歌时每 5 秒查状态，以前每次都完整登录几次，
+    账号密码模式很容易被小米风控）；成功后清零"""
+    from miair.auth import AuthManager
+    from miair.config import Config
+
+    async def run(d):
+        a = AuthManager(Config(conf_path=d, cookie="userId=1; passToken=x"))
+        tries = []
+
+        async def fail():
+            tries.append(1)
+            a._logged_in = False
+        a._do_login = fail
+        await a.ensure_login()
+        await a.ensure_login()
+        await a.login()
+        n1 = len(tries)
+        a._login_retry_at = 0           # 退避时间到了
+        await a.ensure_login()
+        n2 = len(tries)
+
+        async def ok():
+            tries.append(1)
+            a._logged_in = True
+            a.mina_service = object()
+        a._do_login = ok
+        a._login_retry_at = 0
+        await a.ensure_login()
+        return n1, n2, a._login_fail_n
+    with tempfile.TemporaryDirectory() as d:
+        n1, n2, fails = asyncio.run(run(d))
+    assert n1 == 1, f"失败后马上又登录了 {n1} 次"
+    assert n2 == 2
+    assert fails == 0, "登录成功后失败计数没清"
+
+
+def test_speaker_login_failure_restart_respects_settings():
+    """音箱命令连着登录失败：没开“自动重启”、或者程序刚起来，都不能重启进程"""
+    from miair import speaker as spk
+    from miair.web import api
+    restarted = []
+    old = api._restart_process
+    api._restart_process = lambda: restarted.append(1)
+    old_n = spk.SpeakerController._consecutive_login_failures
+    try:
+        spk.SpeakerController._consecutive_login_failures = 99
+        spk.SpeakerController._check_and_trigger_restart(auto_restart=False, uptime=99999)
+        spk.SpeakerController._check_and_trigger_restart(auto_restart=True, uptime=10)
+        assert not restarted, "没开自动重启 / 刚启动也重启了"
+        spk.SpeakerController._check_and_trigger_restart(auto_restart=True, uptime=99999)
+        assert restarted == [1]
+    finally:
+        api._restart_process = old
+        spk.SpeakerController._consecutive_login_failures = old_n
+
+
+def test_cookie_mode_device_list_relogins_once():
+    """Cookie（扫码）登录的 serviceToken 过期：取设备列表要用 passToken 重新换一次再试，
+    以前只记一句“Cookie 可能过期”就失败，网页音箱列表一直是空的"""
+    from miair.auth import AuthManager
+    from miair.config import Config
+
+    async def run(d):
+        a = AuthManager(Config(conf_path=d, cookie="userId=1; passToken=x"))
+        calls = []
+
+        class Mina:
+            async def device_list(self):
+                calls.append("list")
+                if len(calls) == 1:
+                    raise Exception("Error 401: token expired")
+                return [{"miotDID": "1"}]
+        a.mina_service = Mina()
+        a._logged_in = True
+        logins = []
+
+        async def relogin():
+            logins.append(1)
+            a._logged_in = True
+        a._do_login = relogin
+        return await a.get_device_list(), logins
+    with tempfile.TemporaryDirectory() as d:
+        devs, logins = asyncio.run(run(d))
+    assert devs == [{"miotDID": "1"}] and logins == [1], (devs, logins)

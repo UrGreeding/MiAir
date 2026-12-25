@@ -157,17 +157,24 @@ class Config:
         if self.airplay_mode not in ("auto", "ap2", "ap1"):
             self.airplay_mode = "auto"
         self.airplay2_latency_offset = clamp_airplay2_offset(self.airplay2_latency_offset)
-        if not self.account:
-            self.account = os.getenv("MI_USER", "")
-        if not self.password:
-            self.password = os.getenv("MI_PASS", "")
-        if not self.mi_did:
-            self.mi_did = os.getenv("MI_DID", "")
+        # 从环境变量来的、自动识别的值只在内存里用，保存时写回文件里原来的值：
+        # 否则账号密码会落盘，换网段、改环境变量后也不再生效
+        self._not_saved: dict[str, tuple[object, object]] = {}   # 字段 → (文件里的值, 用的值)
+
+        def use(field: str, value):
+            self._not_saved[field] = (getattr(self, field), value)
+            setattr(self, field, value)
+        if not self.account and os.getenv("MI_USER"):
+            use("account", os.getenv("MI_USER"))
+        if not self.password and os.getenv("MI_PASS"):
+            use("password", os.getenv("MI_PASS"))
+        if not self.mi_did and os.getenv("MI_DID"):
+            use("mi_did", os.getenv("MI_DID"))
         env_hostname = os.getenv("MIAIR_HOSTNAME", "").strip()
         if env_hostname:
-            self.hostname = env_hostname
+            use("hostname", env_hostname)
         if not self.hostname:
-            self.hostname = self._detect_local_ip()
+            use("hostname", self._detect_local_ip())
 
     @staticmethod
     def _detect_local_ip() -> str:
@@ -388,6 +395,9 @@ class Config:
                 else:
                     speakers_data[did] = speaker
             data["speakers"] = speakers_data
+            for field, (orig, used) in getattr(self, "_not_saved", {}).items():
+                if data.get(field) == used:      # 没在网页上改过，存回文件里原来的
+                    data[field] = orig
 
             # 先写临时文件再换上去：写到一半出事（进程被杀、磁盘满）原来的不会坏。
             # 里面有小米账号凭证，只给自己读

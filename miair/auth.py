@@ -71,6 +71,10 @@ class AuthManager:
         # 各自登录，互相覆盖 account / session
         self._login_lock = asyncio.Lock()
         self._login_count = 0          # 每登录完一次加一，用来判断排队期间别人是不是刚登录过
+        # 登录失败后退避：1、2、4… 分钟内不再向小米云登录（最长 10 分钟），成功清零。
+        # 手机投着歌时每 5 秒查一次状态，以前每次都完整登录几次，账号密码模式容易被风控
+        self._login_fail_n = 0
+        self._login_retry_at = 0.0
 
     async def login(self):
         """登录小米账号并初始化服务（加锁；排队期间别人刚登录成功就不再重复登录）"""
@@ -79,10 +83,29 @@ class AuthManager:
             if self._login_count != seen and self._logged_in and self.mina_service is not None:
                 log.debug("等登录锁期间已有别的协程登录成功，跳过")
                 return
+            if self._in_login_backoff():
+                return
             try:
                 await self._do_login()
             finally:
                 self._login_count += 1
+                self._after_login_attempt()
+
+    def _in_login_backoff(self) -> bool:
+        if self._logged_in or time.monotonic() >= self._login_retry_at:
+            return False
+        log.debug(f"登录失败退避中，{self._login_retry_at - time.monotonic():.0f}s 后再试")
+        return True
+
+    def _after_login_attempt(self):
+        if self._logged_in:
+            self._login_fail_n = 0
+            self._login_retry_at = 0.0
+        else:
+            self._login_fail_n += 1
+            wait = min(600, 60 * 2 ** (self._login_fail_n - 1))
+            self._login_retry_at = time.monotonic() + wait
+            log.warning(f"小米账号登录失败（连续 {self._login_fail_n} 次），{wait // 60} 分钟内不再登录")
 
     async def _do_login(self):
         """真正的登录过程（调用方持有 _login_lock）"""
@@ -245,10 +268,13 @@ class AuthManager:
             # 排队期间别人已经登录过（不管成没成功）就不再重复：失败时也不让几个协程轮流各失败一次
             if (self.mina_service is not None and self._logged_in) or self._login_count != seen:
                 return
+            if self._in_login_backoff():
+                return
             try:
                 await self._do_login()
             finally:
                 self._login_count += 1
+                self._after_login_attempt()
 
     @staticmethod
     def _extract_error_code(err_msg: str) -> str:
@@ -280,10 +306,8 @@ class AuthManager:
             if _is_network_error(e):
                 # 网络抖动：重新登录也没用，更不能关掉连接（放歌、查状态的请求也在用它）
                 return fail(f"网络出错: {e}")
-            if self.config.cookie:
-                log.error(f"Cookie 可能已过期或失效: {e}")
-                return fail(str(e))
-            # 账号密码模式：可能是凭证过期，重新登录一次再试。
+            # 可能是凭证过期，重新登录一次再试（Cookie 模式用 passToken 重新换 serviceToken，
+            # 账号密码模式重新登录；都有失败退避，不会一直打小米云）。
             # 以前先 close() 把共享的 session 关了，别的协程正在用的请求跟着失败；
             # 现在只标记未登录、在原 session 上重新登录（login 有锁，不会和别人撞）
             self._logged_in = False

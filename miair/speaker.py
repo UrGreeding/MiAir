@@ -24,8 +24,12 @@ class SpeakerController:
         self._last_volume: int = 50  # 用于 unmute 恢复
 
     @classmethod
-    def _check_and_trigger_restart(cls):
-        """检查连续登录失败次数，达到阈值时触发进程重启"""
+    def _check_and_trigger_restart(cls, auto_restart: bool, uptime: float):
+        """检查连续登录失败次数，达到阈值时触发进程重启。
+        要开了“出问题自动重启”，且程序起来满 10 分钟（不然一直重启，网页都打不开）"""
+        from miair.auth import AUTO_RESTART_MIN_UPTIME
+        if not auto_restart or uptime < AUTO_RESTART_MIN_UPTIME:
+            return
         if cls._consecutive_login_failures >= cls._LOGIN_FAILURE_RESTART_THRESHOLD:
             log.error(
                 f"连续 {cls._consecutive_login_failures} 次登录失败，正在重启程序以恢复服务..."
@@ -35,6 +39,12 @@ class SpeakerController:
                 asyncio.get_running_loop().call_soon(_restart_process)
             except RuntimeError:
                 _restart_process()
+
+    def _restart_if_login_keeps_failing(self):
+        from miair.auth import _PROCESS_START
+        import time as _t
+        SpeakerController._check_and_trigger_restart(
+            bool(getattr(self.auth.config, "auto_restart", False)), _t.monotonic() - _PROCESS_START)
 
     @property
     def device_id(self) -> str:
@@ -151,7 +161,7 @@ class SpeakerController:
                 except Exception as e2:
                     log.error(f"重新登录后 stop 仍然失败: {e2}")
                     SpeakerController._consecutive_login_failures += 1
-                    SpeakerController._check_and_trigger_restart()
+                    self._restart_if_login_keeps_failing()
                     return False
             return False
 
@@ -277,7 +287,7 @@ class SpeakerController:
                 except Exception as e2:
                     log.error(f"重新登录后 get_status 仍然失败: {e2}")
                     SpeakerController._consecutive_login_failures += 1
-                    SpeakerController._check_and_trigger_restart()
+                    self._restart_if_login_keeps_failing()
             # 向上抛出异常，让调用者（如 DeviceServer 的轮询任务）捕获并忽略本次轮询
             raise Exception(f"get_status 失败: {e}")
 

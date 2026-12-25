@@ -54,7 +54,9 @@ class QRSession:
         self.pass_token = ""
         self.user_id = ""
         self.c_user_id = ""
-        self._session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+        # 默认没有总超时（5 分钟），小米那边卡住时网页会一直转圈
+        self._session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True),
+                                              timeout=aiohttp.ClientTimeout(total=15))
 
     async def fetch_code(self) -> dict | None:
         headers = {"User-Agent": self.ua,
@@ -167,10 +169,8 @@ class QRManager:
         return s
 
     def get(self, sid: str) -> QRSession | None:
-        s = self._sessions.get(sid)
-        if s and time.time() - s.created_at > self.ttl:
-            return None
-        return s
+        self._gc()          # 过期的顺手关掉，不然一直挂着连接
+        return self._sessions.get(sid)
 
     async def finish(self, sid: str) -> None:
         s = self._sessions.pop(sid, None)

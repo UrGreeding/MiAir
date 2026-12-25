@@ -497,6 +497,18 @@
             .map(item => item.dataset.did);
     }
 
+    function captureSelectionBaseline() {
+        _initialSelectedDids = selectedDids().sort().join(',');
+        _initialDeviceNames = {};
+        document.querySelectorAll('.device-name-input').forEach(input => {
+            _initialDeviceNames[input.dataset.did] = input.value;
+        });
+        _initialCompatibilityModes = {};
+        document.querySelectorAll('.compatibility-checkbox').forEach(chk => {
+            _initialCompatibilityModes[chk.getAttribute('data-did')] = chk.checked;
+        });
+    }
+
     // 音箱这一块有没有改过（选中列表 + 设备名称 + 兼容模式）
     function selectionDirty() {
         if (_initialSelectedDids === null) return false;
@@ -631,6 +643,8 @@
         initialLoaded = false;
         _lastDeviceListAt = Date.now();
         await fetchSetting(!keepSel);
+        // 读回失败（或没带回设备列表）时没人重画列表：就拿页面上现在的（也就是刚存进去的）当基准
+        if (_initialSelectedDids === null) captureSelectionBaseline();
         if (keepExp) restoreExperimental(keepExp);
         refreshSaveButtons();
     }

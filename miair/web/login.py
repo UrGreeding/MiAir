@@ -20,6 +20,7 @@ import logging
 import os
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -30,6 +31,10 @@ COOKIE_NAME = "miair_session"
 COOKIE_MAX_AGE = 30 * 24 * 3600
 MAX_FAILS = 5
 LOCK_SEC = 120
+REVOKED_FILE = ".web_revoked"     # 按过"退出"的登录，到原本过期时间前都不认
+MAX_CHECKING = 4                  # 同时最多验几个密码（每个来源最多 1 个）
+# 算密码专用一个线程：PBKDF2 很费 CPU，挤进默认线程池会拖慢别的读写
+_CHECK_POOL = ThreadPoolExecutor(1, thread_name_prefix="miair-login")
 # 登录页要显示图标；导航页（Sun-Panel 等）没登录也要能拿到网站图标
 OPEN_PATHS = {"/login", "/api/login", "/static/weblogo.png", "/favicon.ico"}
 # 本机来的请求只放行健康检查（容器自己 curl 这个）。以前本机来的一律不用登录：
@@ -175,6 +180,8 @@ class WebLogin:
         self.enabled = bool(self._cred or self.password)
         self._secret = _load_secret(conf_dir) if self.enabled else b""
         self._fails: dict[str, tuple[int, float]] = {}   # 来源 → (连错次数, 锁到什么时候)
+        self._checking: dict[str, int] = {}               # 来源 → 正在验的密码个数
+        self._revoked = self._load_revoked()               # 签名 → 原本过期时间
         if not self.enabled:
             log.warning("网页没有设置登录密码（MIAIR_ADMIN_PASSWORD），局域网里谁都能打开管理页面")
 
@@ -189,21 +196,85 @@ class WebLogin:
 
     # ---- Cookie ----
 
-    def _token(self) -> str:
+    def _mac(self, issued: int, nonce: str) -> str:
         # 用户名密码一改，指纹就变，别的设备上的登录随之失效
         fp = self._cred["hash"] + self.user if self._cred else _fingerprint(self.user, self.password)
-        mac = hmac.new(self._secret, fp.encode(), hashlib.sha256)
-        return f"{self.user}:{mac.hexdigest()}"
+        return hmac.new(self._secret, f"{fp}|{issued}|{nonce}".encode(), hashlib.sha256).hexdigest()
+
+    def _token(self, issued: int | None = None) -> str:
+        """Cookie：用户名:签发时间:随机串:签名。签发时间也签进去，过期了不认；
+        随机串让同一秒登录的两台设备拿到不同的 Cookie，退出一台不连累另一台"""
+        issued = int(time.time()) if issued is None else issued
+        nonce = secrets.token_hex(8)
+        return f"{self.user}:{issued}:{nonce}:{self._mac(issued, nonce)}"
+
+    def _verify(self, token: str) -> int | None:
+        """对的话返回签发时间，不对返回 None"""
+        parts = token.rsplit(":", 3)
+        if len(parts) != 4 or parts[0] != self.user:
+            return None
+        try:
+            issued = int(parts[1])
+        except ValueError:
+            return None
+        now = time.time()
+        if not (now - COOKIE_MAX_AGE < issued <= now + 60):
+            return None
+        if not hmac.compare_digest(parts[3], self._mac(issued, parts[2])):
+            return None
+        if parts[3] in self._revoked:
+            return None
+        return issued
 
     def is_logged_in(self, request: web.Request) -> bool:
         got = request.cookies.get(COOKIE_NAME, "")
-        return bool(got) and hmac.compare_digest(got, self._token())
+        return bool(got) and self._verify(got) is not None
+
+    # ---- 退出过的登录 ----
+
+    def _revoked_path(self) -> str:
+        return os.path.join(self.conf_dir or ".", REVOKED_FILE)
+
+    def _load_revoked(self) -> dict[str, float]:
+        try:
+            with open(self._revoked_path(), encoding="utf-8") as f:
+                d = json.load(f)
+            now = time.time()
+            return {k: float(v) for k, v in d.items() if float(v) > now}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def _revoke(self, token: str):
+        issued = self._verify(token)
+        if issued is None:
+            return
+        now = time.time()
+        self._revoked = {k: v for k, v in self._revoked.items() if v > now}
+        self._revoked[token.rsplit(":", 1)[1]] = issued + COOKIE_MAX_AGE
+        try:
+            tmp = self._revoked_path() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._revoked, f)
+            os.replace(tmp, self._revoked_path())
+        except OSError as e:
+            log.warning(f"退出记录存不下来（{e}），重启后这次退出的登录会恢复有效")
 
     # ---- 限流 ----
 
     def _locked_for(self, who: str) -> float:
         n, until = self._fails.get(who, (0, 0.0))
         return max(0.0, until - time.time())
+
+    async def _guarded_check(self, who: str, fn, *args) -> bool | None:
+        """验密码。同一来源同时只验一个、全局最多 MAX_CHECKING 个；排不上返回 None。
+        并发时以前每个请求都在"锁没锁"查完后才去算，一下能试很多次"""
+        if self._checking.get(who) or sum(self._checking.values()) >= MAX_CHECKING:
+            return None
+        self._checking[who] = 1
+        try:
+            return await asyncio.get_running_loop().run_in_executor(_CHECK_POOL, fn, *args)
+        finally:
+            self._checking.pop(who, None)
 
     def _fail(self, who: str):
         n, until = self._fails.get(who, (0, 0.0))
@@ -233,8 +304,11 @@ class WebLogin:
             body = {}
         user = str(body.get("username", ""))
         password = str(body.get("password", ""))
-        # PBKDF2 20 万轮在慢 ARM 上要几百毫秒，放到线程里算，别卡住整个程序（AirPlay 声音会顿）
-        if not await asyncio.to_thread(self._check, user, password):
+        # PBKDF2 20 万轮在慢 ARM 上要几百毫秒，放到专用线程里算，别卡住整个程序（AirPlay 声音会顿）
+        ok = await self._guarded_check(who, self._check, user, password)
+        if ok is None:
+            return web.json_response({"ok": False, "error": "正在验证上一次，稍等再试"}, status=429)
+        if not ok:
             self._fail(who)
             log.warning(f"网页登录失败（来自 {who}）")
             return web.json_response({"ok": False, "error": "用户名或密码不对"}, status=401)
@@ -273,7 +347,11 @@ class WebLogin:
         current = str(body.get("current_password", ""))
         user = str(body.get("username", "")).strip()
         new = str(body.get("new_password", ""))
-        if self.enabled and not await asyncio.to_thread(self._check_password, current):
+        if self.enabled:
+            ok = await self._guarded_check(who, self._check_password, current)
+            if ok is None:
+                return web.json_response({"ok": False, "error": "正在验证上一次，稍等再试"}, status=429)
+        if self.enabled and not ok:
             self._fail(who)
             log.warning(f"改网页密码时现在的密码不对（来自 {who}）")
             return web.json_response({"ok": False, "error": "现在的密码不对"}, status=401)
@@ -293,6 +371,9 @@ class WebLogin:
         return resp
 
     async def handle_logout(self, request: web.Request):
+        got = request.cookies.get(COOKIE_NAME, "")
+        if got:
+            self._revoke(got)       # 只作废这一份，别的设备不受影响
         resp = web.json_response({"ok": True})
         resp.del_cookie(COOKIE_NAME, path="/")
         return resp

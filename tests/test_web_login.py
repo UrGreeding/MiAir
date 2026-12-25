@@ -87,8 +87,9 @@ def test_password_change_invalidates_cookie_and_secret_persists():
         a = lg.WebLogin(d, "admin", "pw1")
         b = lg.WebLogin(d, "admin", "pw1")          # 重启：密钥从文件读回来，Cookie 还能用
         c = lg.WebLogin(d, "admin", "pw2")          # 改了密码
-        assert a._token() == b._token()
-        assert a._token() != c._token()
+        t = a._token()
+        assert b._verify(t) is not None
+        assert c._verify(t) is None
 
 
 def test_no_password_means_open():
