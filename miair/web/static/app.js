@@ -132,6 +132,7 @@
         if (data.airplay2_latency_offset !== undefined) {
             document.getElementById('input-airplay2-offset').value = data.airplay2_latency_offset;
         }
+        refreshSteppers();
         document.getElementById('airplay2-hint').textContent = data.airplay2_available
             ? '已装好 AirPlay 2'
             : '这个版本没有 AirPlay 2，只能用 AirPlay 1';
@@ -665,6 +666,7 @@
             const e = document.getElementById(id);
             if (id.startsWith('chk-')) e.checked = snap[id]; else e.value = snap[id];
         });
+        refreshSteppers();
         const vd = document.getElementById('volume-display');
         if (vd) vd.textContent = snap['input-default-volume'] + '%';
     }
@@ -764,6 +766,38 @@
     }
     ['input', 'change', 'click'].forEach(ev =>
         document.addEventListener(ev, () => setTimeout(refreshSaveButtons, 0)));
+
+    // ---------- 秒数的 − / + ----------
+    function _stepDecimals(step) { const s = String(step); return s.includes('.') ? s.split('.')[1].length : 0; }
+    function refreshSteppers() {
+        document.querySelectorAll('.stepper').forEach(st => {
+            const inp = st.querySelector('input'); if (!inp) return;
+            const v = parseFloat(inp.value), min = parseFloat(inp.min), max = parseFloat(inp.max);
+            st.querySelectorAll('.stepper-btn').forEach(b => {
+                const up = parseFloat(b.dataset.step) > 0;
+                b.disabled = !isNaN(v) && (up ? (!isNaN(max) && v >= max) : (!isNaN(min) && v <= min));
+            });
+        });
+    }
+    function stepNumber(inp, dir) {
+        const step = parseFloat(inp.step) || 1, min = parseFloat(inp.min), max = parseFloat(inp.max);
+        let v = parseFloat(inp.value);
+        if (isNaN(v)) v = !isNaN(min) ? min : 0;
+        v = Math.round((v + dir * step) / step) * step;       // 对齐到步长，0.1 加来加去不出 0.30000000004
+        if (!isNaN(min)) v = Math.max(min, v);
+        if (!isNaN(max)) v = Math.min(max, v);
+        inp.value = String(Number(v.toFixed(_stepDecimals(inp.step || 1))));   // 0 显示 0，不是 0.0 / -0
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        refreshSteppers();
+    }
+    document.addEventListener('click', e => {
+        const b = e.target.closest && e.target.closest('.stepper-btn');
+        if (!b || b.disabled) return;
+        const inp = b.parentElement.querySelector('input');
+        if (inp) stepNumber(inp, parseFloat(b.dataset.step) > 0 ? 1 : -1);
+    });
+    document.addEventListener('input', e => { if (e.target.classList && e.target.classList.contains('stepper-input')) refreshSteppers(); });
 
     async function saveExperimental() {
         const btn = document.getElementById('btn-save-experimental');
@@ -1102,3 +1136,4 @@
             btn.innerHTML = btn.dataset.original || text;
         }
     }
+    refreshSteppers();   // 打开页面先按默认值把到头的 − / + 变灰（读完设置后还会再刷一次）

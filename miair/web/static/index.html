@@ -87,7 +87,7 @@
                                 <div class="row-title">接着放之前等</div>
                             </div>
                             <div class="row-input">
-                                <input type="number" class="form-input form-input-sm" id="input-resume-delay" value="5" min="1" max="15">
+                                <div class="stepper"><button type="button" class="stepper-btn" data-step="-1" aria-label="减少">−</button><input type="number" class="form-input stepper-input" id="input-resume-delay" value="5" min="1" max="15" step="1" inputmode="numeric"><button type="button" class="stepper-btn" data-step="1" aria-label="增加">+</button></div>
                                 <span class="unit">秒</span>
                             </div>
                         </div>
@@ -148,7 +148,7 @@
                                 <div class="row-desc">-0.5 到 0，只对 AirPlay 2 有效</div>
                             </div>
                             <div class="row-input">
-                                <input type="number" class="form-input form-input-sm" id="input-airplay2-offset" step="0.1" min="-0.5" max="0" value="0">
+                                <div class="stepper"><button type="button" class="stepper-btn" data-step="-1" aria-label="减少">−</button><input type="number" class="form-input stepper-input" id="input-airplay2-offset" step="0.1" min="-0.5" max="0" value="0" inputmode="decimal"><button type="button" class="stepper-btn" data-step="1" aria-label="增加">+</button></div>
                                 <span class="unit">秒</span>
                             </div>
                         </div>
