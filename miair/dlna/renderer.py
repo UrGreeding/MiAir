@@ -213,6 +213,11 @@ class DLNARenderer:
         """开始播放 (DLNA Play)"""
         if self._closed:
             return False
+        if self.transport_state == TRANSPORT_STATE_PLAYING and self.current_uri:
+            # 已经在放、也没有新歌（设了新地址状态会变成停止）：什么都不做。
+            # 以前会按已放的时间快进、再叫音箱放一遍，白卡一下。放在加序号之前，免得把正在做的操作作废
+            log.info(f"[{self.friendly_name}] Play: 已经在放，不用再放")
+            return True
         # 恢复代理访问（暂停时会屏蔽，此处解除以便音箱重新拉取音频）
         self._unblock_proxy()
 
@@ -234,14 +239,16 @@ class DLNARenderer:
                 self._play_check_task.cancel()
                 self._play_check_task = None
 
+            was_playing = self.transport_state == TRANSPORT_STATE_PLAYING
             self.transport_state = TRANSPORT_STATE_TRANSITIONING
             self._user_stopped = False
             self._stuck_paused_since = 0.0
             log.info(f"[{self.friendly_name}] Play: {self.current_uri}")
 
-            # 计算当前播放位置（用于从暂停位置继续播放）
+            # 计算当前播放位置（用于从暂停位置继续播放）。只有“在放”时才加上开始到现在的时间：
+            # 停止 / 暂停时开始时间应该是 0，万一哪条路没清掉，也不能把很久以前的开始时间算进来
             resume_position = self._accumulated_time
-            if self._play_start_time > 0:
+            if was_playing and self._play_start_time > 0:
                 resume_position += time.time() - self._play_start_time
 
             # 通过本地代理转发 URL (避免音箱直接拉取远端长 URL 失败)
@@ -323,6 +330,7 @@ class DLNARenderer:
                 self._spawn(self._apply_default_volume())
             else:
                 self.transport_state = TRANSPORT_STATE_STOPPED
+                self._play_start_time = 0.0       # 停了就别留开始时间，不然下次播放会算进续播位置
                 self._play_grace_until = 0.0
                 log.error(f"[{self.friendly_name}] 播放失败")
         await self.notify_state_change()
@@ -366,20 +374,23 @@ class DLNARenderer:
                 self.transport_state = TRANSPORT_STATE_PAUSED
                 return True
             success = await self.speaker.pause()
+            # 小米云那一下失败也照样记成“用户暂停”：上面已经断了音频，音箱随后会停，
+            # 不记的话轮询会当成被小爱打断，过几秒自己又放起来
+            if self._play_start_time > 0:
+                self._accumulated_time += time.time() - self._play_start_time
+                self._play_start_time = 0.0
+            self.transport_state = TRANSPORT_STATE_PAUSED
+            self._user_stopped = True
+            # 启动 idle 超时计时器，以便控制端断开后可以正常重置
+            self._stuck_paused_since = time.time()
+            # 取消播放状态检查任务
+            if self._play_check_task:
+                self._play_check_task.cancel()
+                self._play_check_task = None
             if success:
-                # 累计播放时间
-                if self._play_start_time > 0:
-                    self._accumulated_time += time.time() - self._play_start_time
-                    self._play_start_time = 0.0
-                self.transport_state = TRANSPORT_STATE_PAUSED
-                self._user_stopped = True
-                # 启动 idle 超时计时器，以便控制端断开后可以正常重置
-                self._stuck_paused_since = time.time()
-                # 取消播放状态检查任务
-                if self._play_check_task:
-                    self._play_check_task.cancel()
-                    self._play_check_task = None
                 log.info(f"[{self.friendly_name}] 已暂停")
+            else:
+                log.warning(f"[{self.friendly_name}] 暂停时小米云调用失败，仍按用户暂停处理")
         await self.notify_state_change()
         return success
 
@@ -399,16 +410,19 @@ class DLNARenderer:
                 self.transport_state = TRANSPORT_STATE_STOPPED
                 return True
             success = await self.speaker.stop()
+            # 小米云那一下失败也照样记成“用户停止”（音频已经断了），免得被当成打断自动续播
+            self.transport_state = TRANSPORT_STATE_STOPPED
+            self._accumulated_time = 0.0
+            self._play_start_time = 0.0
+            self._user_stopped = True
+            # 取消播放状态检查任务
+            if self._play_check_task:
+                self._play_check_task.cancel()
+                self._play_check_task = None
             if success:
-                self.transport_state = TRANSPORT_STATE_STOPPED
-                self._accumulated_time = 0.0
-                self._play_start_time = 0.0
-                self._user_stopped = True
-                # 取消播放状态检查任务
-                if self._play_check_task:
-                    self._play_check_task.cancel()
-                    self._play_check_task = None
                 log.info(f"[{self.friendly_name}] 已停止")
+            else:
+                log.warning(f"[{self.friendly_name}] 停止时小米云调用失败，仍按用户停止处理")
         await self.notify_state_change()
         return success
 
@@ -515,6 +529,10 @@ class DLNARenderer:
                             self._play_grace_until = time.time() + 8.0
                             log.info(f"[{self.friendly_name}] Seek 成功")
                     else:
+                        # 音箱已经停了：位置停在停下的地方，开始时间清零（不然下次播放会算进续播位置）
+                        if was_playing and self._play_start_time > 0:
+                            self._accumulated_time += time.time() - self._play_start_time
+                        self._play_start_time = 0.0
                         self.transport_state = TRANSPORT_STATE_STOPPED
                         log.error(f"[{self.friendly_name}] Seek 播放失败")
                     # 在锁外发送通知
@@ -552,8 +570,8 @@ class DLNARenderer:
                 self._play_start_time = 0.0
         self._spawn(self.notify_state_change())
 
-    async def next_track(self) -> bool:
-        """播放下一曲"""
+    async def next_track(self, already_stopped: bool = False) -> bool:
+        """播放下一曲。already_stopped=True：轮询发现音箱自己放完停了，不用再叫停止、也不用等它停"""
         if self._closed:
             return False
         if self.next_uri:
@@ -566,7 +584,7 @@ class DLNARenderer:
             # 先停止当前播放
             if self.abort_proxy_func:
                 self.abort_proxy_func(self.udn)
-            if self.speaker:
+            if self.speaker and not already_stopped:
                 await self.speaker.stop()
                 log.info(f"[{self.friendly_name}] 已停止当前播放，准备切换到下一曲")
                 # 增加延迟到 1.0s，确保音箱完全停止播放并清空硬件缓存
@@ -618,12 +636,17 @@ class DLNARenderer:
                         self._play_check_task = self._spawn(self._check_play_status())
                     else:
                         self.transport_state = TRANSPORT_STATE_STOPPED
+                        self._play_start_time = 0.0   # 停了，不留旧歌的开始时间
         else:
             # 没有预设下一首 — 模拟"自然播完"信号
             # 将位置设到曲末，让控制端判定为自然结束并自动推进播放列表
             # 先停止当前播放，确保不会卡在最后三秒
             success = True
-            if self.speaker:
+            # 记下现在的序号和歌：等音箱停的时候手机可能已经换了新歌开始放，回来就不能再动状态。
+            # 这里不加序号：快放完时自动走到这里，加了会把手机正在准备的播放作废
+            my_op = self._op_seq
+            my_uri = self.current_uri
+            if self.speaker and not already_stopped:
                 await self.speaker.stop()
                 log.info(f"[{self.friendly_name}] 已停止当前播放，模拟自然播完")
                 # 添加短暂延迟，确保音箱完全停止播放
@@ -632,6 +655,9 @@ class DLNARenderer:
                 return False
 
             async with self._lock:
+                if self._op_seq != my_op or self.current_uri != my_uri:
+                    log.info(f"[{self.friendly_name}] 模拟自然播完期间手机有新操作，状态归新操作管")
+                    return False
                 if self._track_duration > 0:
                     self._accumulated_time = self._track_duration
                 self._play_start_time = 0.0
@@ -684,6 +710,7 @@ class DLNARenderer:
                     self._play_check_task = self._spawn(self._check_play_status())
                 else:
                     self.transport_state = TRANSPORT_STATE_STOPPED
+                    self._play_start_time = 0.0       # 没放起来，开始时间清零
         await self.notify_state_change()
         return ok
 
@@ -835,10 +862,13 @@ class DLNARenderer:
             log.error(f"[{self.friendly_name}] 事件通知失败: {e}")
 
     def _get_elapsed_time(self) -> float:
-        """获取当前播放已经过的秒数"""
+        """获取当前播放已经过的秒数（知道曲长时不超过曲长：本地计时可能比音箱快一点）"""
+        elapsed = self._accumulated_time
         if self.transport_state == TRANSPORT_STATE_PLAYING and self._play_start_time > 0:
-            return self._accumulated_time + (time.time() - self._play_start_time)
-        return self._accumulated_time
+            elapsed += time.time() - self._play_start_time
+        if self._track_duration > 0:
+            elapsed = min(elapsed, self._track_duration)
+        return elapsed
 
     @staticmethod
     def _format_time(seconds: float) -> str:

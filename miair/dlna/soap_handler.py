@@ -10,6 +10,7 @@ from miair.const import (
     SUPPORTED_PROTOCOLS,
     UPNP_ERROR_ACTION_FAILED,
     UPNP_ERROR_INVALID_ACTION,
+    UPNP_ERROR_INVALID_ARGS,
     UPNP_ERROR_SEEK_MODE_NOT_SUPPORTED,
 )
 from miair.dlna.renderer import DLNARenderer
@@ -201,7 +202,11 @@ async def _handle_rendering_control(
         return soap_response(RENDERING_CONTROL_URN, action, {"CurrentVolume": str(volume)}), 200
 
     elif action == "SetVolume":
-        volume = int(params.get("DesiredVolume", "50"))
+        # 音量要是整数；空的、带小数、乱写的回 402 参数错误（以前直接抛异常，手机只看到一个 500）
+        try:
+            volume = int(params.get("DesiredVolume", "50").strip())
+        except (ValueError, AttributeError):
+            return soap_fault(UPNP_ERROR_INVALID_ARGS, "Invalid Args"), 500
         await renderer.set_volume(volume)
         return soap_response(RENDERING_CONTROL_URN, action, {}), 200
 
