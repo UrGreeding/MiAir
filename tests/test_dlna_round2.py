@@ -370,7 +370,7 @@ def test_play_unknown_duration_no_ratio_seek():
         srv._url_to_buffer[a] = "b1"
         ratio_calls = []
 
-        async def no_ffmpeg(data, secs, ct):
+        async def no_ffmpeg(data, secs, ct, room=None):
             return None
 
         def ratio(data, r_, ct):
@@ -549,7 +549,7 @@ def _seek_srv():
     srv, r, sp = _setup()
     got = []
 
-    async def fake_ffmpeg(data, secs, ct):
+    async def fake_ffmpeg(data, secs, ct, room=None):
         got.append(len(data))
         return b"\x01" * 300
     srv._ffmpeg_seek = fake_ffmpeg
@@ -1000,7 +1000,7 @@ def test_repeated_seek_keeps_one_seek_buffer_and_respects_cap():
         srv, r, sp = _setup()
         size = 3 * 1024 * 1024
 
-        async def fake_ffmpeg(data, secs, ct):
+        async def fake_ffmpeg(data, secs, ct, room=None):
             return b"\x01" * (size - 1000)
         srv._ffmpeg_seek = fake_ffmpeg
         a = "http://192.0.2.1/a.flac"
@@ -1111,7 +1111,7 @@ def test_seek_big_flac_allowed_by_remaining_size():
         size = 30 * 1024 * 1024
         got = []
 
-        async def fake_ffmpeg(data, secs, ct):
+        async def fake_ffmpeg(data, secs, ct, room=None):
             got.append(secs)
             return b"\x01" * (size // 2)
         srv._ffmpeg_seek = fake_ffmpeg
@@ -1158,7 +1158,7 @@ def test_seek_other_speaker_keeps_its_seek_buffer():
     async def run():
         srv, r, a = _seek_two_udn_srv()
 
-        async def fake_ffmpeg(data, secs, ct):
+        async def fake_ffmpeg(data, secs, ct, room=None):
             return b"\x01" * 300
         srv._ffmpeg_seek = fake_ffmpeg
         ua = await srv.create_seek_url(a, 10.0, 100.0, "uuid:a")
@@ -1181,7 +1181,7 @@ def test_failed_seek_keeps_old_seek_buffer():
         srv, r, a = _seek_two_udn_srv()
         results = [b"\x01" * 300]
 
-        async def fake_ffmpeg(data, secs, ct):
+        async def fake_ffmpeg(data, secs, ct, room=None):
             return results.pop(0) if results else None
         srv._ffmpeg_seek = fake_ffmpeg
         srv._format_seek = lambda data, ratio, ct: None
@@ -1414,7 +1414,7 @@ def test_seek_memory_tight_drops_own_old_seek_not_other_speakers():
         srv, r, a = _seek_two_udn_srv()
         srv._max_buffer_memory = 1000 + 300 + 300 + 100
 
-        async def fake_ffmpeg(data, secs, ct):
+        async def fake_ffmpeg(data, secs, ct, room=None):
             return b"\x01" * 300
         srv._ffmpeg_seek = fake_ffmpeg
         ub = await srv.create_seek_url(a, 80.0, 100.0, "uuid:b")      # B 先快进（更老），估 200 字节
@@ -1440,7 +1440,7 @@ def test_seek_that_cannot_fit_keeps_playing_seek_buffer():
         srv._max_buffer_memory = 1000 + 300 + 50
         sizes = [300, 1200]
 
-        async def fake_ffmpeg(data, secs, ct):
+        async def fake_ffmpeg(data, secs, ct, room=None):
             return b"\x01" * sizes.pop(0)
         srv._ffmpeg_seek = fake_ffmpeg
         u1 = await srv.create_seek_url(a, 80.0, 100.0, UDN)          # 正在放这份
@@ -1456,3 +1456,59 @@ def test_seek_that_cannot_fit_keeps_playing_seek_buffer():
     assert u1 and u_big is None and u_big2 is None
     assert alive1, "估算放不下时把正在放的快进结果删了"
     assert alive2, "ffmpeg 结果放不下时把正在放的快进结果删了"
+
+
+def test_seek_peak_memory_stays_under_cap():
+    """快进：ffmpeg 出来的结果读进内存时，这台音箱上次的快进结果要已经删了，
+    不然原曲 + 旧 + 新三份同时在内存，超过上限（128MB 容器里容易撑爆）"""
+    async def run():
+        srv, r, a = _seek_two_udn_srv()
+        srv._max_buffer_memory = 1000 + 300 + 50
+        peaks = []
+
+        async def fake_ffmpeg(data, secs, ct, room=None):
+            size = 300
+            if room is not None and not room(size):
+                return None
+            peaks.append(srv._total_buffer_memory() + size)   # 这时读进内存
+            return b"\x01" * size
+        srv._ffmpeg_seek = fake_ffmpeg
+        u1 = await srv.create_seek_url(a, 80.0, 100.0, UDN)
+        u2 = await srv.create_seek_url(a, 70.0, 100.0, UDN)
+        r.close()
+        await srv.stop()
+        return u1, u2, peaks, srv._max_buffer_memory
+    u1, u2, peaks, cap = asyncio.run(run())
+    assert u1 and u2
+    assert max(peaks) <= cap, f"读进快进结果时内存到了 {max(peaks)}，上限 {cap}"
+
+
+def test_seek_partial_copy_counted_in_memory_cap():
+    """下载没完就快进：会把下好的那段复制一份给 ffmpeg，这份也占内存，要算进上限"""
+    from miair.dlna.media_buffer import MediaBuffer
+    MB = 1024 * 1024
+
+    async def run():
+        srv, got = _seek_srv()
+        a = "http://192.0.2.1/a.flac"
+        buf = MediaBuffer(a)
+        buf.total_size = 10 * MB
+        buf.data = bytearray(b"\x02" * (4 * MB))      # 单线程下了前 4MB
+        buf._headers_event.set()
+        srv._media_buffers["b1"] = buf
+        srv._url_to_buffer[a] = "b1"
+        srv._max_buffer_memory = 7 * MB
+        peaks = []
+
+        async def fake_ffmpeg(data, secs, ct, room=None):
+            size = int(2.8 * MB)
+            if room is not None and not room(size):
+                return None
+            peaks.append(srv._total_buffer_memory() + len(data) + size)
+            return b"\x01" * size
+        srv._ffmpeg_seek = fake_ffmpeg
+        await srv.create_seek_url(a, 30.0, 100.0, UDN)
+        await srv.stop()
+        return peaks, srv._max_buffer_memory
+    peaks, cap = asyncio.run(run())
+    assert not peaks or max(peaks) <= cap, f"原曲 + 复制的半截 + 结果到了 {max(peaks)}，上限 {cap}"

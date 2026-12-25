@@ -71,12 +71,15 @@ class SpeakerAirPlay:
         self._vol_task: asyncio.Task | None = None
         # 放歌时的音量（最后设成功的 / 开始时跟随读到的）；叫了小爱后续播，音箱会停在小爱自己的音量，续播后设回这个
         self._music_volume: int | None = None
+        # stop() 之后旧连接（AirPlay 1 的 RTSP 线程收尾）还会调回调，一律不理
+        self._stopped = False
 
     async def start(self):
         """启动该音箱的 AirPlay 服务"""
         try:
             # 保存当前事件循环，以便在 RTSP 线程中安全调用异步函数
             self._loop = asyncio.get_running_loop()
+            self._stopped = False
 
             if resolve_airplay_mode(self.config) == "ap2":
                 offset = float(getattr(self.config, "airplay2_latency_offset", 0.0) or 0.0)
@@ -107,6 +110,7 @@ class SpeakerAirPlay:
 
     async def stop(self):
         """停止该音箱的 AirPlay 服务"""
+        self._stopped = True
         self._airplay_active = False
         # 在途的“叫音箱播放 / 停止”回来一看号变了就放弃（不然后台重启后还会叫音箱放旧地址）
         self._gen += 1
@@ -121,7 +125,9 @@ class SpeakerAirPlay:
                 pass
             self._poll_task = None
         if self.airplay_server:
-            await self.airplay_server.stop()
+            srv = self.airplay_server
+            srv.on_play_start = srv.on_play_stop = srv.on_volume_change = None
+            await srv.stop()
             self.airplay_server = None
             log.info(f"音箱 {self.device_name} 的 AirPlay 服务已停止")
         release_port_slot(self._port_key)
@@ -132,6 +138,8 @@ class SpeakerAirPlay:
         注意: 这个回调从 RTSP 线程调用，不在 asyncio 事件循环中。
         必须使用 run_coroutine_threadsafe 安全调度异步任务。
         """
+        if self._stopped:
+            return
         log.info(f"AirPlay 音频推送到 {self.device_name}: {stream_url}")
         self._gen += 1
         if self._loop and self._loop.is_running():
@@ -165,6 +173,15 @@ class SpeakerAirPlay:
                     return
                 log.info(f"AirPlay 推送到 {self.device_name} 没成功，{PLAY_RETRY_WAIT:g}s 后重试")
                 await asyncio.sleep(PLAY_RETRY_WAIT)
+            if gen is not None and gen != self._gen:
+                # 等小米云回话期间这次作废了（停了、后台重启了）：音箱正被叫去拉已经停掉的流，
+                # 补叫一次停（新会话的推送有锁排在后面，不会被这一下停掉），也不再设音量
+                if success:
+                    try:
+                        await self.controller.stop(also_pause=False)
+                    except Exception as e:
+                        log.warning(f"AirPlay 作废的推送补叫停出错: {e!r}")
+                return
             if success:
                 # 宽限期从推送成功算：重试过几次的话，前面那 10 秒已经用掉了
                 self._play_grace_until = time.time() + 10.0
@@ -215,6 +232,8 @@ class SpeakerAirPlay:
 
         注意: 这个回调从 RTSP 线程调用，不在 asyncio 事件循环中。
         """
+        if self._stopped:
+            return
         log.info(f"AirPlay 停止播放到 {self.device_name}")
         if self._loop and self._loop.is_running():
             asyncio.run_coroutine_threadsafe(self._stop_speaker(self._gen), self._loop)
@@ -349,6 +368,8 @@ class SpeakerAirPlay:
           步骤 8 (-15.0 dB)  → 50%
           步骤 16 (0 dB)     → 100%
         """
+        if self._stopped:
+            return
         if vol_db <= -144:
             volume = 0
         elif vol_db >= 0:

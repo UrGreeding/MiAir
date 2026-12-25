@@ -654,14 +654,20 @@ def test_speaker_login_failed_relogin_skips_cache_and_waiters():
             async def close(self):
                 pass
         a.session = Sess()
-        a.mina_service = object()
-        a._logged_in = True
-        a._last_login_from_cache = True        # 现在用的就是缓存里那份
-        await asyncio.gather(a.relogin_fresh(), a.relogin_fresh())
+        # 别人正拿着登录锁、从本地缓存登录（读回的正是失效的那份）；这时又有一处遇到 Login failed 排队要重登
+        await a._login_lock.acquire()
+        waiter = asyncio.create_task(a.relogin_fresh())
+        await asyncio.sleep(0)
+        await a._do_login()
+        from_cache = a._logged_in and a._last_login_from_cache
+        a._login_count += 1
+        a._login_lock.release()
+        await waiter
+        assert from_cache, "测试前提不对：别人那次应该是从缓存登录成功的"
         return urls
     with tempfile.TemporaryDirectory() as d:
         urls = asyncio.run(run(d))
-    assert any("serviceLogin" in u for u in urls), "重登又用了本地缓存的旧凭证"
+    assert any("serviceLogin" in u for u in urls), "排队的重登看到别人刚从缓存登录成功就跳过了，没去换新凭证"
 
 
 def test_speaker_commands_use_fresh_relogin():

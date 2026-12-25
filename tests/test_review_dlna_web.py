@@ -43,7 +43,7 @@ def _server_with_fake_ffmpeg():
     from miair.dlna.device_server import DeviceServer
     srv = DeviceServer("127.0.0.1", 0)
 
-    async def fake_ffmpeg(data, secs, ct):
+    async def fake_ffmpeg(data, secs, ct, room=None):
         return b"\x01" * 300                      # 快进结果：一小段
     srv._ffmpeg_seek = fake_ffmpeg
     return srv

@@ -248,3 +248,69 @@ def test_play_grace_starts_after_successful_push():
             sa.PLAY_RETRY_WAIT = old_wait
     left = asyncio.run(run())
     assert left > 9, f"推送成功后只剩 {left:.1f}s 宽限期"
+
+
+def test_airplay_push_landing_after_stop_stops_speaker():
+    """AirPlay：推送还在等小米云回话时服务被后台重启停掉（会话号变了），
+    回来后音箱在拉已经停掉的流，要补叫一次停，也不再设音量"""
+    class Ctrl(FakeController):
+        def __init__(self):
+            super().__init__()
+            self.stops = 0
+
+        async def play_url(self, url):
+            s._gen += 1                       # 等回话期间 stop() 了
+            return True
+
+        async def stop(self, **kw):
+            self.stops += 1
+            return True
+
+    async def run():
+        global s
+        ctrl = Ctrl()
+        s = _speaker(ctrl)
+        s._start_poll = lambda: None
+        await s._play_locked("http://127.0.0.1/x.wav", s._gen)
+        return ctrl
+    ctrl = asyncio.run(run())
+    assert ctrl.stops == 1, f"停掉后才落地的推送没补叫停（{ctrl.stops} 次）"
+    assert not ctrl.sent, f"已经作废的推送还去设了音量: {ctrl.sent}"
+
+
+def test_old_connection_callbacks_ignored_after_stop():
+    """后台重启：stop() 之后，旧 AirPlay 1 连接收尾时还会从 RTSP 线程调旧回调，
+    不能再去叫音箱停 / 播放 / 设音量（新服务可能已经在放了）"""
+    class Ctrl(FakeController):
+        def __init__(self):
+            super().__init__()
+            self.stops = 0
+            self.plays = 0
+
+        async def play_url(self, url):
+            self.plays += 1
+            return True
+
+        async def stop(self, **kw):
+            self.stops += 1
+            return True
+
+    async def run():
+        ctrl = Ctrl()
+        s = _speaker(ctrl)
+        s._start_poll = lambda: None
+        s._loop = asyncio.get_running_loop()
+        await s.stop()
+        import threading
+        def rtsp_thread():                    # 旧连接收尾
+            s._on_play_start("http://127.0.0.1/old.wav")
+            s._on_volume_change(_db(50))
+            s._on_play_stop()
+        t = threading.Thread(target=rtsp_thread)
+        t.start()
+        t.join()
+        await asyncio.sleep(1.5)
+        return ctrl
+    ctrl = asyncio.run(run())
+    assert ctrl.stops == 0 and ctrl.plays == 0 and not ctrl.sent, \
+        f"服务停了旧连接还在指挥音箱：停 {ctrl.stops} 次，播 {ctrl.plays} 次，音量 {ctrl.sent}"

@@ -203,7 +203,9 @@ class MediaProxyMixin:
         # 这台音箱这首歌上次的快进结果新的放好后会换掉，算作能腾出来的，但这时不删：
         # 这次放不下或 ffmpeg 失败的话音箱还在放它（删了它的地址就失效，这首歌断掉）
         own_size = self._buffers_size(self._own_seek_buffers(original_url, udn))
-        if not self._buffer_memory_ok(max(0, estimate - own_size)):
+        # 没下完时 src 是复制出来的一份，跑 ffmpeg 期间一直在内存里，也要算上
+        extra = len(src) if partial else 0
+        if not self._buffer_memory_ok(max(0, estimate - own_size) + extra):
             log.warning(f"Seek: 内存不够放快进结果（约 {estimate} 字节），不快进")
             return None
 
@@ -214,14 +216,31 @@ class MediaProxyMixin:
             f"大小={buf.total_size}, 缓冲完成={buf.download_complete}"
         )
 
+        roomed = [False]
+
+        def make_room(size: int) -> bool:
+            """新结果要放进来了：先清别的（不在用的），算上换掉自己上次的之后放得下，
+            才删自己上次的、腾出地方（ffmpeg 已经成功，这时删才安全）；放不下就什么都不动。
+            在读进内存之前做，不然原曲 + 旧 + 新三份同时在内存，超过上限"""
+            own = self._own_seek_buffers(original_url, udn)
+            own_size = self._buffers_size(own)
+            self._cleanup_by_memory(max(0, size - own_size) + extra)
+            if self._total_buffer_memory() - own_size + size + extra > self._max_buffer_memory:
+                log.warning(f"Seek: 内存不够放快进结果（{size} 字节），不快进")
+                return False
+            for bid in own:
+                self._remove_buffer(bid)
+            roomed[0] = True
+            return True
+
         # 1) 尝试 ffmpeg（最可靠）
-        seeked_data = await self._ffmpeg_seek(src, seek_seconds, buf.content_type)
+        seeked_data = await self._ffmpeg_seek(src, seek_seconds, buf.content_type, room=make_room)
         if getattr(self, "_stopped", False):
             return None
 
         # 2) 回退: 格式感知的纯 Python seek（按比例截）。不知道曲长、或者只有半截数据时
         #    比例是错的，不做
-        if seeked_data is None and duration > 0 and not partial:
+        if seeked_data is None and duration > 0 and not partial and not roomed[0]:
             seeked_data = self._format_seek(src, seek_seconds / duration, buf.content_type)
 
         if seeked_data is None or len(seeked_data) == 0:
@@ -236,11 +255,8 @@ class MediaProxyMixin:
         seek_buf.download_complete = True
         seek_buf._complete_event.set()
 
-        # 先清别的（不在用的），确认换掉自己上次的之后放得下，再放新的、删旧的
-        own_size = self._buffers_size(self._own_seek_buffers(original_url, udn))
-        self._cleanup_by_memory(max(0, len(seeked_data) - own_size))
-        if self._total_buffer_memory() - own_size + len(seeked_data) > self._max_buffer_memory:
-            log.warning(f"Seek: 内存不够放快进结果（{len(seeked_data)} 字节），不快进")
+        # ffmpeg 那条路读之前已经腾好地方；按比例截的那条路在这里腾
+        if not roomed[0] and not make_room(len(seeked_data)):
             return None
         seek_bid = secrets.token_urlsafe(16)
         self._media_buffers[seek_bid] = seek_buf

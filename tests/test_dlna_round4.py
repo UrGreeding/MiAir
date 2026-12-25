@@ -323,3 +323,139 @@ def test_set_volume_bad_arg_soap_fault():
         assert not any(c[0] == "vol" for c in sp.calls), sp.calls
     asyncio.run(run())
 
+
+
+def test_pause_or_stop_cloud_failure_retries_stop():
+    """暂停/停止时小米云失败：状态已经记成暂停/停止（轮询不会再纠正），
+    万一音箱没因为断流停下就会一直放、手机却显示停了。要过一会儿再叫一次停"""
+    async def run(which):
+        srv, r, sp = _setup(Cfg())
+        _playing(r, 200.0, 50.0)
+        old = rmod._STOP_RETRY_SEC if hasattr(rmod, "_STOP_RETRY_SEC") else None
+        rmod._STOP_RETRY_SEC = 0.05
+
+        async def bad(**kw):
+            return False
+        if which == "pause":
+            sp.pause = bad
+            await r.pause()
+        else:
+            real_stop = sp.stop
+            n = [0]
+
+            async def stop_first_bad(**kw):
+                n[0] += 1
+                if n[0] == 1:
+                    return False
+                return await real_stop(**kw)
+            sp.stop = stop_first_bad
+            await r.stop()
+        for _ in range(200):
+            if ("stop", {}) in sp.calls or any(c[0] == "stop" for c in sp.calls):
+                break
+            await asyncio.sleep(0.01)
+        retried = any(c[0] == "stop" for c in sp.calls)
+        r.close()
+        await srv.stop()
+        if old is not None:
+            rmod._STOP_RETRY_SEC = old
+        return retried
+    assert asyncio.run(run("pause")), "暂停失败后没再叫一次停"
+    assert asyncio.run(run("stop")), "停止失败后没再叫一次停"
+
+
+def test_user_paused_polls_cloud_slowly():
+    """用户手动暂停/停止后手机 App 还挂着（一直查进度、续订）：以前每 5 秒查一次小米云，
+    一天 1.7 万次。这时轮询除了同步音量没用处，30 秒查一次就够"""
+    async def run():
+        srv, r, sp = _setup(Cfg())
+        _playing(r, 200.0, 50.0)
+        await r.pause()
+        n = [0]
+
+        async def status():
+            n[0] += 1
+            return {"status": 0, "volume": 30}
+        sp.get_status = status
+        for _ in range(6):                    # 相当于 30 秒里轮询 6 次
+            await srv._poll_one(UDN, r)
+        r.close()
+        await srv.stop()
+        return n[0]
+    calls = asyncio.run(run())
+    assert calls <= 1, f"用户暂停后 30 秒内查了 {calls} 次小米云"
+
+
+def test_wav_convert_cancel_kills_ffmpeg():
+    """转 WAV 时切歌/暂停（代理请求被取消）：ffmpeg 要杀掉。以前 finally 只删临时文件，
+    ffmpeg 在后台把整首解码完（多核全开、写出几十 MB），连着切几首会叠好几个"""
+    from miair.dlna.media_buffer import MediaBuffer
+
+    class Hang:
+        def __init__(self):
+            self.killed = False
+            self.returncode = None
+            self._done = asyncio.Event()
+
+        async def communicate(self):
+            await self._done.wait()
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self._done.set()
+
+        async def wait(self):
+            await self._done.wait()
+            return -9
+
+    async def run():
+        srv, r, sp = _setup(Cfg())
+        proc = Hang()
+        started = asyncio.Event()
+
+        async def fake_exec(*a, **kw):
+            started.set()
+            return proc
+        old = asyncio.create_subprocess_exec
+        asyncio.create_subprocess_exec = fake_exec
+        try:
+            buf = MediaBuffer("http://192.0.2.1/a.flac")
+            buf.data = bytearray(b"\x00" * 100)
+            buf.content_type = "audio/flac"
+            buf.download_complete = True
+            t = asyncio.get_running_loop().create_task(srv._convert_buffer_to_wav(buf))
+            await asyncio.wait_for(started.wait(), 10)
+            await asyncio.sleep(0.01)
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+        finally:
+            asyncio.create_subprocess_exec = old
+        r.close()
+        await srv.stop()
+        return proc.killed
+    assert asyncio.run(run()), "转 WAV 被取消后 ffmpeg 没杀掉"
+
+
+def test_play_landing_after_close_stops_speaker():
+    """后台重启时，叫音箱播放的请求还在等小米云回话：回来时服务已经关了，
+    音箱却被叫去拉一个已经没了的地址（小爱报“播放失败”），要补叫一次停"""
+    async def run():
+        srv, r, sp = _setup(Cfg())
+        r.current_uri = "http://192.0.2.1/a.mp3"
+        r.transport_state = rmod.TRANSPORT_STATE_STOPPED
+
+        async def slow_play(url):
+            sp.calls.append(("play", url))
+            r.close()                         # 等回话期间服务关了
+            return True
+        sp.play_url = slow_play
+        await r.play()
+        await srv.stop()
+        return sp.calls
+    calls = asyncio.run(run())
+    assert any(c[0] == "stop" for c in calls), f"关服务后才落地的播放没补叫停: {calls}"

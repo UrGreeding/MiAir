@@ -42,9 +42,11 @@ class TranscodeMixin:
         return self._ffmpeg_path
 
     async def _ffmpeg_seek(
-        self, data: bytes | bytearray, seek_seconds: float, content_type: str
+        self, data: bytes | bytearray, seek_seconds: float, content_type: str, room=None
     ) -> bytes | None:
         """用 ffmpeg 生成从 seek 位置开始的有效音频流。
+
+        room(大小)：读进内存前问一下放不放得下（放得下时它会先腾地方），不行就不读、返回 None
 
         临时文件的写/读（最多 40MB）放到线程里做，不卡事件循环；读出来直接用 bytes，不再复制"""
         ffmpeg = self._check_ffmpeg()
@@ -88,6 +90,8 @@ class TranscodeMixin:
             if proc.returncode != 0:
                 return None
 
+            if room is not None and not room(os.path.getsize(out_path)):
+                return None
             result = await asyncio.to_thread(self._read_file, out_path)
             return result if len(result) > 0 else None
 
@@ -255,7 +259,8 @@ class TranscodeMixin:
         buf._converting = True
         input_path = None
         output_path = None
-        
+        process = None
+
         keep_output = False
         try:
             # 写入临时输入文件（异步避免大文件写入阻塞事件循环）
@@ -343,6 +348,16 @@ class TranscodeMixin:
             log.error(f"WAV 转码异常: {e}")
             return False
         finally:
+            # 被取消（切歌、暂停、关服务）时 ffmpeg 还在跑：杀掉，不然它在后台把整首解码完
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5)
+                except BaseException:
+                    pass
             # 清理临时文件和状态（转好的 WAV 留给代理发）
             for p in (input_path, None if keep_output else output_path):
                 if p:

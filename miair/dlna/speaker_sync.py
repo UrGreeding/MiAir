@@ -15,6 +15,8 @@ from miair.dlna.renderer import DLNARenderer
 
 log = logging.getLogger("miair")
 
+_IDLE_POLL_SEC = 30.0     # 用户自己暂停/停止后多久查一次音箱状态（只为同步音量）
+
 # 播放位置离曲末不到这么多秒时音箱停了，算自然播完
 _NATURAL_END_MARGIN = 3.0
 # 不知道曲长时：一直正常在放、至少放了这么久才停，算自然播完
@@ -29,60 +31,72 @@ class SpeakerSyncMixin:
         try:
             while True:
                 await asyncio.sleep(5)
-                for udn, renderer in self.renderers.items():
-                    if not renderer.speaker:
-                        continue
-
-                    # 检测控制端断开：渲染器处于终端状态（PAUSED/STOPPED）且有媒体URI
-                    # 1. PAUSED 振荡：音箱 STOP 但被强制保持 PAUSED 超过 30 秒
-                    #    语音打断场景（_user_stopped=False）：直接重置
-                    #    用户手动暂停（_user_stopped=True）：需确认无订阅者后重置
-                    # 2. STOPPED 持久：有 URI 但无控制活动超过 60 秒且无订阅者
-                    idle = False
-                    if (
-                        renderer.current_uri
-                        and renderer.transport_state == TRANSPORT_STATE_PAUSED
-                        and renderer._stuck_paused_since > 0
-                        and (time.time() - renderer._stuck_paused_since) > 30
-                    ):
-                        if not renderer._user_stopped:
-                            idle = True
-                        elif (
-                            renderer.event_manager
-                            and not renderer.event_manager.has_subscribers()
-                        ):
-                            idle = True
-                    elif (
-                        renderer.current_uri
-                        and renderer.transport_state == TRANSPORT_STATE_STOPPED
-                        and renderer._last_control_time > 0
-                        and (time.time() - renderer._last_control_time) > 60
-                        and renderer.event_manager
-                        and not renderer.event_manager.has_subscribers()
-                    ):
-                        idle = True
-
-                    if idle:
-                        try:
-                            await renderer.reset_to_idle()
-                        except Exception as e:
-                            log.warning(f"[{renderer.friendly_name}] 重置为空闲失败: {e}")
-                        renderer._stuck_paused_since = 0.0
-                        continue
-
-                    if not renderer.current_uri:
-                        continue
-                    try:
-                        status = await asyncio.wait_for(
-                            renderer.speaker.get_status(), timeout=10
-                        )
-                        await self._sync_renderer_state(udn, renderer, status)
-                    except Exception as e:
-                        log.warning(
-                            f"[{renderer.friendly_name}] 轮询状态暂时失败 (网络或 API 超时): {e}"
-                        )
+                for udn, renderer in list(self.renderers.items()):
+                    await self._poll_one(udn, renderer)
         except asyncio.CancelledError:
             pass
+
+    async def _poll_one(self, udn: str, renderer: DLNARenderer):
+        """轮询一台音箱"""
+        if not renderer.speaker:
+            return
+
+        # 检测控制端断开：渲染器处于终端状态（PAUSED/STOPPED）且有媒体URI
+        # 1. PAUSED 振荡：音箱 STOP 但被强制保持 PAUSED 超过 30 秒
+        #    语音打断场景（_user_stopped=False）：直接重置
+        #    用户手动暂停（_user_stopped=True）：需确认无订阅者后重置
+        # 2. STOPPED 持久：有 URI 但无控制活动超过 60 秒且无订阅者
+        idle = False
+        if (
+            renderer.current_uri
+            and renderer.transport_state == TRANSPORT_STATE_PAUSED
+            and renderer._stuck_paused_since > 0
+            and (time.time() - renderer._stuck_paused_since) > 30
+        ):
+            if not renderer._user_stopped:
+                idle = True
+            elif (
+                renderer.event_manager
+                and not renderer.event_manager.has_subscribers()
+            ):
+                idle = True
+        elif (
+            renderer.current_uri
+            and renderer.transport_state == TRANSPORT_STATE_STOPPED
+            and renderer._last_control_time > 0
+            and (time.time() - renderer._last_control_time) > 60
+            and renderer.event_manager
+            and not renderer.event_manager.has_subscribers()
+        ):
+            idle = True
+
+        if idle:
+            try:
+                await renderer.reset_to_idle()
+            except Exception as e:
+                log.warning(f"[{renderer.friendly_name}] 重置为空闲失败: {e}")
+            renderer._stuck_paused_since = 0.0
+            return
+
+        if not renderer.current_uri:
+            return
+        # 用户自己暂停/停止了：轮询只剩同步音量的用处（不会续播、不会纠正状态），
+        # 手机 App 挂在后台时以前每 5 秒查一次小米云，一天 1.7 万次，放慢到 30 秒
+        if renderer._user_stopped and renderer.transport_state in (
+                TRANSPORT_STATE_PAUSED, TRANSPORT_STATE_STOPPED):
+            now = time.monotonic()
+            if now < getattr(renderer, "_next_idle_poll", 0.0):
+                return
+            renderer._next_idle_poll = now + _IDLE_POLL_SEC
+        try:
+            status = await asyncio.wait_for(
+                renderer.speaker.get_status(), timeout=10
+            )
+            await self._sync_renderer_state(udn, renderer, status)
+        except Exception as e:
+            log.warning(
+                f"[{renderer.friendly_name}] 轮询状态暂时失败 (网络或 API 超时): {e}"
+            )
 
     async def _sync_renderer_state(
         self, udn: str, renderer: DLNARenderer, status: dict

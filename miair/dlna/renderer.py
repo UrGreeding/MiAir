@@ -21,6 +21,8 @@ from miair.speaker import SpeakerController
 
 log = logging.getLogger("miair")
 
+_STOP_RETRY_SEC = 1.5     # 暂停/停止时小米云失败，过多久再叫一次停
+
 
 class DLNARenderer:
     """每个音箱对应一个 DLNA 渲染器实例，管理传输状态"""
@@ -117,6 +119,30 @@ class DLNARenderer:
         for t in list(self._tasks):
             t.cancel()
         self._tasks.clear()
+
+    async def _retry_stop(self, my_op: int):
+        """暂停/停止时小米云那一下失败：状态已经记成停了（轮询不会再纠正），
+        万一音箱没因为断流停下就会一直放、手机却显示停了。过一会儿再叫一次停（只一次）"""
+        await asyncio.sleep(_STOP_RETRY_SEC)
+        if self._closed or my_op != self._op_seq or not self.speaker:
+            return              # 这期间用户又操作了，或者关服务了
+        try:
+            ok = await self.speaker.stop()
+            log.info(f"[{self.friendly_name}] 再叫一次停止：{'成功' if ok else '还是失败'}")
+        except Exception as e:
+            log.warning(f"[{self.friendly_name}] 再叫一次停止出错: {e!r}")
+
+    async def _closed_after_play(self, ok: bool) -> bool:
+        """叫音箱播放回来后服务已经关了（后台重启）：音箱正被叫去拉已经没了的地址，
+        小爱会报“播放失败”，补叫一次停。返回是不是已经关了"""
+        if not self._closed:
+            return False
+        if ok and self.speaker:
+            try:
+                await self.speaker.stop(also_pause=False)
+            except Exception as e:
+                log.warning(f"[{self.friendly_name}] 关服务后补叫停出错: {e!r}")
+        return True
 
     def _unblock_proxy(self):
         """要叫音箱去拉地址之前放行代理（暂停/切歌时 abort 会把本音箱加进屏蔽名单，拉了会 403）"""
@@ -318,7 +344,7 @@ class DLNARenderer:
                 self._play_grace_until = 0.0
                 return False
             success = await self.speaker.play_url(play_url)
-            if self._closed:
+            if await self._closed_after_play(success):
                 return False
             if success:
                 self.transport_state = TRANSPORT_STATE_PLAYING
@@ -390,7 +416,8 @@ class DLNARenderer:
             if success:
                 log.info(f"[{self.friendly_name}] 已暂停")
             else:
-                log.warning(f"[{self.friendly_name}] 暂停时小米云调用失败，仍按用户暂停处理")
+                log.warning(f"[{self.friendly_name}] 暂停时小米云调用失败，仍按用户暂停处理，稍后再叫一次停")
+                self._spawn(self._retry_stop(self._op_seq))
         await self.notify_state_change()
         return success
 
@@ -422,7 +449,8 @@ class DLNARenderer:
             if success:
                 log.info(f"[{self.friendly_name}] 已停止")
             else:
-                log.warning(f"[{self.friendly_name}] 停止时小米云调用失败，仍按用户停止处理")
+                log.warning(f"[{self.friendly_name}] 停止时小米云调用失败，仍按用户停止处理，稍后再叫一次停")
+                self._spawn(self._retry_stop(self._op_seq))
         await self.notify_state_change()
         return success
 
@@ -508,7 +536,7 @@ class DLNARenderer:
                     # 暂停时快进：暂停把本音箱屏蔽了，不放行的话音箱拉快进地址会 403
                     self._unblock_proxy()
                     success = await self.speaker.play_url(seek_url)
-                    if self._closed:
+                    if await self._closed_after_play(success):
                         return False
                     if success:
                         self._accumulated_time = seconds
@@ -621,7 +649,7 @@ class DLNARenderer:
                 # 上面 abort 把本音箱加进了屏蔽名单，叫音箱拉新歌前要放行，不然 403
                 self._unblock_proxy()
                 success = await self.speaker.play_url(play_url)
-                if self._closed:
+                if await self._closed_after_play(success):
                     return False
                 async with self._lock:
                     if success:
@@ -694,7 +722,7 @@ class DLNARenderer:
             # 暂停后按上一首：暂停时屏蔽了代理，要放行
             self._unblock_proxy()
             ok = await self.speaker.play_url(play_url)
-            if self._closed:
+            if await self._closed_after_play(ok):
                 return False
             # 和下一首一样：音箱真的放了，状态、宽限期、进度检查都要跟上
             async with self._lock:
