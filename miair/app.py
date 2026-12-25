@@ -374,7 +374,11 @@ class MiAir:
     async def _stop_dlna_services(self):
         """停止 DLNA 服务"""
         for r in self.renderers.values():
-            # 渲染器自己的播放进度检查任务也要停，不然重启服务后旧的还在跑
+            # 关掉旧渲染器（连同它的进度检查、还没做完的播放 / 快进），不然重启服务后旧的还在跑
+            try:
+                r.close()
+            except Exception as e:
+                log.warning(f"关渲染器出错: {e!r}")
             t = getattr(r, "_play_check_task", None)
             if t:
                 t.cancel()

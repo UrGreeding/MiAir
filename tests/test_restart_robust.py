@@ -272,3 +272,21 @@ def test_av_not_loaded_at_startup():
     p = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr[-500:]
     assert p.stdout.strip().splitlines()[-1] == "False", "启动就把 PyAV 加载进来了"
+
+
+def test_stop_dlna_services_closes_renderers():
+    """重启服务时要关掉旧渲染器：不然正在等地址的播放、快进回来后还会叫音箱放"""
+    async def run(d):
+        app = _app(d)
+        closed = []
+
+        class R:
+            _play_check_task = None
+
+            def close(self):
+                closed.append(1)
+        app.renderers = {"u": R()}
+        await app._stop_dlna_services()
+        assert closed == [1], "旧渲染器没关"
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
