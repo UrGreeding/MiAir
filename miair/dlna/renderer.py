@@ -399,6 +399,10 @@ class DLNARenderer:
         """
         if unit == "REL_TIME":
             seconds = self._parse_time(target)
+            # 记下操作序号：等快进地址的几秒里手机按了停止/暂停/换歌，拿到地址后就不再叫音箱放
+            async with self._lock:
+                self._op_seq += 1
+                my_op = self._op_seq
 
             # 先在锁外生成 seek URL（耗时操作：等待缓冲+ffmpeg）
             seek_url = None
@@ -417,6 +421,9 @@ class DLNARenderer:
 
             # 然后在锁内修改状态
             async with self._lock:
+                if self._op_seq != my_op:
+                    log.info(f"[{self.friendly_name}] Seek to {target} 期间有了新操作（停止/暂停/换歌），这次快进作废")
+                    return False
                 if seek_url:
                     log.info(
                         f"[{self.friendly_name}] Seek to {target} "

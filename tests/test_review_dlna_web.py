@@ -202,6 +202,29 @@ def test_play_does_not_hold_lock_while_seeking():
     asyncio.run(run())
 
 
+def test_stop_during_seek_wait_wins():
+    """快进还在等新地址（要几秒）时手机按了停止：地址拿到后不能再叫音箱放"""
+    async def run():
+        r, sp, rmod = _renderer()
+        await r.set_av_transport_uri("http://192.0.2.1/a.flac", "")
+        r._track_duration = 200.0
+        assert await r.play()
+        sp.calls.clear()
+
+        async def slow_seek(uri, pos, dur, udn):
+            await asyncio.sleep(0.3)
+            return "http://127.0.0.1:1/media/seek"
+        r.seek_url_func = slow_seek
+        seek = asyncio.create_task(r.seek("REL_TIME", "00:01:00"))
+        await asyncio.sleep(0.1)
+        await r.stop()                          # 等地址的时候按了停止
+        await seek
+        plays = [c for c in sp.calls if c[0] == "play"]
+        assert not plays, f"停止之后快进又叫音箱放了: {sp.calls}"
+        assert r.transport_state == rmod.TRANSPORT_STATE_STOPPED, r.transport_state
+    asyncio.run(run())
+
+
 # ---------------------------------------------------------------- C. 网页 XSS
 
 def _js_template_exprs(src):
