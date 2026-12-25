@@ -74,6 +74,8 @@ SILENT_PEAK = 64
 # 手机能不能搜到：启动后 MDNS_FIRST_CHECK_SEC 秒查一次局域网广播，之后每 MDNS_CHECK_EVERY_SEC 秒查一次。
 # 2026-12-23 20:35 网页保存设置后自动重启，avahi 的广播一直停在「正在注册」，手机怎么都搜不到；
 # 查不到就先重启 shairport，再不行连 avahi-daemon 一起重启
+RESTART_BACKOFF_SEC = 2.0       # shairport 意外退出后等多久重启，连续出事按次数加倍（最多 30 秒）
+RESTART_RESET_SEC = 60.0        # 重启后正常跑满这么久，次数清零
 MDNS_FIRST_CHECK_SEC = 10.0
 MDNS_RETRY_SEC = 10.0
 MDNS_CHECK_EVERY_SEC = 300.0
@@ -306,6 +308,10 @@ class ShairportAirPlayServer:
         # 以前看守线程清掉「等结束」和真正结束之间没锁，pbeg 落进空当里新歌会被停掉
         self._lock = threading.RLock()
         self._restart_count = 0
+        self._spawned_at = 0.0
+        # 重启 shairport 只能一处在做：看守线程、广播检查、停服务以前各管各的，
+        # 会同时起两个进程（一个没人管、占着端口）
+        self._proc_lock = threading.RLock()
         # 局域网广播检查（测试里换成假的）
         self.mdns_visible: Callable[[], bool | None] = self._query_mdns
         self.restart_avahi: Callable[[], bool] = _restart_avahi
@@ -350,7 +356,7 @@ class ShairportAirPlayServer:
 
     async def stop(self):
         self._running = False
-        self._kill()
+        await asyncio.to_thread(self._kill_locked)
         _unblock_fifo_reader(self._meta_pipe)
         await self._stream_server.stop()
         log.info(f"AirPlay 2 服务已停止: {self.device_name}")
@@ -375,6 +381,7 @@ class ShairportAirPlayServer:
         env = dict(os.environ)
         if self.model:
             env["SHAIRPORT_MODEL"] = self.model
+        self._spawned_at = time.time()
         self._proc = subprocess.Popen(
             [SHAIRPORT_BIN, "-c", path],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
@@ -385,6 +392,10 @@ class ShairportAirPlayServer:
             t.start()
             self._threads = [x for x in self._threads if x.is_alive()]
             self._threads.append(t)
+
+    def _kill_locked(self):
+        with self._proc_lock:
+            self._kill()
 
     def _kill(self):
         p, self._proc = self._proc, None
@@ -401,15 +412,22 @@ class ShairportAirPlayServer:
             try:
                 time.sleep(1.0)
                 p = self._proc
-                if self._running and p is not None and p.poll() is not None:
+                # p 是 None：上次重启时没起来（写配置失败、内存不够），也要接着试
+                if self._running and (p is None or p.poll() is not None):
                     self._restart_count += 1
-                    wait = min(30, 2 * self._restart_count)
-                    log.warning(f"shairport-sync 退出 (code={p.returncode})，{wait}s 后重启")
+                    wait = min(30.0, RESTART_BACKOFF_SEC * self._restart_count)
+                    why = f"code={p.returncode}" if p is not None else "上次没起来"
+                    log.warning(f"shairport-sync 退出 ({why})，{wait:.0f}s 后重启")
                     self._end_session("shairport 退出")
-                    time.sleep(wait)
-                    if self._running:
-                        self._spawn()
+                    if not self._sleep(wait):
+                        return
+                    with self._proc_lock:
+                        # 等的这段时间广播检查已经重启过了，就不再起一个
+                        if self._running and self._proc is p:
+                            self._spawn_safe()
                     continue
+                if self._restart_count and time.time() - self._spawned_at > RESTART_RESET_SEC:
+                    self._restart_count = 0
                 self._idle_check(time.time())
             except Exception as e:
                 # 出错（比如写配置失败）不能让看守线程死掉，不然之后再也不自动重启
@@ -471,7 +489,11 @@ class ShairportAirPlayServer:
         if not self._sleep(MDNS_FIRST_CHECK_SEC):
             return
         while self._running:
-            self._mdns_check_once()
+            try:
+                self._mdns_check_once()
+            except Exception as e:
+                # 出一次错不能让广播检查就此停掉
+                log.error(f"AirPlay 2: 广播检查出错（接着查）: {e!r}")
             if not self._sleep(MDNS_CHECK_EVERY_SEC):
                 return
 
@@ -483,11 +505,20 @@ class ShairportAirPlayServer:
         return self._running
 
     def _respawn(self):
-        if not self._running:
-            return
-        self._kill()
-        self._end_session("重新广播")
-        self._spawn()
+        with self._proc_lock:
+            if not self._running:
+                return
+            self._kill()
+            self._end_session("重新广播")
+            self._spawn_safe()
+
+    def _spawn_safe(self):
+        """起 shairport；起不来只记日志，_proc 留 None，看守线程会接着试"""
+        try:
+            self._spawn()
+        except Exception as e:
+            self._proc = None
+            log.error(f"AirPlay 2: 启动 shairport-sync 失败（稍后再试）: {e!r}")
 
     def _idle_check(self, now: float):
         with self._lock:
@@ -605,7 +636,11 @@ class ShairportAirPlayServer:
                         if not chunk:
                             break
                         for item in parser.feed(chunk):
-                            self.handle_metadata(*item)
+                            try:
+                                self.handle_metadata(*item)
+                            except Exception as e:
+                                # 一条出错不能让元数据线程停掉，不然之后开始/结束/音量全收不到
+                                log.error(f"AirPlay 2: 处理元数据 {item[1]} 出错: {e!r}")
             except OSError:
                 time.sleep(1.0)
 

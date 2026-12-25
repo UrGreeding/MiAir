@@ -62,6 +62,10 @@ _GAP_KEEP_SEC = 0.1
 # aiohttp 的写缓冲 16KB。这几处加起来不到半秒，卡住时声音只能堆在上面那个会扔旧的队列里（不然积压藏在这几处，门槛就管不住了）。
 _BATCH_MAX_SEC = 0.1
 _SOCK_SNDBUF = 32 * 1024
+# 写给音箱的一块这么久还写不出去，就当音箱没了（突然断电、Wi-Fi 掉线不会正常断开，
+# 不管的话要等十几分钟系统才判定连接超时，这期间一直以为音箱还连着）。
+# 小爱说话时音箱会断开连接，不会卡在这里，所以给宽一点。
+_WRITE_TIMEOUT_SEC = 15.0
 _WRITE_BUF_HIGH = 16 * 1024
 
 
@@ -554,12 +558,13 @@ class AudioStreamServer:
                 writer_done = True
                 loop.call_soon_threadsafe(data_ready.set)
 
+        dead = False
         reader = threading.Thread(target=_reader_thread, daemon=True)
         reader.start()
 
         try:
             # 发送 WAV 头
-            await response.write(self._build_wav_header())
+            await asyncio.wait_for(response.write(self._build_wav_header()), _WRITE_TIMEOUT_SEC)
 
             while not writer_done:
                 await data_ready.wait()
@@ -573,9 +578,12 @@ class AudioStreamServer:
                     taken.set()
                 if chunks:
                     # 批量写入：合并所有 chunk 一次性写出
-                    await response.write(b"".join(chunks))
+                    await asyncio.wait_for(response.write(b"".join(chunks)), _WRITE_TIMEOUT_SEC)
         except (ConnectionResetError, BrokenPipeError):
             log.info("AirPlay: 音箱断开 WAV 音频流连接")
+        except asyncio.TimeoutError:
+            dead = True
+            log.warning(f"AirPlay: 音箱 {_WRITE_TIMEOUT_SEC:.0f} 秒没收数据，当作断开")
         except Exception:
             pass
         finally:
@@ -585,10 +593,14 @@ class AudioStreamServer:
             with self._client_lock:
                 self._clients = max(0, self._clients - 1)
 
-        try:
-            await response.write_eof()
-        except Exception:
-            pass
+        if dead:
+            if request.transport is not None:
+                request.transport.abort()       # 发不出去的数据不等了，直接断
+        else:
+            try:
+                await asyncio.wait_for(response.write_eof(), 5)
+            except Exception:
+                pass
         log.info("AirPlay: WAV 音频流结束")
         return response
 

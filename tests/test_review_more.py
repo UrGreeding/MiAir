@@ -20,7 +20,7 @@ class FakeSpeaker:
         self.calls.append(("play", url))
         return True
 
-    async def stop(self):
+    async def stop(self, **kw):
         self.calls.append(("stop",))
         return True
 

@@ -95,7 +95,7 @@ class FakeController:
         await asyncio.sleep(0.05)
         return self.play_results.pop(0) if self.play_results else True
 
-    async def stop(self):
+    async def stop(self, **kw):
         await asyncio.sleep(0.3)          # 真机两次 API 调用，比 play 慢
         self.calls.append("stop")
         return True

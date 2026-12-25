@@ -190,7 +190,7 @@ def test_stop_retried_and_stream_closed_after_speaker_stopped():
             super().__init__()
             self.stops = 0
 
-        async def stop(self):
+        async def stop(self, **kw):
             self.stops += 1
             await asyncio.sleep(0.05)
             return self.stops >= 2          # 第一次超时失败

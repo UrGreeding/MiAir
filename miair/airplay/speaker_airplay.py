@@ -231,7 +231,7 @@ class SpeakerAirPlay:
         ok = False
         for attempt in range(2):            # 小米云偶尔回“request timed out”：过一秒再叫一次
             try:
-                ok = bool(await self.controller.stop())
+                ok = bool(await self.controller.stop(also_pause=False))
             except Exception:
                 ok = False
             if ok:

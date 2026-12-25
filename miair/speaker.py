@@ -119,14 +119,18 @@ class SpeakerController:
                     return False
             return False
 
-    async def stop(self) -> bool:
-        """停止播放"""
+    async def stop(self, also_pause: bool = True) -> bool:
+        """停止播放
+
+        also_pause=False：只发一次 player_stop（AirPlay 结束时用：之后音频流也关了，
+        不会有残留；再多叫一次小米云，下一首要晚 1～2 秒才出声）。"""
         try:
             await self.auth.ensure_login()
             # 某些型号的小爱音箱在 stop 后仍会残留缓存，
             # 连续调用 stop + pause 可以更彻底地清空播放状态。
             ret = await self.auth.mina_service.player_stop(self.device_id)
-            await self.pause()
+            if also_pause:
+                await self.pause()
             log.info(f"player_stop device_id={self.device_id} ret={ret}")
             return True
         except Exception as e:
@@ -141,7 +145,8 @@ class SpeakerController:
                 try:
                     await self.auth.ensure_login()
                     await self.auth.mina_service.player_stop(self.device_id)
-                    await self.pause()
+                    if also_pause:
+                        await self.pause()
                     return True
                 except Exception as e2:
                     log.error(f"重新登录后 stop 仍然失败: {e2}")
