@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 
 from aiohttp import web
@@ -131,8 +132,9 @@ class UpnpHandlersMixin:
         if not callback:
             return web.Response(status=400)
 
-        # 提取 URL (格式: <http://...>)
-        callback_url = callback.strip("<>")
+        # 提取 URL (格式: <http://...>，可以有好几个 <http://a><http://b>，用第一个)
+        m = re.search(r"<(http[^>]+)>", callback)
+        callback_url = m.group(1) if m else callback.strip().strip("<>")
         timeout = self._parse_timeout(request.headers.get("TIMEOUT", ""))
 
         sid = event_manager.subscribe(callback_url, timeout)

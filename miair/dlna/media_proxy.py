@@ -20,6 +20,8 @@ _MAX_BUFFERS = 10
 _SEEK_WAIT = 15.0
 # 下载没完时快进：目标位置后面至少还要有这么多已下好的数据才用
 _SEEK_READY_MARGIN = 512 * 1024
+# 读曲长（ffmpeg 读文件头）最多等这么久（秒）：在状态轮询里跑
+_PROBE_TIMEOUT = 3.0
 
 
 class MediaProxyMixin:
@@ -191,11 +193,15 @@ class MediaProxyMixin:
             log.warning("Seek: 缓冲里没有数据")
             return None
 
-        # 同一首歌上次快进的结果不要了（马上要换成这次的）；再问一下放不放得下这次的结果
-        # （和原曲差不多大）。以前快进结果不算进总上限，连着快进两三次就可能把容器撑爆
-        self._drop_seek_buffers(original_url, keep=buffer_id)
-        if not self._buffer_memory_ok(len(src)):
-            log.warning(f"Seek: 内存不够放快进结果（约 {len(src)} 字节），不快进")
+        # 跑 ffmpeg 前先粗估一下放不放得下这次的结果：快进结果是剩下那一段，
+        # 约是原曲 ×（1 - 目标/曲长）；不知道曲长按整首算。以前按整首估，原曲又删不掉，
+        # 超过总上限一半的歌（CD 音质 FLAC 24~40MB）都快进不了。真正的把关在 ffmpeg 之后。
+        # 本音箱上次的快进结果这时不删：这次失败的话音箱还在放它
+        estimate = len(src)
+        if duration > 0:
+            estimate = int(len(src) * (1 - seek_seconds / duration))
+        if not self._buffer_memory_ok(estimate):
+            log.warning(f"Seek: 内存不够放快进结果（约 {estimate} 字节），不快进")
             return None
 
         fmt = self._detect_audio_format(src)
@@ -238,6 +244,8 @@ class MediaProxyMixin:
 
         token = secrets.token_urlsafe(16)
         self._proxy_tokens[token] = (seek_bid, 0, udn)
+        # 新的放好了，这台音箱这首歌以前的快进结果不要了（别的音箱放同一首的不动）
+        self._drop_seek_buffers(original_url, udn, keep=seek_bid)
         url = f"http://{self.hostname}:{self.dlna_port}/media/{token}"
         log.info(
             f"Seek 音频就绪: {len(seeked_data)} bytes "
@@ -270,16 +278,31 @@ class MediaProxyMixin:
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE)
             try:
-                _, err = await asyncio.wait_for(proc.communicate(), timeout=10)
+                # 在状态轮询里跑，卡住会耽误别的音箱的轮询：最多等 3 秒
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=_PROBE_TIMEOUT)
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
                 return 0.0
+            except asyncio.CancelledError:
+                # 轮询被取消（关服务）：ffmpeg 不能留在后台；没读完，下次再读
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                raise
             m = re.search(rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", err or b"")
-            if m:
+            if m and re.search(rb"estimat", err, re.IGNORECASE):
+                # VBR MP3 没有 Xing 头：ffmpeg 只能按开头的码率估，能差几十秒。
+                # 拿错的曲长判断放没放完，放完的歌会被当成打断又续播，不如不知道
+                log.info("文件里读不到准确曲长（只能按码率估），不用")
+            elif m:
                 h, mi, se = int(m.group(1)), int(m.group(2)), float(m.group(3))
                 buf._duration_est = h * 3600 + mi * 60 + se
                 log.info(f"手机没给曲长，从文件读出 {buf._duration_est:.1f}s")
+        except asyncio.CancelledError:
+            buf._duration_est = None       # 没读完，下次轮询再读
+            raise
         except Exception as e:
             log.debug(f"读曲长失败: {e!r}")
         finally:
@@ -289,10 +312,15 @@ class MediaProxyMixin:
                 pass
         return buf._duration_est
 
-    def _drop_seek_buffers(self, original_url: str, keep: str = ""):
-        """删掉这首歌以前快进生成的缓冲（原曲那个不动）"""
+    def _drop_seek_buffers(self, original_url: str, udn: str, keep: str = ""):
+        """删掉这台音箱（udn）这首歌以前快进生成的缓冲。原曲那个不动；
+        别的音箱放同一首歌的快进结果也不动（看它的代理地址是给谁的）"""
+        originals = set(self._url_to_buffer.values())
+        mine = {bid for bid, _, u in self._proxy_tokens.values() if u == udn}
+        others = {bid for bid, _, u in self._proxy_tokens.values() if u != udn}
         for bid, b in list(self._media_buffers.items()):
-            if bid != keep and b.remote_url == original_url and self._url_to_buffer.get(original_url) != bid:
+            if (bid != keep and b.remote_url == original_url and bid not in originals
+                    and bid in mine and bid not in others):
                 self._remove_buffer(bid)
 
     def _protected_buffer_ids(self) -> set[str]:

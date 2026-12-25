@@ -55,7 +55,7 @@ class FakeSpeaker:
         self.calls.append(("vol", v))
         return True
 
-    async def get_volume(self):
+    async def get_volume(self, strict=False):
         self.vol_calls += 1
         return 30
 
@@ -1069,3 +1069,327 @@ def test_unknown_duration_estimated_from_buffer():
     dur, queued = asyncio.run(run())
     assert 28 <= dur <= 32, f"没读出曲长: {dur}"
     assert queued, "放到一半被打断，却当成放完了，没续播"
+
+
+# ---------------------------------------------------------------- 第 2 轮检查补充
+
+def test_next_track_gives_up_not_stuck_transitioning():
+    """切下一首等音箱停的那 1 秒里手机又发了新的“下一首”：放弃自动切歌时不能一直卡在“切换中”
+    （轮询碰到切换中直接跳过，以后再也不更新状态）"""
+    async def run():
+        srv, r, sp = _setup()
+        await r.set_av_transport_uri("http://192.0.2.1/a.mp3", "")
+        await r.set_next_av_transport_uri("http://192.0.2.1/b.mp3", "")
+        r.transport_state = rmod.TRANSPORT_STATE_PLAYING
+        orig = sp.stop
+
+        async def stop(**kw):
+            await r.set_next_av_transport_uri("http://192.0.2.1/c.mp3", "")
+            return await orig(**kw)
+        sp.stop = stop
+        ok = await r.next_track()
+        state = r.transport_state
+        r.close()
+        await srv.stop()
+        return ok, state
+    ok, state = asyncio.run(run())
+    assert ok is False
+    assert state == rmod.TRANSPORT_STATE_STOPPED, f"放弃切歌后状态卡在 {state}"
+
+
+def test_seek_big_flac_allowed_by_remaining_size():
+    """CD 音质 FLAC 30MB（超过总上限 48MB 的一半）：快进到一半，结果只有剩下那一半，放得下就要能快进
+    （以前按整首大小估，原曲又删不掉，24~40MB 的歌都快进不了）"""
+    from miair.dlna.media_buffer import MediaBuffer
+
+    async def run():
+        srv, r, sp = _setup()
+        size = 30 * 1024 * 1024
+        got = []
+
+        async def fake_ffmpeg(data, secs, ct):
+            got.append(secs)
+            return b"\x01" * (size // 2)
+        srv._ffmpeg_seek = fake_ffmpeg
+        a = "http://192.0.2.1/big.flac"
+        r.current_uri = a                                 # 原曲正在用，不能删
+        buf = MediaBuffer(a)
+        buf.data = bytearray(size)
+        buf.total_size = size
+        buf.download_complete = True
+        buf._complete_event.set()
+        srv._media_buffers["b1"] = buf
+        srv._url_to_buffer[a] = "b1"
+        srv._max_buffer_memory = 48 * 1024 * 1024
+        url = await srv.create_seek_url(a, 50.0, 100.0, UDN)
+        r.close()
+        await srv.stop()
+        return url, got
+    url, got = asyncio.run(run())
+    assert url and got == [50.0], (url, got)
+
+
+def _seek_two_udn_srv():
+    from miair.dlna.media_buffer import MediaBuffer
+    srv, r, sp = _setup()
+    a = "http://192.0.2.1/a.flac"
+    r.current_uri = a
+    buf = MediaBuffer(a)
+    buf.data = bytearray(b"\x02" * 1000)
+    buf.total_size = 1000
+    buf.download_complete = True
+    buf._complete_event.set()
+    srv._media_buffers["b1"] = buf
+    srv._url_to_buffer[a] = "b1"
+    return srv, r, a
+
+
+def _seek_bid(srv, url):
+    token = url.rsplit("/", 1)[1]
+    return srv._proxy_tokens[token][0]
+
+
+def test_seek_other_speaker_keeps_its_seek_buffer():
+    """两台音箱放同一首歌：B 快进不能把 A 正在放的快进结果删掉"""
+    async def run():
+        srv, r, a = _seek_two_udn_srv()
+
+        async def fake_ffmpeg(data, secs, ct):
+            return b"\x01" * 300
+        srv._ffmpeg_seek = fake_ffmpeg
+        ua = await srv.create_seek_url(a, 10.0, 100.0, "uuid:a")
+        bid_a = _seek_bid(srv, ua)
+        ub = await srv.create_seek_url(a, 20.0, 100.0, "uuid:b")
+        alive = bid_a in srv._media_buffers and len(srv._media_buffers[bid_a].data) == 300
+        ua2 = await srv.create_seek_url(a, 30.0, 100.0, "uuid:a")
+        replaced = bid_a not in srv._media_buffers
+        r.close()
+        await srv.stop()
+        return ub, alive, ua2, replaced
+    ub, alive, ua2, replaced = asyncio.run(run())
+    assert ub and alive, "B 快进把 A 正在放的快进结果删了"
+    assert ua2 and replaced, "A 自己再快进，旧的快进结果应换掉"
+
+
+def test_failed_seek_keeps_old_seek_buffer():
+    """快进失败（ffmpeg 不行、也截不出来）：音箱可能还在放上次的快进结果，不能先删掉"""
+    async def run():
+        srv, r, a = _seek_two_udn_srv()
+        results = [b"\x01" * 300]
+
+        async def fake_ffmpeg(data, secs, ct):
+            return results.pop(0) if results else None
+        srv._ffmpeg_seek = fake_ffmpeg
+        srv._format_seek = lambda data, ratio, ct: None
+        u1 = await srv.create_seek_url(a, 10.0, 100.0, UDN)
+        bid1 = _seek_bid(srv, u1)
+        u2 = await srv.create_seek_url(a, 20.0, 100.0, UDN)
+        alive = bid1 in srv._media_buffers and len(srv._media_buffers[bid1].data) == 300
+        r.close()
+        await srv.stop()
+        return u1, u2, alive
+    u1, u2, alive = asyncio.run(run())
+    assert u1 and u2 is None
+    assert alive, "快进失败时把正在放的旧快进结果删了"
+
+
+def test_refresh_volume_not_overwrite_newer_set():
+    """后台读音量期间手机设了新音量：读回来的旧值不能盖掉新设的"""
+    async def run():
+        srv, r, sp = _setup()
+        r.volume = 50
+        gate = asyncio.Event()
+
+        async def slow_get_volume(**kw):
+            await gate.wait()
+            return 30
+        sp.get_volume = slow_get_volume
+        await r.get_volume()                       # 记着的旧了，后台去读
+        await asyncio.sleep(0.01)
+        await r.set_volume(70)                     # 读的过程中手机设了 70
+        gate.set()
+        await asyncio.sleep(0.05)
+        v = r.volume
+        r.close()
+        await srv.stop()
+        return v
+    v = asyncio.run(run())
+    assert v == 70, f"手机设的 70 被读回来的旧值 {v} 盖掉了"
+
+
+def test_refresh_volume_ignores_failed_read():
+    """读音量失败（网络抖一下）：不能拿上次记着的/默认 50 当真音量写进去、还通知手机"""
+    from miair.speaker import SpeakerController
+
+    class BadMina:
+        async def player_get_status(self, did):
+            raise ConnectionError("网络断了")
+
+    class Auth:
+        mina_service = BadMina()
+
+        async def ensure_login(self):
+            return True
+
+    ctrl = SpeakerController(types.SimpleNamespace(device_id="d1", did="1"), Auth())
+
+    async def run():
+        srv, r, sp = _setup()
+        r.volume = 30
+        notified = []
+
+        async def notify():
+            notified.append(1)
+        r.notify_state_change = notify
+        sp.get_volume = ctrl.get_volume
+        await r.get_volume()
+        await asyncio.sleep(0.05)
+        v = r.volume
+        r.close()
+        await srv.stop()
+        return v, notified
+    v, notified = asyncio.run(run())
+    assert v == 30 and not notified, f"读失败却写成了 {v}，通知了 {len(notified)} 次"
+    # 别的地方（AirPlay）照旧：失败回上次记着的
+    assert asyncio.run(ctrl.get_volume()) == 50
+
+
+def _vbr_mp3_no_xing(seconds):
+    d = tempfile.mkdtemp(prefix="miair_t_")
+    p = os.path.join(d, "v.mp3")
+    # 前一半静音、后一半正弦的 VBR：头几帧码率很低，按码率估的曲长差很远（20 秒估成 30 多秒）
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+                    "-af", f"volume=enable='lt(t,{seconds / 2})':volume=0",
+                    "-c:a", "libmp3lame", "-q:a", "0", "-write_xing", "0", p], check=True)
+    with open(p, "rb") as f:
+        data = f.read()
+    shutil.rmtree(d, ignore_errors=True)
+    return data
+
+
+def test_estimate_duration_ignores_bitrate_guess():
+    """VBR MP3 没有 Xing 头：ffmpeg 只能按码率估曲长（差几十秒），不能拿来用
+    （按错的曲长判断放没放完，放完的歌会被当成被打断又续播）"""
+    from miair.dlna.media_buffer import MediaBuffer
+
+    async def run():
+        srv, r, sp = _setup()
+        a = "http://192.0.2.1/v.mp3"
+        buf = MediaBuffer(a)
+        buf.data = bytearray(_vbr_mp3_no_xing(20))
+        buf.total_size = len(buf.data)
+        buf.download_complete = True
+        buf._complete_event.set()
+        srv._media_buffers["b1"] = buf
+        srv._url_to_buffer[a] = "b1"
+        est = await srv._estimate_duration(a)
+        r.close()
+        await srv.stop()
+        return est
+    est = asyncio.run(run())
+    assert est == 0.0, f"用了按码率估的曲长 {est}"
+
+
+class _HangProc:
+    def __init__(self):
+        self.killed = False
+        self._done = asyncio.Event()
+
+    async def communicate(self):
+        await self._done.wait()
+        return b"", b""
+
+    def kill(self):
+        self.killed = True
+        self._done.set()
+
+    async def wait(self):
+        await self._done.wait()
+        return -9
+
+
+def _probe_srv(proc):
+    from miair.dlna.media_buffer import MediaBuffer
+    srv, r, sp = _setup()
+    a = "http://192.0.2.1/p.mp3"
+    buf = MediaBuffer(a)
+    buf.data = bytearray(b"\x00" * 100)
+    buf.total_size = 100
+    buf.download_complete = True
+    buf._complete_event.set()
+    srv._media_buffers["b1"] = buf
+    srv._url_to_buffer[a] = "b1"
+
+    async def fake_exec(*args, **kw):
+        return proc
+    return srv, r, a, fake_exec
+
+
+def test_estimate_duration_short_timeout():
+    """读曲长在状态轮询里跑：ffmpeg 卡住最多等 3 秒（以前 10 秒，别的音箱的轮询都被卡住）"""
+    async def run():
+        proc = _HangProc()
+        srv, r, a, fake_exec = _probe_srv(proc)
+        old = asyncio.create_subprocess_exec
+        asyncio.create_subprocess_exec = fake_exec
+        try:
+            t0 = time.monotonic()
+            est = await asyncio.wait_for(srv._estimate_duration(a), timeout=6)
+            took = time.monotonic() - t0
+        except asyncio.TimeoutError:
+            est, took = None, 99.0
+        finally:
+            asyncio.create_subprocess_exec = old
+        r.close()
+        await srv.stop()
+        return est, took, proc.killed
+    est, took, killed = asyncio.run(run())
+    assert took <= 3.5, f"等了 {took:.1f} 秒"
+    assert est == 0.0 and killed
+
+
+def test_estimate_duration_cancel_kills_ffmpeg():
+    """读曲长时轮询任务被取消（关服务）：ffmpeg 要杀掉，不能留在后台"""
+    async def run():
+        proc = _HangProc()
+        srv, r, a, fake_exec = _probe_srv(proc)
+        old = asyncio.create_subprocess_exec
+        asyncio.create_subprocess_exec = fake_exec
+        try:
+            t = asyncio.get_running_loop().create_task(srv._estimate_duration(a))
+            await asyncio.sleep(0.1)
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+        finally:
+            asyncio.create_subprocess_exec = old
+        r.close()
+        await srv.stop()
+        return proc.killed
+    assert asyncio.run(run()), "取消后 ffmpeg 没被杀掉"
+
+
+def test_subscribe_multiple_callback_urls():
+    """SUBSCRIBE 的 CALLBACK 带好几个地址 <http://a><http://b>：用第一个（以前拼成一个坏地址，通知发不出去）"""
+    async def run():
+        srv, r, sp = _setup()
+        client = await _client(srv.app)
+        try:
+            resp = await client.request(
+                "SUBSCRIBE", f"/device/{UDN}/AVTransport/event",
+                headers={"CALLBACK": "<http://192.0.2.5:4000/cb1><http://192.0.2.5:4000/cb2>",
+                         "NT": "upnp:event", "TIMEOUT": "Second-300"})
+            status = resp.status
+            urls = [s.callback_url for em in srv.event_managers.values()
+                    for s in em._subscriptions.values()]
+        finally:
+            await client.close()
+            r.close()
+            await srv.stop()
+        return status, urls
+    status, urls = asyncio.run(run())
+    assert status == 200, status
+    assert urls == ["http://192.0.2.5:4000/cb1"], urls
