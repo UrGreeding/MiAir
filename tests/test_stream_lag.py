@@ -563,14 +563,17 @@ def test_source_gap_keeps_speaker_fed():
     assert abs(extra) < 0.3, f"收到的声音比真实时间多/少了 {extra:+.2f}s（补的静音没扣回来）"
 
 
-async def _late_start_run(first_audio_after: float):
-    """音箱连上了，手机过一会儿才出第一声（AirPlay 2 刚开始要先缓冲），量第一声之前音箱收到多少静音"""
+async def _late_start_run(first_audio_after: float, lead_in_zeros: float = 0.0):
+    """音箱连上了，手机过一会儿才出第一声（AirPlay 2 刚开始要先缓冲），量第一声之前音箱收到多少静音。
+    lead_in_zeros：shairport 先一口气吐出这么多秒全零（它的开场静音），再等 first_audio_after 秒出真声音"""
     srv = asm.AudioStreamServer("127.0.0.1", 0)
     await srv.start()
     srv.start_streaming()
     stop = threading.Event()
 
     def produce():
+        if lead_in_zeros:
+            srv.write_pcm(b"\x00" * (int(lead_in_zeros * BPS) // 4 * 4))
         time.sleep(first_audio_after)
         t0, i = time.monotonic(), 1                     # 从 1 起编号：0 号块全是 0，和静音分不出
         while not stop.is_set():
@@ -603,6 +606,14 @@ def test_no_silence_before_first_audio():
     还没出过声时音箱等着就行（它还没开始放，等一下不会卡），不该补静音"""
     silent = asyncio.run(_late_start_run(0.9))
     assert silent < 0.1, f"第一声之前音箱收到了 {silent:.2f}s 静音，整首歌都会晚这么多"
+
+
+def test_no_silence_fill_after_lead_in_zeros():
+    """2026-12-25 22:06：shairport 开头先吐 0.3 秒左右全零的开场静音，再过 1 秒才出真声音。
+    上一版只看「收没收到过东西」，全零也算，结果照样补了 0.96 秒静音、扣不回来。
+    真声音（不全是零）出来之前都不该补"""
+    silent = asyncio.run(_late_start_run(1.0, lead_in_zeros=0.3))
+    assert silent < 0.45, f"真声音之前音箱收到了 {silent:.2f}s 静音（开场只有 0.3s），多出来的整首歌都会晚"
 
 
 if __name__ == "__main__":

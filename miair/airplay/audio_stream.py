@@ -494,8 +494,15 @@ class AudioStreamServer:
             keep = int(_GAP_KEEP_SEC * bps)
             # 上次收到声音的时间。还没出过声时是 None：音箱还没开始放，等一下不会卡，不补静音
             # （以前从连上算起，AirPlay 2 开头要缓冲零点几秒，先塞给音箱一截静音，
-            # 声音来了是照实时速度来的、扣不回来，整首歌都晚这么多；2026-12-25 21:09 塞了 0.88 秒）
+            # 声音来了是照实时速度来的、扣不回来，整首歌都晚这么多；2026-12-25 21:09 塞了 0.88 秒）。
+            # 「出过声」要等到第一块不全是零的：shairport 开头会先吐一小截全零的开场静音，
+            # 再过一秒多才出真声音，全零也算的话照样补（22:06 补了 0.96 秒）
             last_rx = None
+
+            def heard(chunk: bytes, now: float):
+                nonlocal last_rx
+                if last_rx is not None or chunk.strip(b'\x00'):
+                    last_rx = now
             filled_upto = None             # 断档中：静音补到了哪个时间点
             debt = 0                       # 补了还没扣回的静音（字节）
             filled_ms = 0
@@ -553,7 +560,7 @@ class AudioStreamServer:
                     if chunk is None:
                         break
                     now = time.monotonic()
-                    last_rx = now
+                    heard(chunk, now)
                     if filled_upto is not None:            # 断档结束，声音回来了
                         filled_upto = None
                         if debt > 0:
@@ -577,7 +584,7 @@ class AudioStreamServer:
                             ended = True
                             break
                         now = time.monotonic()
-                        last_rx = now
+                        heard(chunk, now)
                     if batch:
                         push(batch)
                     if ended:
