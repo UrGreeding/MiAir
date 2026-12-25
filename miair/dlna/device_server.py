@@ -59,6 +59,8 @@ class DeviceServer(MediaProxyMixin, TranscodeMixin, AudioSeekMixin, UpnpHandlers
         self._max_buffer_memory = 48 * 1024 * 1024
         # fire-and-forget 任务集合
         self._background_tasks: set[asyncio.Task] = set()
+        # stop() 之后为 True：不再新建下载 session、缓冲、代理/快进地址
+        self._stopped = False
         self._setup_routes()
 
     def _setup_routes(self):
@@ -139,6 +141,8 @@ class DeviceServer(MediaProxyMixin, TranscodeMixin, AudioSeekMixin, UpnpHandlers
 
     async def stop(self):
         """停止 HTTP 服务"""
+        # 先立标志：停的过程中和之后，还在跑的播放/快进拿不到新地址，也不会再建 session
+        self._stopped = True
         # 停止轮询
         if self._poll_task:
             self._poll_task.cancel()
@@ -179,6 +183,7 @@ class DeviceServer(MediaProxyMixin, TranscodeMixin, AudioSeekMixin, UpnpHandlers
         self._cleanup_all_buffers()
         if self._proxy_session and not self._proxy_session.closed:
             await self._proxy_session.close()
+        self._proxy_session = None
         if self._runner:
             # 添加超时，避免卡住
             try:

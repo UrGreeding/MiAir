@@ -20,6 +20,14 @@ log = logging.getLogger("miair")
 # SOAP 命名空间
 SOAP_NS = "http://schemas.xmlsoap.org/soap/envelope/"
 
+# 只是查询、不改变状态的 SOAP 动作（手机每一两秒发一次）
+_QUERY_ACTIONS = {"ListPresets"}
+
+
+def is_query_action(action: str) -> bool:
+    """Get* 和 ListPresets 只是查询：不算用户操作、日志用 debug"""
+    return action.startswith("Get") or action in _QUERY_ACTIONS
+
 
 def parse_soap_action(soap_action_header: str) -> tuple[str, str]:
     """从 SOAPAction header 解析服务 URN 和动作名
@@ -80,7 +88,14 @@ async def handle_soap_request(
     Returns:
         (response_xml, http_status_code)
     """
-    log.info(f"[{renderer.friendly_name}] SOAP: {action} params={params}")
+    if is_query_action(action):
+        # 手机每一两秒查一次进度/状态/音量，INFO 级别会把日志刷满
+        log.debug(f"[{renderer.friendly_name}] SOAP: {action} params={params}")
+    else:
+        # 元数据（DIDL）动辄几 KB，只留前 200 字
+        short = {k: (v[:200] + "…" if isinstance(v, str) and len(v) > 200 else v)
+                 for k, v in params.items()}
+        log.info(f"[{renderer.friendly_name}] SOAP: {action} params={short}")
 
     if service_urn == AVTRANSPORT_URN:
         return await _handle_avtransport(renderer, action, params)

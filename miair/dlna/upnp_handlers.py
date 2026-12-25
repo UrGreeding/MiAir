@@ -10,6 +10,7 @@ from miair.dlna.eventing import EventManager, build_last_change_event
 from miair.dlna.renderer import DLNARenderer
 from miair.dlna.soap_handler import (
     handle_soap_request,
+    is_query_action,
     parse_soap_action,
     parse_soap_body,
 )
@@ -21,6 +22,9 @@ from miair.dlna.templates import (
 )
 
 log = logging.getLogger("miair")
+
+# 订阅时长上限（秒）：手机要 infinite 或很长的，也按这个给，到期不续就清掉
+_MAX_SUBSCRIBE_TIMEOUT = 1800
 
 
 class UpnpHandlersMixin:
@@ -67,7 +71,7 @@ class UpnpHandlersMixin:
         if not renderer:
             return web.Response(status=404, text="Device not found")
 
-        # 记录最后活动时间
+        # 记录最后活动时间（只用来判断控制端还在不在；查询也算“还在”）
         renderer._last_control_time = time.time()
 
         # 解析 SOAPAction
@@ -75,6 +79,9 @@ class UpnpHandlersMixin:
         if not soap_action:
             soap_action = request.headers.get("SOAPACTION", "")
         service_urn, action = parse_soap_action(soap_action)
+        if not is_query_action(action):
+            # 改变状态的指令才算“用户操作过”（自动续播据此决定要不要续）
+            renderer._last_user_op_time = time.time()
 
         # 解析请求体
         body = await request.text()
@@ -181,10 +188,12 @@ class UpnpHandlersMixin:
 
     @staticmethod
     def _parse_timeout(timeout_header: str) -> int:
-        """解析 TIMEOUT header (e.g., 'Second-1800')"""
+        """解析 TIMEOUT header (e.g., 'Second-1800')，封顶 1800 秒"""
         if timeout_header.startswith("Second-"):
             try:
-                return int(timeout_header[7:])
+                t = int(timeout_header[7:])
+                if t > 0:
+                    return min(t, _MAX_SUBSCRIBE_TIMEOUT)
             except ValueError:
                 pass
-        return 1800
+        return _MAX_SUBSCRIBE_TIMEOUT
