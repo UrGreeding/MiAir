@@ -116,7 +116,15 @@ class SpeakerSyncMixin:
             )
             # 跳过从 PAUSED 到 PLAYING 的状态更新
             or (old_state == TRANSPORT_STATE_PAUSED and new_state == TRANSPORT_STATE_PLAYING)
+            # 停止时读到音箱在放也不改：手机按了停止 / 播放失败，音箱那边可能还没停下来，
+            # 改成“在放”的话开始时间是 0，进度不走，手机看到的是假在放
+            or (old_state == TRANSPORT_STATE_STOPPED and new_state == TRANSPORT_STATE_PLAYING)
         )
+        if old_state == TRANSPORT_STATE_PAUSED and new_state == TRANSPORT_STATE_STOPPED:
+            # 暂停着、音箱报停止（LX05 暂停其实发的是停止，暂停后一直报 0；被小爱打断后也是）：
+            # 本来就是“暂停”，不算变化，不改状态、不通知手机、不写日志（以前每 5 秒来一遍）
+            self._note_paused_speaker_stopped(udn, renderer)
+            skip = True
         if skip:
             if volume_changed:
                 await renderer.notify_state_change()       # 音箱上调了音量，告诉手机
@@ -193,7 +201,8 @@ class SpeakerSyncMixin:
                 self._resume_tasks.pop(udn).cancel()
             if renderer.next_uri:
                 # 手机预设了下一首：直接切（和快放完时 _check_play_status 的做法一样）
-                renderer._spawn(renderer.next_track())
+                # 音箱已经自己停了，不用再叫停止、也不用等它停
+                renderer._spawn(renderer.next_track(already_stopped=True))
                 return f"{old_state} -> {new_state} (自然播完，切下一首)"
             return f"{old_state} -> {new_state} (自然播完)"
 
@@ -207,25 +216,8 @@ class SpeakerSyncMixin:
 
             if renderer._stuck_paused_since == 0.0:
                 renderer._stuck_paused_since = time.time()
-
-            if (
-                self.config
-                and self.config.auto_resume_on_interrupt
-                and not renderer._user_stopped
-                and (time.time() - renderer._stuck_paused_since) < 15
-            ):
-                if udn in self._resume_tasks:
-                    self._resume_tasks[udn].cancel()
-                delay = self.config.resume_delay_seconds
-                task = asyncio.create_task(self._auto_resume_after_delay(udn, delay))
-                self._resume_tasks[udn] = task
-                # 跑完自己从字典里拿掉（只拿掉自己，免得把后来排的新任务删了）
-                task.add_done_callback(
-                    lambda t, u=udn: self._resume_tasks.pop(u, None)
-                    if self._resume_tasks.get(u) is t else None)
-                log.info(
-                    f"[{renderer.friendly_name}] 将在 {delay} 秒后自动恢复播放"
-                )
+            # 放着时被打断：重新排续播（旧的作废）
+            self._schedule_resume(udn, renderer, replace=True)
             return f"{old_state} -> PAUSED (保持位置)"
 
         if new_state == TRANSPORT_STATE_STOPPED:
@@ -233,6 +225,37 @@ class SpeakerSyncMixin:
             renderer._play_start_time = 0.0
 
         return f"{old_state} -> {new_state}"
+
+    def _note_paused_speaker_stopped(self, udn: str, renderer: DLNARenderer):
+        """暂停着、音箱报停止：只补记“停住从什么时候开始”（空闲判断要用），
+        还没排续播的才排（比如音箱先报暂停 2 再报停止 0）；已经排了的不动，不然每次轮询都往后推"""
+        if renderer._stuck_paused_since == 0.0:
+            renderer._stuck_paused_since = time.time()
+        self._schedule_resume(udn, renderer, replace=False)
+
+    def _schedule_resume(self, udn: str, renderer: DLNARenderer, replace: bool):
+        """条件满足就排自动续播。replace=False 时已经排着的就不再排"""
+        if not (
+            self.config
+            and self.config.auto_resume_on_interrupt
+            and not renderer._user_stopped
+            and (time.time() - renderer._stuck_paused_since) < 15
+        ):
+            return
+        if udn in self._resume_tasks:
+            if not replace:
+                return
+            self._resume_tasks[udn].cancel()
+        delay = self.config.resume_delay_seconds
+        task = asyncio.create_task(self._auto_resume_after_delay(udn, delay))
+        self._resume_tasks[udn] = task
+        # 跑完自己从字典里拿掉（只拿掉自己，免得把后来排的新任务删了）
+        task.add_done_callback(
+            lambda t, u=udn: self._resume_tasks.pop(u, None)
+            if self._resume_tasks.get(u) is t else None)
+        log.info(
+            f"[{renderer.friendly_name}] 将在 {delay} 秒后自动恢复播放"
+        )
 
     async def _auto_resume_after_delay(self, udn: str, delay: int):
         """实验性功能：延迟后自动恢复播放"""
