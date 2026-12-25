@@ -218,16 +218,34 @@ class DLNARenderer:
                 play_url = self.proxy_url_func(self.current_uri, self.udn)
                 log.info(f"[{self.friendly_name}] 代理 URL: {play_url}")
 
-            # 如果有累计播放时间，使用seek功能从该位置继续播放
-            if resume_position > 0 and self.seek_url_func and not video_url:
-                log.info(f"[{self.friendly_name}] 从 {self._format_time(resume_position)} 继续播放")
-                track_duration = self._track_duration if self._track_duration > 0 else 3600.0
-                seek_url = await self.seek_url_func(
-                    self.current_uri, resume_position, track_duration, self.udn
-                )
+            # 有累计播放时间就要从那里继续（快进）；生成快进地址要等缓冲、跑 ffmpeg，
+            # 可能几十秒，放到锁外做（和 seek() 一样），不然这段时间状态轮询、暂停都被卡住
+            need_seek = resume_position > 0 and self.seek_url_func and not video_url
+            seek_uri = self.current_uri
+            track_duration = self._track_duration if self._track_duration > 0 else 3600.0
+
+        seek_url = None
+        if need_seek:
+            log.info(f"[{self.friendly_name}] 从 {self._format_time(resume_position)} 继续播放")
+            seek_url = await self.seek_url_func(seek_uri, resume_position, track_duration, self.udn)
+
+        async with self._lock:
+            if self._op_seq != my_op:
+                # 等快进地址期间手机又发了停止/暂停/换歌，以后来的为准
+                log.info(f"[{self.friendly_name}] 播放准备期间有新操作，放弃这次播放")
+                if self.transport_state == TRANSPORT_STATE_TRANSITIONING:
+                    self.transport_state = TRANSPORT_STATE_STOPPED
+                return False
+            if need_seek:
                 if seek_url:
                     play_url = seek_url
                     log.info(f"[{self.friendly_name}] Seek URL: {play_url}")
+                else:
+                    # 拿不到快进地址只能从头播：位置也要清零，不然手机进度条停在旧位置，
+                    # 而且到“曲长 - 旧位置”时就被当成快播完自动切歌
+                    log.warning(f"[{self.friendly_name}] 拿不到快进地址，从头播放")
+                    self._accumulated_time = 0.0
+                    self._play_start_time = 0.0
 
             # 转码模式: 立即标记为 PLAYING 并设置宽限期
             # 让手机端先收到 PLAYING 通知，避免转码期间手机显示暂停
@@ -436,10 +454,15 @@ class DLNARenderer:
                     asyncio.get_running_loop().create_task(self.notify_state_change())
                     return success
 
-                # 回退: 软 Seek（仅更新内部位置追踪）
+                # 拿不到快进地址：正在播（或正在准备播）时音箱还在原位置放，
+                # 只改内部位置会让手机进度条和实际声音对不上，所以回失败、位置不动
+                if self.transport_state in (TRANSPORT_STATE_PLAYING, TRANSPORT_STATE_TRANSITIONING):
+                    log.warning(f"[{self.friendly_name}] Seek to {target} 失败：拿不到快进地址")
+                    return False
+                # 暂停 / 停止时：只记下位置（软 Seek），下次 play() 从这里续播；
+                # play() 那时还拿不到快进地址会从头播并把位置清零
                 self._accumulated_time = seconds
-                if self.transport_state == TRANSPORT_STATE_PLAYING:
-                    self._play_start_time = time.time()
+                self._play_start_time = 0.0
                 log.info(f"[{self.friendly_name}] Seek to {target} (soft)")
                 return True
         elif unit == "TRACK_NR":

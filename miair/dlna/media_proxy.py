@@ -80,11 +80,18 @@ class MediaProxyMixin:
         self, original_url: str, seek_seconds: float, duration: float, udn: str = ""
     ) -> str | None:
         """为 Seek 创建格式正确的音频代理 URL（支持 FLAC/MP3 等）"""
+        if duration <= 0 or seek_seconds < 0:
+            log.warning(f"Seek: 无效的时间参数 {seek_seconds}/{duration}")
+            return None
+        if seek_seconds >= duration:
+            log.warning(f"Seek: 时间超出范围 {seek_seconds}/{duration}")
+            return None
+
         buffer_id = self._url_to_buffer.get(original_url)
-        buf = None
-        
-        # 如果找不到缓冲，尝试创建新缓冲
-        if not buffer_id:
+        buf = self._media_buffers.get(buffer_id) if buffer_id else None
+
+        # 找不到缓冲（或者已经被清掉）就新建一个
+        if buf is None:
             log.info("Seek: 未找到缓冲，尝试创建新缓冲...")
             self._cleanup_old_buffers()
             buffer_id = secrets.token_urlsafe(16)
@@ -95,23 +102,13 @@ class MediaProxyMixin:
             # 启动下载
             asyncio.get_running_loop().create_task(buf.start_download(self._get_proxy_session()))
             log.info("Seek: 已启动新缓冲下载")
-        else:
-            buf = self._media_buffers.get(buffer_id)
-        
-        if not buf or buf.error:
-            log.warning("Seek: 缓冲无效或出错")
-            return None
-        if buf.total_size <= 0:
-            log.warning("Seek: 缓冲大小为0")
-            return None
-        if duration <= 0 or seek_seconds < 0:
-            log.warning(f"Seek: 无效的时间参数 {seek_seconds}/{duration}")
-            return None
-        if seek_seconds >= duration:
-            log.warning(f"Seek: 时间超出范围 {seek_seconds}/{duration}")
+
+        if buf.error:
+            log.warning(f"Seek: 缓冲出错: {buf.error}")
             return None
 
-        # 等待缓冲完成（最多等待15秒）
+        # 等缓冲下完（最多 15 秒）。以前新建缓冲后马上看 total_size，
+        # 那时还没拿到响应头，必定是 0，快进直接失败
         if not buf.download_complete:
             log.info("Seek: 等待缓冲完成...")
             try:
@@ -122,6 +119,12 @@ class MediaProxyMixin:
                 if len(buf.data) < 2 * 1024 * 1024:
                     log.warning(f"Seek: 缓冲数据不足 ({len(buf.data)} bytes)")
                     return None
+        if buf.error:
+            log.warning(f"Seek: 缓冲出错: {buf.error}")
+            return None
+        if not buf.data:
+            log.warning("Seek: 缓冲里没有数据")
+            return None
 
         seek_ratio = seek_seconds / duration
         fmt = self._detect_audio_format(buf.data)
@@ -166,22 +169,49 @@ class MediaProxyMixin:
         )
         return url
 
+    def _protected_buffer_ids(self) -> set[str]:
+        """正在用的原曲缓冲（各渲染器当前和下一首对应的那个），清理时不能删。
+        以前按“最老”删，快进几次后正在播的原曲最老，被删掉，之后再快进就找不到缓冲了"""
+        ids = set()
+        for renderer in getattr(self, "renderers", {}).values():
+            for url in (getattr(renderer, "current_uri", ""), getattr(renderer, "next_uri", "")):
+                bid = self._url_to_buffer.get(url) if url else None
+                if bid:
+                    ids.add(bid)
+        return ids
+
+    def _cleanup_candidates(self) -> list[str]:
+        """可以清的缓冲，先清的排前面：
+        先是快进结果（不在 _url_to_buffer 里的），按从老到新；再是不在用的原曲缓冲。
+        正在用的原曲（当前 / 下一首）不在里面"""
+        protected = self._protected_buffer_ids()
+        originals = set(self._url_to_buffer.values())
+        seek_ids, orig_ids = [], []
+        for bid in self._media_buffers:          # dict 按加入顺序，前面的老
+            if bid in protected:
+                continue
+            (orig_ids if bid in originals else seek_ids).append(bid)
+        return seek_ids + orig_ids
+
     def _cleanup_old_buffers(self):
         """清理旧缓冲，保持数量不超过 _MAX_BUFFERS 且内存不超限"""
-        while len(self._media_buffers) >= _MAX_BUFFERS:
-            oldest_id = next(iter(self._media_buffers))
-            self._remove_buffer(oldest_id)
+        candidates = self._cleanup_candidates()
+        while len(self._media_buffers) >= _MAX_BUFFERS and candidates:
+            self._remove_buffer(candidates.pop(0))
         # 按内存上限清理
         self._cleanup_by_memory()
 
     def _cleanup_by_memory(self):
-        """清理缓冲直到总内存用量低于上限"""
+        """清理缓冲直到总内存用量低于上限（正在用的原曲不清）"""
         total_mem = sum(len(buf.data) for buf in self._media_buffers.values())
-        while total_mem > self._max_buffer_memory and self._media_buffers:
-            oldest_id = next(iter(self._media_buffers))
-            buf = self._media_buffers.get(oldest_id)
+        if total_mem <= self._max_buffer_memory:
+            return
+        candidates = self._cleanup_candidates()
+        while total_mem > self._max_buffer_memory and candidates:
+            bid = candidates.pop(0)
+            buf = self._media_buffers.get(bid)
             freed = len(buf.data) if buf else 0
-            self._remove_buffer(oldest_id)
+            self._remove_buffer(bid)
             total_mem -= freed
 
     def _remove_buffer(self, buffer_id: str):

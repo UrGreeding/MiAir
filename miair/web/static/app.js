@@ -6,6 +6,20 @@
     let _initialDeviceNames = null;
     let _initialCompatibilityModes = null;
 
+    // 拼进 innerHTML 的字符串（设备名、型号、来源、错误信息……来自后端 / 用户 / 别的设备）一律先转义，
+    // 不然设备名里写 <img onerror=...> 就能在管理页里跑脚本
+    function escapeHtml(v) {
+        return String(v == null ? '' : v)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    // 数字输入框：空的、乱填的返回 null（不提交），不用 parseInt 得 NaN
+    function intOrNull(id) {
+        const v = document.getElementById(id).value.trim();
+        return /^-?\d+$/.test(v) ? parseInt(v, 10) : null;
+    }
+
     document.addEventListener('DOMContentLoaded', init);
 
     // 开了网页登录：登录过期（换了密码 / Cookie 没了）时接口回 401，回登录页
@@ -112,18 +126,9 @@
             : '这个版本没有 AirPlay 2，只能用 AirPlay 1';
         toggleDefaultVolume();
 
-        // 保存初始值快照，用于变更检测
-        _initialFormValues = {
-            auto_resume_on_interrupt: document.getElementById('chk-auto-resume').checked,
-            resume_delay_seconds: parseInt(document.getElementById('input-resume-delay').value),
-            default_volume: parseInt(document.getElementById('input-default-volume').value),
-            follow_device_volume: document.getElementById('chk-follow-volume').checked,
-            auto_restart: document.getElementById('chk-auto-restart').checked,
-            dlna_port: parseInt(document.getElementById('input-dlna-port').value),
-            web_port: parseInt(document.getElementById('input-web-port').value),
-            airplay_mode: document.getElementById('input-airplay-mode').value,
-            airplay2_latency_offset: parseFloat(document.getElementById('input-airplay2-offset').value) || 0,
-        };
+        // 保存初始值快照，用于变更检测（和 experimentalValues 用同一套取值，空的数字是 null 不是 NaN，
+        // 以前 NaN !== NaN，端口框是空的时候“有改动”永远为真）
+        _initialFormValues = experimentalValues();
         refreshSaveButtons();
     }
 
@@ -261,7 +266,7 @@
         } catch (e) {
             progress.style.display = 'none';
             errorDiv.style.display = 'flex';
-            errorDiv.innerHTML = `<span style="flex-shrink:0;">&#9888;</span><span>更新失败：${e.message}</span>`;
+            errorDiv.innerHTML = `<span style="flex-shrink:0;">&#9888;</span><span>更新失败：${escapeHtml(e.message)}</span>`;
             btnConfirm.disabled = false;
             btnCancel.disabled = false;
             btnConfirm.textContent = '重试';
@@ -339,9 +344,9 @@
     }
 
     function inlineMd(text) {
-        return text
-            .replace(/</g, '&lt;').replace(/>/g, '&gt;')
-            .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>')
+        return escapeHtml(text)
+            // 链接只认 http(s)，挡掉 javascript: 之类
+            .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
             .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
             .replace(/__(.+?)__/g, '<strong>$1</strong>')
             .replace(/\*(.+?)\*/g, '<em>$1</em>')
@@ -425,15 +430,15 @@
             const compat = compatInfo(dev);
 
             html += `
-            <div class="device-item ${isSelected ? 'selected' : ''}" onclick="toggleDevice(this, '${did}')">
+            <div class="device-item ${isSelected ? 'selected' : ''}" data-did="${escapeHtml(did)}" onclick="toggleDevice(this, this.dataset.did)">
                 <img src="./static/devicespic/${info.image}" class="device-img" onerror="this.src='./static/devicespic/L05B.webp'">
                 <div class="device-body">
-                    <input type="text" class="device-name-input" value="${displayName}" 
-                        onclick="event.stopPropagation()" onblur="renameDevice('${did}', this.value)">
+                    <input type="text" class="device-name-input" value="${escapeHtml(displayName)}" data-did="${escapeHtml(did)}"
+                        onclick="event.stopPropagation()" onblur="renameDevice(this.dataset.did, this.value)">
                     <div class="device-meta">
-                        <span>${info.model} · ${dev.hardware}</span>
+                        <span>${escapeHtml(info.model)} · ${escapeHtml(dev.hardware)}</span>
                         ${compat.show ? `<label class="compatibility-label" onclick="event.stopPropagation()" title="换一种播放命令；音箱推送没声音时再试">
-                            <input type="checkbox" class="compatibility-checkbox" data-did="${did}" ${compat.on ? 'checked' : ''}>
+                            <input type="checkbox" class="compatibility-checkbox" data-did="${escapeHtml(did)}" ${compat.on ? 'checked' : ''}>
                             <span>兼容模式</span>
                         </label>` : ''}
                     </div>
@@ -478,7 +483,7 @@
 
     function selectedDids() {
         return Array.from(document.querySelectorAll('.device-item.selected'))
-            .map(item => item.querySelector('input').getAttribute('onblur').match(/'([^']+)'/)[1]);
+            .map(item => item.dataset.did);
     }
 
     // 音箱这一块有没有改过（选中列表 + 设备名称 + 兼容模式）
@@ -488,7 +493,7 @@
         let namesChanged = false;
         if (_initialDeviceNames) {
             document.querySelectorAll('.device-name-input').forEach(input => {
-                const did = input.getAttribute('onblur').match(/'([^']+)'/)[1];
+                const did = input.dataset.did;
                 if (_initialDeviceNames[did] !== undefined && input.value !== _initialDeviceNames[did]) {
                     namesChanged = true;
                 }
@@ -518,9 +523,9 @@
 
         const speakersData = {};
         document.querySelectorAll('.device-name-input').forEach(input => {
-            const did = input.getAttribute('onblur').match(/'([^']+)'/)[1];
+            const did = input.dataset.did;
             const dlnaName = input.value;
-            const compatibilityCheckbox = document.querySelector(`.compatibility-checkbox[data-did="${did}"]`);
+            const compatibilityCheckbox = input.closest('.device-item').querySelector('.compatibility-checkbox');
             // 没显示开关的型号传 null：服务端按型号用默认的播放命令（以前固定传 false，会把别的型号改坏）
             const compatibilityMode = compatibilityCheckbox ? compatibilityCheckbox.checked : null;
             speakersData[did] = {
@@ -576,12 +581,12 @@
     function experimentalValues() {
         return {
             auto_resume_on_interrupt: document.getElementById('chk-auto-resume').checked,
-            resume_delay_seconds: parseInt(document.getElementById('input-resume-delay').value),
-            default_volume: parseInt(document.getElementById('input-default-volume').value),
+            resume_delay_seconds: intOrNull('input-resume-delay'),
+            default_volume: intOrNull('input-default-volume'),
             follow_device_volume: document.getElementById('chk-follow-volume').checked,
             auto_restart: document.getElementById('chk-auto-restart').checked,
-            dlna_port: parseInt(document.getElementById('input-dlna-port').value),
-            web_port: parseInt(document.getElementById('input-web-port').value),
+            dlna_port: intOrNull('input-dlna-port'),
+            web_port: intOrNull('input-web-port'),
             airplay_mode: document.getElementById('input-airplay-mode').value,
             airplay2_latency_offset: parseFloat(document.getElementById('input-airplay2-offset').value) || 0,
         };
@@ -605,19 +610,35 @@
 
     async function saveExperimental() {
         const btn = document.getElementById('btn-save-experimental');
+        const tip = document.getElementById('tip-experimental');
         const data = experimentalValues();
         if (!experimentalDirty()) {
-            showTip(document.getElementById('tip-experimental'), '没有变更的设置项', 'error');
+            showTip(tip, '没有变更的设置项', 'error');
             return;
         }
+        // 端口空着、乱填、超范围：不提交（以前提交 NaN，存成 null 后 DLNA 再也起不来）
+        for (const [key, label] of [['dlna_port', 'DLNA 端口'], ['web_port', '网页端口']]) {
+            if (data[key] === null || data[key] < 1 || data[key] > 65535) {
+                showTip(tip, `${label}要填 1-65535 的数字`, 'error');
+                return;
+            }
+        }
+        // 其它没填好的数字项不提交，服务端保持原值
+        Object.keys(data).forEach(k => { if (data[k] === null) delete data[k]; });
 
         showLoading(btn, true, '正在保存');
         try {
-            await fetch('./api/setting', {
+            const resp = await fetch('./api/setting', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data),
             });
+            if (resp.status === 400) {
+                const err = await resp.json().catch(() => ({}));
+                showLoading(btn, false, '保存');
+                showTip(tip, err.error || '设置有误，没有保存', 'error');
+                return;
+            }
             showLoading(btn, true, '正在同步');
             setTimeout(() => location.reload(), 3000);
         } catch (e) {
@@ -629,7 +650,7 @@
     async function renameDevice(did, name) {
         if (!name) return;
         try {
-            await fetch(`./api/speakers/${did}/rename`, {
+            await fetch(`./api/speakers/${encodeURIComponent(did)}/rename`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ dlna_name: name }),
@@ -673,10 +694,10 @@
             <div class="speaker-item">
                 <div class="speaker-info">
                     <div class="speaker-header">
-                        <span class="speaker-name">${s.dlna_name}</span>
+                        <span class="speaker-name">${escapeHtml(s.dlna_name)}</span>
                         ${showBadge ? `<span class="badge ${s.airplay_active ? 'badge-airplay' : 'badge-dlna'}">${s.airplay_active ? 'AirPlay' : 'DLNA'}</span>` : ''}
                     </div>
-                    <div class="speaker-meta">${info.model} · ${source ? '来自 ' + source : '暂无媒体'}</div>
+                    <div class="speaker-meta">${escapeHtml(info.model)} · ${escapeHtml(source ? '来自 ' + source : '暂无媒体')}</div>
                 </div>
                 <div class="speaker-status ${isPlaying ? 'playing' : ''}">
                     ${isPlaying ? '正在播放' : (stateMap[s.transport_state] || '待机')}

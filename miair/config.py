@@ -26,6 +26,29 @@ def clamp_airplay2_offset(v) -> float:
     return max(AIRPLAY2_OFFSET_MIN, min(AIRPLAY2_OFFSET_MAX, v))
 
 
+def parse_int(v, lo: int, hi: int) -> int | None:
+    """把网页 / 配置文件里的数字转成 lo..hi 之间的整数；空的、乱填的、小数、true/false、超范围都返回 None"""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, float):
+        if not v.is_integer():
+            return None
+        v = int(v)
+    elif isinstance(v, str):
+        v = v.strip()
+        if not re.fullmatch(r"-?\d+", v):
+            return None
+        v = int(v)
+    elif not isinstance(v, int):
+        return None
+    return v if lo <= v <= hi else None
+
+
+def parse_port(v) -> int | None:
+    """端口：1-65535 的整数，不合法返回 None"""
+    return parse_int(v, 1, 65535)
+
+
 @dataclass
 class Speaker:
     """单个小爱音箱的配置"""
@@ -120,7 +143,17 @@ class Config:
         return os.path.join(self.conf_path, "miair.log")
 
     def __post_init__(self):
-        self.resume_delay_seconds = max(1, min(15, self.resume_delay_seconds))
+        # 以前网页能把空端口存成 null，读回来 DLNA 就永久起不来：不合法的数字恢复默认值
+        if parse_port(self.dlna_port) is None:
+            log.warning(f"配置里的 DLNA 端口不合法（{self.dlna_port!r}），改用 8200")
+        self.dlna_port = parse_port(self.dlna_port) or 8200
+        if parse_port(self.web_port) is None:
+            log.warning(f"配置里的网页端口不合法（{self.web_port!r}），改用 8300")
+        self.web_port = parse_port(self.web_port) or 8300
+        rd = parse_int(self.resume_delay_seconds, -10**9, 10**9)
+        self.resume_delay_seconds = max(1, min(15, 5 if rd is None else rd))
+        dv = parse_int(self.default_volume, -10**9, 10**9)
+        self.default_volume = 38 if dv is None else max(0, min(100, dv))
         if self.airplay_mode not in ("auto", "ap2", "ap1"):
             self.airplay_mode = "auto"
         self.airplay2_latency_offset = clamp_airplay2_offset(self.airplay2_latency_offset)
