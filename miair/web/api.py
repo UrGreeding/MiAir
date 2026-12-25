@@ -369,7 +369,9 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
         # 其它设置程序用到时才读，保存后马上生效。以前每次保存都让整个容器重启（十几秒，正在放的会断）
         running_port = getattr(app_instance, "_running_web_port", None)
         if hasattr(app_instance, "request_restart_services") and running_port in (None, config.web_port):
-            if app_instance.restart_key() == getattr(app_instance, "_applied_key", None):
+            need = (app_instance.needs_restart() if hasattr(app_instance, "needs_restart")
+                    else app_instance.restart_key() != getattr(app_instance, "_applied_key", None))
+            if not need:
                 return web.json_response({"ok": True, "restart": False, "message": "已保存，马上生效"})
             app_instance.restarting = True       # 网页马上就能看到“正在重启”
             app_instance.request_restart_services()
@@ -469,6 +471,7 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             "dlna_running": app_instance.dlna_running,
             "renderers_count": len(app_instance.renderers),
             "restarting": bool(getattr(app_instance, "restarting", False)),
+            "restart_error": str(getattr(app_instance, "last_restart_error", "") or ""),
             "hostname": config.hostname,
             "dlna_port": config.dlna_port,
             "web_port": config.web_port,

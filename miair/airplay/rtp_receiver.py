@@ -7,7 +7,6 @@ import struct
 import threading
 import time
 
-import av
 from Crypto.Cipher import AES
 
 
@@ -21,6 +20,7 @@ class RtpReceiverMixin:
 
     def _init_decoder(self):
         """初始化音频解码器"""
+        import av   # 只有内置 AirPlay 1 用；放这里，用 AirPlay 2 时整个程序不加载 PyAV
         try:
             # 从 fmtp 参数中提取 bitdepth，默认 16
             bitdepth = 16
@@ -441,6 +441,7 @@ class RtpReceiverMixin:
 
     def _decode_audio(self, data: bytes) -> bytes | None:
         """解码音频数据为 PCM"""
+        import av   # 只有内置 AirPlay 1 用；放这里，用 AirPlay 2 时整个程序不加载 PyAV
         if not self._codec_context:
             # L16（未压缩 PCM）按 RTP 惯例是网络字节序（大端），输出的 WAV 要小端：换一下字节序。
             # 原来原样转发，pyatv 这类发 L16 的发送端放出来全是噪声（iPhone 发 ALAC，不走这里）

@@ -10,7 +10,7 @@ import time
 
 from zeroconf import Zeroconf, IPVersion
 
-from miair.airplay.ports import alloc_port_slot
+from miair.airplay.ports import alloc_port_slot, release_port_slot
 from miair.airplay.server import AirPlayServer
 from miair.airplay.shairport import ShairportAirPlayServer, shairport_available
 from miair.speaker import SpeakerController
@@ -52,6 +52,8 @@ class SpeakerAirPlay:
         self.speaker = controller.speaker
         # 使用音箱名称作为 AirPlay 设备名
         self.device_name = self.speaker.get_dlna_name()
+        # 端口按 did 分（改名不挪端口）
+        self._port_key = f"did:{self.speaker.did}"
         self.shared_zeroconf = shared_zeroconf
         self.config = config
         self.airplay_server: AirPlayServer | None = None
@@ -81,14 +83,15 @@ class SpeakerAirPlay:
                 hw = self.speaker.hardware or ""
                 self.airplay_server = ShairportAirPlayServer(
                     self.hostname, self.device_name,
-                    port=alloc_port_slot(self.device_name) or 0,
+                    port=alloc_port_slot(self._port_key) or 0,
                     latency_offset=offset,
                     model=f"Xiaomi {hw}" if hw else "",
                 )
             else:
                 self.airplay_server = AirPlayServer(
                     self.hostname, self.device_name, self.shared_zeroconf,
-                    speaker_hardware=self.speaker.hardware
+                    speaker_hardware=self.speaker.hardware,
+                    port_key=self._port_key,
                 )
 
             # 设置回调：直接播放到这个音箱
@@ -116,6 +119,7 @@ class SpeakerAirPlay:
             await self.airplay_server.stop()
             self.airplay_server = None
             log.info(f"音箱 {self.device_name} 的 AirPlay 服务已停止")
+        release_port_slot(self._port_key)
 
     def _on_play_start(self, stream_url: str):
         """AirPlay 开始播放 - 直接推送到这个音箱

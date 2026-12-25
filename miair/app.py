@@ -9,6 +9,7 @@ from aiohttp import web
 
 from miair.auth import AuthManager
 from miair.config import Config
+from miair.const import TRANSPORT_STATE_PLAYING
 from miair.dlna.device_server import DeviceServer
 from miair.dlna.renderer import DLNARenderer
 from miair.dlna.ssdp import SSDPServer
@@ -47,7 +48,11 @@ class MiAir:
         self._running_web_port: int | None = None
         self._restart_lock = asyncio.Lock()
         self._restart_task: asyncio.Task | None = None
+        self._restart_pending = 0          # 还没做完的后台重启（连着保存几次会排队）
         self.restarting = False
+        self.last_restart_error = ""       # 上次后台重启没起来的原因，网页显示
+        self.last_start_error = ""
+        self._stopping = False
 
     def restart_key(self) -> tuple:
         """改了就要重启 DLNA / AirPlay 服务才生效的设置。
@@ -60,20 +65,60 @@ class MiAir:
         return (c.account, c.password, c.cookie, c.mi_did, c.dlna_port,
                 c.airplay_mode, c.airplay2_latency_offset, names)
 
+    def _should_run(self) -> bool:
+        return bool((self.config.account or self.config.cookie) and self.config.mi_did)
+
+    def needs_restart(self) -> bool:
+        """保存后要不要后台重启：要重启的设置改了，或者上次服务没起来（再保存一次就再试）"""
+        if self.restart_key() != self._applied_key:
+            return True
+        return self._should_run() and not self.dlna_running
+
     def request_restart_services(self) -> None:
         """在后台重启 DLNA / AirPlay（网页、广播、对时都不动）；连着保存几次只按最后的设置重启"""
-        self._restart_task = asyncio.get_running_loop().create_task(self.restart_services())
+        self._restart_pending += 1
+        self.restarting = True              # 网页马上就能看到“正在重启”
+        self._restart_task = asyncio.get_running_loop().create_task(self._restart_queued())
+
+    async def _restart_queued(self):
+        try:
+            await self.restart_services()
+        finally:
+            # 后面还有排着的就一直算“正在重启”，网页不会先看到“好了”
+            self._restart_pending = max(0, self._restart_pending - 1)
+            self.restarting = self._restart_pending > 0
+
+    async def _stop_playing_speakers(self):
+        """重启服务前先叫正在放的音箱停：流先断了的话小爱会报“播放失败”"""
+        ctls = []
+        if self.airplay_manager:
+            for sa in list(self.airplay_manager.speaker_airplays.values()):
+                if getattr(sa, "_airplay_active", False):
+                    ctls.append(sa.controller)
+        for r in list(self.renderers.values()):
+            if r.transport_state == TRANSPORT_STATE_PLAYING:
+                ctls.append(r.speaker)
+
+        async def one(c):
+            try:
+                await asyncio.wait_for(c.stop(also_pause=False), timeout=6)
+            except Exception as e:
+                log.warning(f"重启服务前叫音箱停没成功: {e!r}")
+        if ctls:
+            await asyncio.gather(*(one(c) for c in ctls))
 
     async def restart_services(self):
         async with self._restart_lock:
+            if self._stopping:
+                return
             key = self.restart_key()
-            if key == self._applied_key:
-                self.restarting = False
+            if not self.needs_restart():
                 return
             old = self._applied_key
             self.restarting = True
             log.info("设置改了，在后台重启 DLNA / AirPlay 服务（网页不动）...")
             try:
+                await self._stop_playing_speakers()
                 if self.airplay_manager:
                     await self.airplay_manager.stop()
                     self.airplay_manager = None
@@ -83,14 +128,26 @@ class MiAir:
                     await self.auth.close()
                     self.auth = AuthManager(self.config)
                 self.speaker_manager = SpeakerManager(self.config, self.auth)
-                self._applied_key = key
-                if (self.config.account or self.config.cookie) and self.config.mi_did:
+                if self._should_run() and not self._stopping:
                     await self._start_dlna_services()
-                log.info("后台重启服务完成")
+                self._applied_key = self._key_after_start(key)
+                if self._should_run() and not self.dlna_running:
+                    self.last_restart_error = self.last_start_error or "服务没起来，看日志"
+                    log.warning(f"后台重启服务没起来: {self.last_restart_error}")
+                else:
+                    self.last_restart_error = ""
+                    log.info("后台重启服务完成")
             except Exception as e:
+                self.last_restart_error = f"后台重启出错: {e}"
                 log.error(f"后台重启服务出错: {e!r}")
             finally:
-                self.restarting = False
+                self.restarting = self._restart_pending > 0
+
+    def _key_after_start(self, key: tuple) -> tuple:
+        """启动时会把音箱的名字从小米云填进来；只差名字就用启动后的，
+        不然下次保存一个无关的设置也算“名字变了”又重启一次"""
+        after = self.restart_key()
+        return after if after[:-1] == key[:-1] else key
 
     def get_renderer_by_did(self, did: str) -> DLNARenderer | None:
         """根据 DID 获取渲染器"""
@@ -99,17 +156,32 @@ class MiAir:
             return self.renderers.get(udn)
         return None
 
+    # 网页拉设备列表：拉到了 30 秒内直接用；拉失败（登录不上、网络断）60 秒内不再试
+    _DEVICE_CACHE_SEC = 30
+    _DEVICE_FAIL_BACKOFF_SEC = 60
+
     async def get_all_devices(self) -> list[dict]:
-        """获取小米账号下所有设备列表"""
+        """获取小米账号下所有设备列表（有短缓存，网页刷新、开几个页面不会一直打小米云）"""
+        import time
         if not self.config.account and not self.config.cookie:
             return []
+        now = time.monotonic()
+        cache = getattr(self, "_device_cache", None)
+        at = getattr(self, "_device_cache_at", -1e9)
+        key = (self.config.account, self.config.cookie)
+        if cache is not None and getattr(self, "_device_cache_key", None) == key:
+            if cache and now - at < self._DEVICE_CACHE_SEC:
+                return cache
+            if not cache and now - at < self._DEVICE_FAIL_BACKOFF_SEC:
+                return cache
         try:
             await self.auth.ensure_login()
-            devices = await self.auth.get_device_list()
-            return devices
+            devices = await self.auth.get_device_list() or []
         except Exception as e:
             log.warning(f"获取设备列表失败: {e}")
-            return []
+            devices = []
+        self._device_cache, self._device_cache_at, self._device_cache_key = devices, time.monotonic(), key
+        return devices
 
     # 取设备列表连续出错几次才重启（网络抖一下不重启）
     _DEVICE_CHECK_MAX_ERRORS = 3
@@ -174,8 +246,8 @@ class MiAir:
         log.info(f"Web 管理界面: http://{self.config.hostname}:{self.config.web_port}")
 
         # 2. 如果已有账号和设备配置，启动 DLNA 和 AirPlay 服务
-        self._applied_key = self.restart_key()
-        if (self.config.account or self.config.cookie) and self.config.mi_did:
+        key = self.restart_key()
+        if self._should_run():
             await self._start_dlna_services()
         else:
             if not self.config.account and not self.config.cookie:
@@ -183,17 +255,20 @@ class MiAir:
             elif not self.config.mi_did:
                 log.info("未选择音箱设备，请打开 Web 管理界面选择设备")
             log.info(f"请访问 http://{self.config.hostname}:{self.config.web_port} 进行配置")
+        self._applied_key = self._key_after_start(key)
 
         self._device_check_task = asyncio.create_task(self._periodic_device_check())
 
     async def _start_dlna_services(self):
         """启动 DLNA 相关服务 (登录、初始化音箱、SSDP、HTTP)"""
+        self.last_start_error = ""
         try:
             # 登录小米
             await self.auth.login()
 
             # 检查登录状态
             if not self.auth.is_logged_in():
+                self.last_start_error = "小米账号登录失败"
                 log.warning("登录失败，无法启动 DLNA 服务")
                 # 清空渲染器和控制器，避免显示旧设备
                 self.renderers.clear()
@@ -205,6 +280,7 @@ class MiAir:
             # 获取设备列表，确保能正常获取新账号的设备
             device_list = await self.auth.get_device_list()
             if not device_list:
+                self.last_start_error = "没拿到小米账号下的设备列表"
                 log.warning("未获取到设备列表，无法启动 DLNA 服务")
                 # 清空渲染器和控制器，避免显示旧设备
                 self.renderers.clear()
@@ -222,6 +298,7 @@ class MiAir:
             # 初始化音箱
             await self.speaker_manager.init_speakers()
             if not self.speaker_manager.controllers:
+                self.last_start_error = "选的音箱不在账号下，请重新选择"
                 log.warning("没有可用的音箱，请检查配置或重新选择设备")
                 # 清空渲染器和控制器，避免显示旧设备
                 self.renderers.clear()
@@ -261,7 +338,19 @@ class MiAir:
             log.info("手机 DLNA / AirPlay 现在应该能发现这些设备了")
 
         except Exception as e:
+            self.last_start_error = f"启动 DLNA 服务失败: {e}"
             log.error(f"启动 DLNA 服务失败: {e}")
+            # 起到一半出错：已经开始的广播、AirPlay 都要停掉，不然手机看到一个连不上的设备
+            try:
+                if self.airplay_manager:
+                    await self.airplay_manager.stop()
+                    self.airplay_manager = None
+            except Exception as e2:
+                log.warning(f"清理 AirPlay 出错: {e2!r}")
+            try:
+                await self._stop_dlna_services()
+            except Exception as e2:
+                log.warning(f"清理 DLNA 出错: {e2!r}")
             # 确保 dlna_running 为 False
             self.dlna_running = False
             # 清空渲染器和控制器，避免显示旧设备
@@ -289,12 +378,18 @@ class MiAir:
             t = getattr(r, "_play_check_task", None)
             if t:
                 t.cancel()
-        if self.ssdp_server:
-            await self.ssdp_server.stop()
-            self.ssdp_server = None
-        if self.device_server:
-            await self.device_server.stop()
-            self.device_server = None
+        ssdp, self.ssdp_server = self.ssdp_server, None
+        dev, self.device_server = self.device_server, None
+        if ssdp:
+            try:
+                await ssdp.stop()
+            except Exception as e:
+                log.warning(f"停 SSDP 出错: {e!r}")
+        if dev:
+            try:
+                await dev.stop()
+            except Exception as e:
+                log.warning(f"停 DLNA 网页服务出错: {e!r}")
         self.renderers.clear()
         self._did_to_udn.clear()
         self.dlna_running = False
@@ -305,6 +400,15 @@ class MiAir:
 
         if hasattr(self, '_device_check_task') and self._device_check_task:
             self._device_check_task.cancel()
+        # 后台重启还在做：先停掉，不然关完了它又把服务起起来
+        self._stopping = True
+        t = self._restart_task
+        if t and not t.done():
+            t.cancel()
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
 
         await self._stop_dlna_services()
         if self.airplay_manager:

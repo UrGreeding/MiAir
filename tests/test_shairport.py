@@ -240,6 +240,35 @@ def test_port_slot_stable_per_name():
         ports._slots.update(old_slots)
 
 
+def test_port_slot_kept_after_rename_and_freed_on_release():
+    """改名后后台重启：按音箱 did 分端口，名字变了还是 5010；
+    停掉的音箱把端口还回来，换一台音箱也从 5010 开始。"""
+    old_base, old_slots = ports._PORT_BASE, dict(ports._slots)
+    try:
+        ports._PORT_BASE = 5010
+        ports._slots.clear()
+        assert ports.alloc_port_slot("did-1") == 5010
+        ports.release_port_slot("did-1")
+        assert ports.alloc_port_slot("did-1") == 5010
+        ports.release_port_slot("did-1")
+        assert ports.alloc_port_slot("did-2") == 5010
+        assert ports.alloc_port_slot("did-3") == 5020
+        ports.release_port_slot("did-2")
+        assert ports.alloc_port_slot("did-4") == 5010
+    finally:
+        ports._PORT_BASE = old_base
+        ports._slots.clear()
+        ports._slots.update(old_slots)
+
+
+def test_speaker_airplay_port_key_is_did():
+    import inspect
+    from miair.airplay import speaker_airplay as sa
+    src = inspect.getsource(sa.SpeakerAirPlay)
+    assert "alloc_port_slot(self.device_name)" not in src
+    assert "release_port_slot" in src
+
+
 def test_resolve_mode_and_config_clamp():
     from miair.airplay import speaker_airplay as sa
     from miair.config import Config

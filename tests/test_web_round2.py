@@ -1,0 +1,137 @@
+"""网页第二轮：保存出错如实说、后台重启没起来要提示、不冲掉另一块没保存的改动、
+改名不单独保存、不每 5 秒去小米云拉设备列表（要 node；镜像里没有就跳过）。"""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+
+APP_JS = os.path.join(os.path.dirname(__file__), "..", "miair", "web", "static", "app.js")
+
+_BASE = r"""
+const fs = require('fs'), vm = require('vm');
+const els = {};
+function el(id) {
+  if (!els[id]) {
+    let v = '';
+    els[id] = { id, checked: false, innerHTML: '', textContent: '', className: '',
+      style: {}, dataset: {}, classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+      querySelector(){ return null; }, addEventListener(){}, setAttribute(){}, removeAttribute(){} };
+    // 和浏览器一样：value 读出来永远是字符串
+    Object.defineProperty(els[id], 'value', { get: () => v, set: (x) => { v = String(x); } });
+  }
+  return els[id];
+}
+const r = { statusPolls: 0, posts: 0, deviceListFetches: 0, timers: [] };
+const json = (o, status = 200) => ({ status, ok: status >= 200 && status < 300, json: async () => o });
+let handler = async () => json({});
+const ctx = { console, URL, setInterval: (f, ms) => { r.timers.push(f); return 0; }, setTimeout: (f) => setImmediate(f),
+  fetch: async (url, opt) => {
+    if (String(url).includes('need_device_list=true')) r.deviceListFetches++;
+    return handler(String(url), opt);
+  },
+  document: { addEventListener(){}, getElementById: el, querySelectorAll: () => [], querySelector: () => null },
+  location: { pathname: '/', reload() {} } };
+ctx.window = ctx;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
+function fillForm() {
+  el('input-dlna-port').value = '8200'; el('input-web-port').value = '8300';
+  el('input-resume-delay').value = '5'; el('input-default-volume').value = '38';
+  el('input-airplay2-offset').value = '0'; el('input-airplay-mode').value = 'auto';
+}
+"""
+
+_CASES = {
+    # 服务器回 500：不能说“已保存”
+    "server_error": r"""
+fillForm(); vm.runInContext('loadFormData({})', ctx);
+el('chk-auto-resume').checked = true;
+handler = async (url, opt) => (opt && opt.method === 'POST') ? json({ error: '写不进去' }, 500) : json({});
+(async () => { await vm.runInContext('saveExperimental()', ctx);
+  console.log(JSON.stringify({ tip: el('tip-experimental').textContent })); })();
+""",
+    # 后台重启做完但服务没起来：要说没起来
+    "restart_failed": r"""
+fillForm(); vm.runInContext('loadFormData({})', ctx);
+el('input-airplay-mode').value = 'ap2';
+handler = async (url, opt) => {
+  if (url === './api/status') { r.statusPolls++; return json({ restarting: r.statusPolls < 2, restart_error: '小米账号登录失败' }); }
+  if (opt && opt.method === 'POST') return json({ ok: true, restart: 'services' });
+  return json({ airplay_mode: 'ap2' });
+};
+(async () => { await vm.runInContext('saveExperimental()', ctx);
+  console.log(JSON.stringify({ tip: el('tip-experimental').textContent })); })();
+""",
+    # 保存音箱后读回设置：另一块（实验设置）没保存的改动不能被冲掉
+    "keep_other_section": r"""
+fillForm(); vm.runInContext('loadFormData({ dlna_port: 8200 })', ctx);
+el('input-dlna-port').value = '8211';          // 改了还没保存
+handler = async (url, opt) => {
+  if (opt && opt.method === 'POST') return json({ ok: true, restart: false });
+  return json({ dlna_port: 8200 });
+};
+(async () => {
+  await vm.runInContext('(async () => afterSave(await fetch("./api/setting", {method:"POST"}), document.getElementById("btn-save"), document.getElementById("tip-save"), "保存音箱"))()', ctx);
+  console.log(JSON.stringify({ port: el('input-dlna-port').value }));
+})();
+""",
+    # 打开页面后，没有音箱可显示时，不能每 5 秒都去小米云拉设备列表
+    "device_list_polling": r"""
+handler = async () => json({ has_account: true, renderers_count: 0, device_list: [] });
+(async () => {
+  await vm.runInContext('init()', ctx);
+  const before = r.deviceListFetches;
+  for (let i = 0; i < 6; i++) { for (const f of r.timers) f(); await new Promise(res => setImmediate(res)); }
+  console.log(JSON.stringify({ initial: before, after30s: r.deviceListFetches - before }));
+})();
+""",
+}
+
+
+def _run(case):
+    node = shutil.which("node")
+    if not node:
+        return None
+    with tempfile.TemporaryDirectory() as d:
+        h = os.path.join(d, "h.js")
+        open(h, "w", encoding="utf-8").write(_BASE + _CASES[case])
+        p = subprocess.run([node, h, APP_JS], capture_output=True, text=True, encoding="utf-8")
+    assert p.returncode == 0, p.stderr[-800:]
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def test_server_error_not_shown_as_saved():
+    r = _run("server_error")
+    if r is None:
+        return print("（没有 node，跳过）")
+    assert "已保存" not in r["tip"] and r["tip"], f"服务器出错还说已保存: {r['tip']!r}"
+
+
+def test_failed_background_restart_is_reported():
+    r = _run("restart_failed")
+    if r is None:
+        return print("（没有 node，跳过）")
+    assert "没起来" in r["tip"] and "登录失败" in r["tip"], f"重启没起来却没说: {r['tip']!r}"
+
+
+def test_reload_keeps_unsaved_other_section():
+    r = _run("keep_other_section")
+    if r is None:
+        return print("（没有 node，跳过）")
+    assert r["port"] == "8211", f"保存音箱后，实验设置里没保存的改动被冲掉了: {r}"
+
+
+def test_device_list_not_polled_every_5s():
+    r = _run("device_list_polling")
+    if r is None:
+        return print("（没有 node，跳过）")
+    assert r["initial"] >= 1
+    assert r["after30s"] == 0, f"30 秒里又去小米云拉了 {r['after30s']} 次设备列表"
+
+
+def test_rename_not_saved_on_blur():
+    """改名框失焦就单独保存：之后保存一个无关的设置会意外重启服务；名字要跟“保存音箱”一起存"""
+    src = open(APP_JS, encoding="utf-8").read()
+    assert 'onblur="renameDevice' not in src

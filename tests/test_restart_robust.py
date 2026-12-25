@@ -1,0 +1,274 @@
+"""后台重启服务（保存设置时）出错、正在放歌、连着保存几次的情况。"""
+
+import asyncio
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+
+def _app(d):
+    from miair.app import MiAir
+    from miair.config import Config
+    config = Config(conf_path=d, cookie="userId=1; passToken=x")
+    config.mi_did = "1"
+    app = MiAir.__new__(MiAir)
+    MiAir.__init__(app, config)
+    return app
+
+
+class _Ctl:
+    def __init__(self):
+        self.stops = []
+
+    async def stop(self, **kw):
+        self.stops.append(kw)
+        return True
+
+
+def test_failed_restart_is_retried_and_reported():
+    """服务没起来（登录失败、端口被占）：下次保存要再试，网页能知道失败了。
+    以前先记下“已按这套设置起好”再启动，失败了再保存也不重启。"""
+    async def run(d):
+        app = _app(d)
+        starts = []
+
+        async def bad_start():
+            starts.append(1)
+            app.dlna_running = False
+        app._start_dlna_services = bad_start
+        await app.restart_services()
+        assert starts == [1]
+        assert not app.dlna_running
+        assert app.last_restart_error, "失败了网页看不出来"
+        assert app.needs_restart(), "失败后再保存不会再试"
+
+        async def good_start():
+            starts.append(2)
+            app.dlna_running = True
+        app._start_dlna_services = good_start
+        await app.restart_services()
+        assert starts == [1, 2]
+        assert app.last_restart_error == ""
+        assert not app.needs_restart()
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_restart_stops_playing_speaker_first():
+    """边放歌边保存：先叫音箱停，再关服务；不然音箱拉不到流，小爱报“播放失败”。"""
+    from miair.dlna.renderer import TRANSPORT_STATE_PLAYING
+
+    async def run(d):
+        app = _app(d)
+        order = []
+        ap_ctl, dl_ctl, idle_ctl = _Ctl(), _Ctl(), _Ctl()
+
+        class SA:
+            def __init__(self, ctl, active):
+                self.controller, self._airplay_active = ctl, active
+
+        class Mgr:
+            speaker_airplays = {"1": SA(ap_ctl, True), "2": SA(idle_ctl, False)}
+
+            async def stop(self):
+                order.append(("airplay_stop", len(ap_ctl.stops)))
+
+        class R:
+            transport_state = TRANSPORT_STATE_PLAYING
+            speaker = dl_ctl
+            _play_check_task = None
+
+        app.airplay_manager = Mgr()
+        app.renderers = {"u": R()}
+
+        async def start():
+            app.dlna_running = True
+        app._start_dlna_services = start
+        app._applied_key = None
+        await app.restart_services()
+        assert ap_ctl.stops and dl_ctl.stops, "重启前没叫正在放的音箱停"
+        assert not idle_ctl.stops
+        assert order == [("airplay_stop", 1)], order
+        assert ap_ctl.stops[0].get("also_pause") is False
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_start_failure_cleans_up_advertising():
+    """启动到一半出错：SSDP 广播要停掉，不然手机看到一个连不上的设备。"""
+    async def run(d):
+        app = _app(d)
+        stopped = []
+
+        class Auth:
+            async def login(self):
+                pass
+
+            def is_logged_in(self):
+                return True
+
+            async def get_device_list(self):
+                return [{"did": "1"}]
+
+            async def close(self):
+                pass
+
+        class SM:
+            controllers = {}
+
+            async def init_speakers(self):
+                self.controllers["1"] = object()   # 建渲染器时会出错
+
+        class FakeSSDP:
+            async def stop(self):
+                stopped.append("ssdp")
+
+        app.auth = Auth()
+        app.speaker_manager = SM()
+        import miair.app as appmod
+        old = appmod.SSDPServer
+        appmod.SSDPServer = lambda *a, **k: FakeSSDP()
+        try:
+            await app._start_dlna_services()
+        finally:
+            appmod.SSDPServer = old
+        assert not app.dlna_running
+        assert app.ssdp_server is None and stopped == ["ssdp"], stopped
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_restarting_flag_stays_while_second_restart_queued():
+    """连着保存两次：第一次重启做完、第二次还在排队时，网页不能先看到“好了”。"""
+    async def run(d):
+        app = _app(d)
+        gate = asyncio.Event()
+        seen = []
+
+        async def start():
+            await gate.wait()
+            app.dlna_running = True
+        app._start_dlna_services = start
+        app._applied_key = None
+        app.request_restart_services()
+        await asyncio.sleep(0.05)
+        app.config.dlna_port = app.config.dlna_port + 1
+        app.request_restart_services()
+        gate.set()
+        for _ in range(100):
+            seen.append(app.restarting)
+            if not app.restarting and app._restart_pending == 0:
+                break
+            await asyncio.sleep(0.01)
+        # 第一次做完的那一刻，第二次还没做完：不能出现 False 之后又 True
+        flips = [i for i in range(1, len(seen)) if seen[i - 1] is False and seen[i] is True]
+        assert not flips, seen
+        assert app._restart_pending == 0 and not app.restarting
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_stop_waits_for_background_restart():
+    """关程序时后台重启还在做：要先停掉它，不然关完了它又把服务起起来。"""
+    async def run(d):
+        app = _app(d)
+        gate = asyncio.Event()
+        started = []
+
+        async def start():
+            await gate.wait()
+            started.append(1)
+            app.dlna_running = True
+        app._start_dlna_services = start
+        app._applied_key = None
+        app.request_restart_services()
+        await asyncio.sleep(0.05)
+
+        class Auth:
+            async def close(self):
+                pass
+        app.auth = Auth()
+        await app.stop()
+        gate.set()
+        await asyncio.sleep(0.05)
+        assert not started, "关程序后后台重启还把服务起起来了"
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_shairport_kill_reaps_process():
+    """shairport 3 秒没退出被强杀后要等它退干净，不然留一个僵尸进程"""
+    import subprocess
+    from miair.airplay import shairport as sp
+
+    calls = []
+
+    class P:
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            calls.append("term")
+
+        def wait(self, timeout=None):
+            calls.append(("wait", timeout))
+            if len([c for c in calls if c[0] == "wait"]) == 1:
+                raise subprocess.TimeoutExpired("x", timeout)
+            return 0
+
+        def kill(self):
+            calls.append("kill")
+
+    srv = sp.ShairportAirPlayServer.__new__(sp.ShairportAirPlayServer)
+    srv._proc = P()
+    srv._kill()
+    assert calls[-1][0] == "wait" and "kill" in calls, calls
+
+
+def test_device_list_cached_and_backs_off():
+    """网页拉设备列表：30 秒内重复要不再打小米云；拉失败（登录不上）一分钟内不再试"""
+    async def run(d):
+        app = _app(d)
+        calls = []
+
+        class Auth:
+            ok = True
+
+            async def ensure_login(self):
+                calls.append("login")
+                if not self.ok:
+                    raise RuntimeError("登录失败")
+
+            async def get_device_list(self, **kw):
+                calls.append("list")
+                return [{"miotDID": "1"}]
+
+        app.auth = Auth()
+        a = await app.get_all_devices()
+        b = await app.get_all_devices()
+        assert a == b == [{"miotDID": "1"}]
+        assert calls.count("list") == 1, calls
+        app._device_cache_at -= 31
+        app.auth.ok = False
+        await app.get_all_devices()          # 过期了，再拉一次（这次失败）
+        n = len(calls)
+        await app.get_all_devices()
+        await app.get_all_devices()
+        assert len(calls) == n, f"登录失败后还在一直重试: {calls}"
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(run(d))
+
+
+def test_av_not_loaded_at_startup():
+    """PyAV（解码库，十几到几十 MB 内存）只有内置 AirPlay 1 要用；用 AirPlay 2 时启动不该加载它"""
+    import subprocess
+    root = os.path.join(os.path.dirname(__file__), "..")
+    code = ("import sys; import miair.app, miair.airplay.speaker_airplay, miair.airplay; "
+            "print('av' in sys.modules)")
+    p = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-500:]
+    assert p.stdout.strip().splitlines()[-1] == "False", "启动就把 PyAV 加载进来了"

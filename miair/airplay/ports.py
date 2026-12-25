@@ -13,7 +13,8 @@ log = logging.getLogger("miair")
 # 原来所有端口都是随机的：RTSP、音频流各一个 TCP，每次连接再开 3 个 UDP。
 # 设了 MIAIR_AIRPLAY_PORT_BASE（比如 5010）就按音箱顺序分配：第 i 台音箱用
 # base+10i 起的 5 个端口（RTSP、音频流、RTP、控制、对时）；被占了就退回随机。
-# 同一台音箱（按名字）重启服务时拿回同一组端口，不会越挪越远。
+# 按音箱 did 记：改名后重启服务还是同一组端口；服务停掉就把端口还回来，
+# 新来的音箱从最小的空位起，不会越挪越远（防火墙只放行了 5010/5011）。
 _PORT_BASE = int(os.environ.get("MIAIR_AIRPLAY_PORT_BASE", "0") or 0)
 
 
@@ -30,11 +31,18 @@ def alloc_port_slot(key: str = "") -> int | None:
         if key and key in _slots:
             slot = _slots[key]
         else:
-            slot = len(_slots)
-            while slot in _slots.values():
+            used = set(_slots.values())
+            slot = 0
+            while slot in used:
                 slot += 1
             _slots[key or f"#{slot}"] = slot
     return _PORT_BASE + slot * 10
+
+
+def release_port_slot(key: str) -> None:
+    """音箱的服务停了，把它那组端口还回来。"""
+    with _slot_lock:
+        _slots.pop(key, None)
 
 
 def bind_preferred(sock: socket.socket, port: int) -> None:

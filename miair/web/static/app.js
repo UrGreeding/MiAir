@@ -38,16 +38,26 @@
     }
     window.logout = logout;
 
+    // 设备列表要去小米云拉（没登录时还会登录一次）：打开页面、保存后各拉一次；
+    // 还没拉到音箱的话最多一分钟再试一次。以前没选音箱时每 5 秒拉一次，有被风控的风险
+    const DEVICE_LIST_RETRY_MS = 60000;
+    let _lastDeviceListAt = 0;
+
+    function deviceListShown() {
+        return document.querySelectorAll('.device-item').length > 0;
+    }
+
     async function init() {
+        _lastDeviceListAt = Date.now();
         await fetchSetting(true);
-        let devicesLoaded = currentSetting.renderers_count > 0;
         setInterval(() => {
-            // 设备列表未加载时持续请求，直到设备出现
-            fetchSetting(!devicesLoaded);
-            if (currentSetting.dlna_running) fetchRenderers();
-            if (!devicesLoaded && currentSetting.renderers_count > 0) {
-                devicesLoaded = true;
+            let want = false;
+            if (!deviceListShown() && currentSetting.has_account
+                    && Date.now() - _lastDeviceListAt >= DEVICE_LIST_RETRY_MS) {
+                want = true;
+                _lastDeviceListAt = Date.now();
             }
+            fetchSetting(want);      // 里面服务在跑时会顺带刷新播放状态
         }, 5000);
     }
 
@@ -75,7 +85,8 @@
                 loadFormData(data);
             }
 
-            if (data.device_list && withDeviceList) {
+            // 正在勾选、改名的时候不重画，不然点了一半的选择被冲掉
+            if (data.device_list && withDeviceList && !selectionDirty()) {
                 renderDeviceList(data.device_list, data.mi_did || '');
             } else if (!data.has_account && withDeviceList) {
                 document.getElementById('device-list').innerHTML = `
@@ -434,7 +445,7 @@
                 <img src="./static/devicespic/${info.image}" class="device-img" onerror="this.src='./static/devicespic/L05B.webp'">
                 <div class="device-body">
                     <input type="text" class="device-name-input" value="${escapeHtml(displayName)}" data-did="${escapeHtml(did)}"
-                        onclick="event.stopPropagation()" onblur="renameDevice(this.dataset.did, this.value)">
+                        onclick="event.stopPropagation()">
                     <div class="device-meta">
                         <span>${escapeHtml(info.model)} · ${escapeHtml(dev.hardware)}</span>
                         ${compat.show ? `<label class="compatibility-label" onclick="event.stopPropagation()" title="换一种播放命令；音箱推送没声音时再试">
@@ -561,6 +572,14 @@
             showTip(tip, data.error || '设置有误，没有保存', 'error');
             return;
         }
+        // 服务器出错（500、回的不是 JSON）：不能说“已保存”
+        if (!resp.ok || data.ok === false) {
+            showLoading(btn, false, label);
+            showTip(tip, '保存失败：' + (data.error || ('服务器出错 ' + resp.status)), 'error');
+            return;
+        }
+        const section = btn && btn.id === 'btn-save' ? 'selection'
+            : (btn && btn.id === 'btn-save-experimental' ? 'experimental' : 'account');
         if (data.restart === true) {
             showTip(tip, '网页端口改了，程序正在重启，稍后自动打开新地址', 'info', 0);
             const port = data.web_port || location.port;
@@ -573,35 +592,65 @@
             const span = btn.querySelector('span');   // 再调 showLoading 会把按钮原来的字记成转圈
             if (span) span.textContent = '正在后台重启服务...';
             showTip(tip, '已保存，正在后台重启服务，几秒钟；正在放的会断一下', 'info', 0);
-            const ok = await waitServicesReady(60);
+            const res = await waitServicesReady(60);
             showLoading(btn, false, label);
-            await reloadSettingsInPlace();      // 先读回新设置（改动提示随之清掉），再说结果
-            showTip(tip, ok ? '服务已重启好，设置已生效' : '服务重启还没好，稍后刷新页面看看',
-                    ok ? 'success' : 'error', ok ? 6000 : 0);
+            await reloadSettingsInPlace(section);      // 先读回新设置（改动提示随之清掉），再说结果
+            if (res.ok) {
+                showTip(tip, '服务已重启好，设置已生效', 'success', 6000);
+            } else if (res.error) {
+                showTip(tip, '设置已保存，但服务没起来：' + res.error + '（改好后再保存一次会重试）', 'error', 0);
+            } else {
+                showTip(tip, '服务重启还没好，稍后刷新页面看看', 'error', 0);
+            }
             return;
         }
         showLoading(btn, false, label);
-        await reloadSettingsInPlace();
+        await reloadSettingsInPlace(section);
         showTip(tip, '已保存，马上生效', 'success');
     }
 
-    // 后台重启时每秒看一次服务状态：不在重启了就算好了
+    // 后台重启时每秒看一次服务状态：不在重启了就算做完了，再看有没有起来
     async function waitServicesReady(maxSec) {
         for (let i = 0; i < maxSec; i++) {
             await new Promise(r => setTimeout(r, 1000));
             try {
                 const st = await (await fetch('./api/status')).json();
-                if (!st.restarting) return true;
+                if (!st.restarting) return { ok: !st.restart_error, error: st.restart_error || '' };
             } catch (e) { /* 网页本身没重启，偶尔出错就接着等 */ }
         }
-        return false;
+        return { ok: false, error: '' };
     }
 
-    // 不刷新页面，重新读设置和音箱列表（改动基准也一起更新，保存按钮回到浅蓝）
-    async function reloadSettingsInPlace() {
+    // 不刷新页面，重新读设置和音箱列表（改动基准也一起更新，保存按钮回到浅蓝）。
+    // 另一块改了还没保存的：留着用户填的，不冲掉
+    async function reloadSettingsInPlace(saved) {
+        const keepExp = saved !== 'experimental' && experimentalDirty() ? snapshotExperimental() : null;
+        const keepSel = saved !== 'selection' && selectionDirty();
         initialLoaded = false;
-        await fetchSetting(true);
+        _lastDeviceListAt = Date.now();
+        await fetchSetting(!keepSel);
+        if (keepExp) restoreExperimental(keepExp);
         refreshSaveButtons();
+    }
+
+    const EXPERIMENTAL_FIELDS = ['chk-auto-resume', 'input-resume-delay', 'input-default-volume',
+        'chk-follow-volume', 'chk-auto-restart', 'input-dlna-port', 'input-web-port',
+        'input-airplay-mode', 'input-airplay2-offset'];
+    function snapshotExperimental() {
+        const snap = {};
+        EXPERIMENTAL_FIELDS.forEach(id => {
+            const e = document.getElementById(id);
+            snap[id] = id.startsWith('chk-') ? e.checked : e.value;
+        });
+        return snap;
+    }
+    function restoreExperimental(snap) {
+        EXPERIMENTAL_FIELDS.forEach(id => {
+            const e = document.getElementById(id);
+            if (id.startsWith('chk-')) e.checked = snap[id]; else e.value = snap[id];
+        });
+        const vd = document.getElementById('volume-display');
+        if (vd) vd.textContent = snap['input-default-volume'] + '%';
     }
 
     async function loginXiaomi() {
@@ -732,17 +781,6 @@
         }
     }
 
-    async function renameDevice(did, name) {
-        if (!name) return;
-        try {
-            await fetch(`./api/speakers/${encodeURIComponent(did)}/rename`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ dlna_name: name }),
-            });
-        } catch (e) { console.error('Rename failed:', e); }
-    }
-
     async function fetchRenderers() {
         try {
             const resp = await fetch('./api/speakers');
@@ -853,9 +891,11 @@
             if (data.state === 'confirmed') {
                 if (data.restart === 'services') {
                     status.textContent = '登录成功，正在后台重启服务...';
-                    const ok = await waitServicesReady(60);
-                    status.textContent = ok ? '登录成功，服务已重启好' : '登录成功，服务还在重启，稍后刷新页面看看';
-                    await reloadSettingsInPlace();
+                    const res = await waitServicesReady(60);
+                    status.textContent = res.ok ? '登录成功，服务已重启好'
+                        : (res.error ? '登录成功，但服务没起来：' + res.error
+                                     : '登录成功，服务还在重启，稍后刷新页面看看');
+                    await reloadSettingsInPlace('account');
                 } else {
                     status.textContent = '登录成功，正在重启服务...';
                     setTimeout(() => location.reload(), 6000);

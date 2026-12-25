@@ -79,6 +79,7 @@ def test_pbeg_right_when_pend_grace_expires():
 
 class FakeSpeaker:
     hardware = "LX05"
+    did = "1"   # 真的音箱配置都有 did（AirPlay 端口按它分）
 
     def get_dlna_name(self):
         return "假音箱"

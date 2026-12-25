@@ -18,6 +18,7 @@ from miair.airplay import speaker_airplay as sa  # noqa: E402
 
 class FakeSpeaker:
     hardware = "LX05"
+    did = "1"   # 真的音箱配置都有 did（AirPlay 端口按它分）
 
     def get_dlna_name(self):
         return "假音箱"

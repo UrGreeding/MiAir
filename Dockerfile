@@ -138,13 +138,20 @@ COPY config-example.json .env.example ./
 COPY miair.py ./
 COPY miair/ ./miair/
 
-RUN mkdir -p /app/conf
+# 官方 Python 镜像删掉了编译缓存（.pyc），这里又设了不写缓存：每次启动都从源码重新编译，
+# 在 .10 上量过：程序启动加载 14 秒、每 30 秒一次的健康检查 1.9 秒 CPU。
+# 只把真正用到的模块编好（全部编要多几十 MB）：启动 2.6 秒，健康检查 0.17 秒，镜像多约 8MB
+RUN mkdir -p /app/conf \
+    && PYTHONDONTWRITEBYTECODE= python -c "import miair.app, miair.airplay.shairport, miair.airplay.speaker_airplay, miair.dlna.device_server, miair.web.api, miair.qr_login, socket, sys" \
+    && PYTHONDONTWRITEBYTECODE= python -S -c "import socket, sys" \
+    && python -m compileall -q /app/miair /app/miair.py
 
 EXPOSE 8200 8300
 
 # 网页端口跟着 conf/config.json 的 web_port 走
+# 用最轻的写法（不加载第三方包、不用 json/urllib）：以前每次要 1.9 秒 CPU，慢机器上会超时被杀
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
-    CMD python -c "import json,urllib.request;p=json.load(open('/app/conf/config.json')).get('web_port') or 8300;urllib.request.urlopen('http://127.0.0.1:%s/api/status' % p, timeout=3).read()" || exit 1
+    CMD python -S -c "import socket,sys;t=open('/app/conf/config.json').read();i=t.find('\"web_port\"');d=''.join(c for c in t[t.find(':',i)+1:][:12].split(',')[0] if c.isdigit()) if i>=0 else '';s=socket.create_connection(('127.0.0.1',int(d or 8300)),3);s.settimeout(3);s.sendall(b'GET /api/status HTTP/1.0\r\n\r\n');sys.exit(0 if b' 200 ' in s.recv(64) else 1)" || exit 1
 
 # 入口：补默认配置 → 拉起 dbus / avahi（AirPlay 2 广播）和 nqptp（AirPlay 2 对时）→ 启动 MiAir
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

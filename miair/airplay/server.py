@@ -33,7 +33,8 @@ class AirPlayServer(RtspHandlerMixin, RtpReceiverMixin):
     实现 AirPlay 1 (RAOP) 协议接收音频，解码后输出到 HTTP 音频流。
     """
 
-    def __init__(self, hostname: str, device_name: str = "MiAir", shared_zeroconf=None, speaker_hardware: str = ""):
+    def __init__(self, hostname: str, device_name: str = "MiAir", shared_zeroconf=None, speaker_hardware: str = "",
+                 port_key: str = ""):
         self.hostname = hostname
         self.device_name = device_name
         self.speaker_hardware = speaker_hardware
@@ -46,7 +47,7 @@ class AirPlayServer(RtspHandlerMixin, RtpReceiverMixin):
         self._rtsp_thread: threading.Thread | None = None
         self._running = False
 
-        self._port_base = alloc_port_slot(device_name)   # None = 全部随机（原行为）
+        self._port_base = alloc_port_slot(port_key or device_name)   # None = 全部随机（原行为）
 
         # 音频流服务器 - 统一使用 WAV 输出（零编码延迟，不卡顿）
         self._stream_server = AudioStreamServer(

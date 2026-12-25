@@ -405,6 +405,10 @@ class ShairportAirPlayServer:
                 p.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 p.kill()
+                try:
+                    p.wait(timeout=2)      # 收尸，不然留个僵尸进程
+                except subprocess.TimeoutExpired:
+                    log.warning("shairport-sync 强杀后 2 秒还没退")
 
     def _watch_loop(self):
         """shairport 意外退出就重启（间隔逐步拉长），顺便收尾长时间没声音的会话"""
@@ -477,7 +481,7 @@ class ShairportAirPlayServer:
         if not self._running:
             return True
         log.warning("AirPlay 2: 还是搜不到，重启 avahi-daemon 再试")
-        if self.restart_avahi():
+        if self.restart_avahi() and self._running:
             self._respawn()
             if self._sleep(MDNS_RETRY_SEC) and self.mdns_visible() is not False:
                 log.info("AirPlay 2: 重启 avahi 后广播成功")
