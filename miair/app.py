@@ -42,6 +42,55 @@ class MiAir:
         self._web_runner: web.AppRunner | None = None
         self.dlna_running = False
         self.airplay_manager: AirPlayManager | None = None
+        # 网页保存设置后在程序里重启服务用：当前跑着的服务是按哪套设置起的
+        self._applied_key: tuple | None = None
+        self._running_web_port: int | None = None
+        self._restart_lock = asyncio.Lock()
+        self._restart_task: asyncio.Task | None = None
+        self.restarting = False
+
+    def restart_key(self) -> tuple:
+        """改了就要重启 DLNA / AirPlay 服务才生效的设置。
+
+        其它设置（自动接着放、等几秒、跟随音量、默认音量、自动重启、兼容模式）
+        程序每次用到时才读，保存后马上生效，不用重启。"""
+        c = self.config
+        names = tuple((did, c.get_speaker(did).get_dlna_name())
+                      for did in sorted(d for d in (c.mi_did or "").split(",") if d))
+        return (c.account, c.password, c.cookie, c.mi_did, c.dlna_port,
+                c.airplay_mode, c.airplay2_latency_offset, names)
+
+    def request_restart_services(self) -> None:
+        """在后台重启 DLNA / AirPlay（网页、广播、对时都不动）；连着保存几次只按最后的设置重启"""
+        self._restart_task = asyncio.get_running_loop().create_task(self.restart_services())
+
+    async def restart_services(self):
+        async with self._restart_lock:
+            key = self.restart_key()
+            if key == self._applied_key:
+                self.restarting = False
+                return
+            old = self._applied_key
+            self.restarting = True
+            log.info("设置改了，在后台重启 DLNA / AirPlay 服务（网页不动）...")
+            try:
+                if self.airplay_manager:
+                    await self.airplay_manager.stop()
+                    self.airplay_manager = None
+                await self._stop_dlna_services()
+                if old is None or old[:3] != key[:3]:
+                    # 换了账号：重新登录
+                    await self.auth.close()
+                    self.auth = AuthManager(self.config)
+                self.speaker_manager = SpeakerManager(self.config, self.auth)
+                self._applied_key = key
+                if (self.config.account or self.config.cookie) and self.config.mi_did:
+                    await self._start_dlna_services()
+                log.info("后台重启服务完成")
+            except Exception as e:
+                log.error(f"后台重启服务出错: {e!r}")
+            finally:
+                self.restarting = False
 
     def get_renderer_by_did(self, did: str) -> DLNARenderer | None:
         """根据 DID 获取渲染器"""
@@ -121,9 +170,11 @@ class MiAir:
         await self._web_runner.setup()
         web_site = web.TCPSite(self._web_runner, "0.0.0.0", self.config.web_port)
         await web_site.start()
+        self._running_web_port = self.config.web_port
         log.info(f"Web 管理界面: http://{self.config.hostname}:{self.config.web_port}")
 
         # 2. 如果已有账号和设备配置，启动 DLNA 和 AirPlay 服务
+        self._applied_key = self.restart_key()
         if (self.config.account or self.config.cookie) and self.config.mi_did:
             await self._start_dlna_services()
         else:
@@ -231,23 +282,13 @@ class MiAir:
         except Exception as e:
             log.error(f"启动 AirPlay 服务失败: {e}")
 
-    async def restart_dlna_services(self):
-        """重启 DLNA 服务 (用户通过 Web 修改配置后调用)"""
-        # 先停止现有服务
-        await self._stop_dlna_services()
-        # 关闭并重新初始化 auth，确保账号切换生效
-        await self.auth.close()
-        self.auth = AuthManager(self.config)
-        # 重建 speaker manager
-        self.speaker_manager = SpeakerManager(self.config, self.auth)
-        # 启动
-        await self._start_dlna_services()
-        # 重启 AirPlay
-        if self.airplay_manager:
-            await self.airplay_manager.restart_for_speakers(self.speaker_manager.controllers)
-
     async def _stop_dlna_services(self):
         """停止 DLNA 服务"""
+        for r in self.renderers.values():
+            # 渲染器自己的播放进度检查任务也要停，不然重启服务后旧的还在跑
+            t = getattr(r, "_play_check_task", None)
+            if t:
+                t.cancel()
         if self.ssdp_server:
             await self.ssdp_server.stop()
             self.ssdp_server = None

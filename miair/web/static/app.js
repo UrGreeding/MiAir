@@ -536,7 +536,7 @@
 
         showLoading(btn, true, '正在保存');
         try {
-            await fetch('./api/setting', {
+            const resp = await fetch('./api/setting', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -544,12 +544,64 @@
                     speakers: speakersData
                 }),
             });
-            showLoading(btn, true, '正在同步');
-            setTimeout(() => location.reload(), 3000);
+            await afterSave(resp, btn, document.getElementById('tip-save'), '保存音箱');
         } catch (e) {
-            showLoading(btn, true, '正在同步');
-            setTimeout(() => location.reload(), 4000);
+            showLoading(btn, false, '保存音箱');
+            showTip(document.getElementById('tip-save'), '保存失败，请再试一次', 'error');
         }
+    }
+
+    // 保存后：不用重启的马上生效；要重启的只在后台重启 DLNA / AirPlay，页面不刷新，
+    // 一直看着服务状态，重启好了提示；只有改网页端口才整个程序重启、换到新地址
+    async function afterSave(resp, btn, tip, label) {
+        let data = {};
+        try { data = await resp.json(); } catch (e) { /* 老版本回的不是 JSON */ }
+        if (resp.status === 400) {
+            showLoading(btn, false, label);
+            showTip(tip, data.error || '设置有误，没有保存', 'error');
+            return;
+        }
+        if (data.restart === true) {
+            showTip(tip, '网页端口改了，程序正在重启，稍后自动打开新地址', 'info', 0);
+            const port = data.web_port || location.port;
+            setTimeout(() => {
+                location.href = location.protocol + '//' + location.hostname + ':' + port + location.pathname;
+            }, 10000);
+            return;
+        }
+        if (data.restart === 'services') {
+            const span = btn.querySelector('span');   // 再调 showLoading 会把按钮原来的字记成转圈
+            if (span) span.textContent = '正在后台重启服务...';
+            showTip(tip, '已保存，正在后台重启服务，几秒钟；正在放的会断一下', 'info', 0);
+            const ok = await waitServicesReady(60);
+            showLoading(btn, false, label);
+            await reloadSettingsInPlace();      // 先读回新设置（改动提示随之清掉），再说结果
+            showTip(tip, ok ? '服务已重启好，设置已生效' : '服务重启还没好，稍后刷新页面看看',
+                    ok ? 'success' : 'error', ok ? 6000 : 0);
+            return;
+        }
+        showLoading(btn, false, label);
+        await reloadSettingsInPlace();
+        showTip(tip, '已保存，马上生效', 'success');
+    }
+
+    // 后台重启时每秒看一次服务状态：不在重启了就算好了
+    async function waitServicesReady(maxSec) {
+        for (let i = 0; i < maxSec; i++) {
+            await new Promise(r => setTimeout(r, 1000));
+            try {
+                const st = await (await fetch('./api/status')).json();
+                if (!st.restarting) return true;
+            } catch (e) { /* 网页本身没重启，偶尔出错就接着等 */ }
+        }
+        return false;
+    }
+
+    // 不刷新页面，重新读设置和音箱列表（改动基准也一起更新，保存按钮回到浅蓝）
+    async function reloadSettingsInPlace() {
+        initialLoaded = false;
+        await fetchSetting(true);
+        refreshSaveButtons();
     }
 
     async function loginXiaomi() {
@@ -565,16 +617,15 @@
 
         showLoading(btn, true, '正在保存');
         try {
-            await fetch('./api/setting', {
+            const resp = await fetch('./api/setting', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ cookie: `userId=${uid}; passToken=${token}` }),
             });
-            showLoading(btn, true, '正在同步');
-            setTimeout(() => location.reload(), 3000);
+            await afterSave(resp, btn, tip, '保存');
         } catch (e) {
-            showLoading(btn, true, '正在同步');
-            setTimeout(() => location.reload(), 4000);
+            showLoading(btn, false, '保存');
+            showTip(tip, '保存失败，请再试一次', 'error');
         }
     }
 
@@ -603,6 +654,47 @@
         [['btn-save', selectionDirty], ['btn-save-experimental', experimentalDirty]].forEach(([id, dirty]) => {
             const btn = document.getElementById(id);
             if (btn && !btn.classList.contains('busy')) btn.disabled = !dirty();
+        });
+        refreshRestartHints();
+    }
+
+    // 保存前就在按钮旁边说清楚：这次保存会不会重启服务
+    function experimentalRestartNeed() {
+        if (!_initialFormValues) return '';
+        const data = experimentalValues();
+        const changed = k => data[k] !== _initialFormValues[k];
+        if (changed('web_port')) return '改了网页端口：保存后程序要整个重启，换新地址打开';
+        if (['dlna_port', 'airplay_mode', 'airplay2_latency_offset'].some(changed)) {
+            return '这几项保存后会在后台重启服务（几秒钟，正在放的会断一下），页面不用刷新';
+        }
+        return '';
+    }
+    function selectionRestartNeed() {
+        if (_initialSelectedDids === null) return '';
+        let names = false;
+        document.querySelectorAll('.device-name-input').forEach(input => {
+            const did = input.dataset.did;
+            if (_initialDeviceNames && _initialDeviceNames[did] !== undefined && input.value !== _initialDeviceNames[did]) names = true;
+        });
+        if (names || selectedDids().sort().join(',') !== _initialSelectedDids) {
+            return '换音箱或改名字保存后会在后台重启服务（几秒钟），页面不用刷新';
+        }
+        return '';
+    }
+    function refreshRestartHints() {
+        [['tip-experimental', 'btn-save-experimental', experimentalRestartNeed],
+         ['tip-save', 'btn-save', selectionRestartNeed]].forEach(([tipId, btnId, need]) => {
+            const tip = document.getElementById(tipId);
+            const btn = document.getElementById(btnId);
+            if (!tip || !btn || btn.classList.contains('busy')) return;
+            const hint = need();
+            if (hint) {
+                tip.textContent = hint;
+                tip.className = 'tip active tip-info tip-hint';
+            } else if (tip.classList.contains('tip-hint')) {
+                tip.textContent = '';
+                tip.className = 'tip';
+            }
         });
     }
     ['input', 'change', 'click'].forEach(ev =>
@@ -633,17 +725,10 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data),
             });
-            if (resp.status === 400) {
-                const err = await resp.json().catch(() => ({}));
-                showLoading(btn, false, '保存');
-                showTip(tip, err.error || '设置有误，没有保存', 'error');
-                return;
-            }
-            showLoading(btn, true, '正在同步');
-            setTimeout(() => location.reload(), 3000);
+            await afterSave(resp, btn, tip, '保存设置');
         } catch (e) {
-            showLoading(btn, true, '正在同步');
-            setTimeout(() => location.reload(), 4000);
+            showLoading(btn, false, '保存设置');
+            showTip(tip, '保存失败，请再试一次', 'error');
         }
     }
 
@@ -766,8 +851,15 @@
             }
             if (_qrSid !== sid) return;
             if (data.state === 'confirmed') {
-                status.textContent = '登录成功，正在重启服务...';
-                setTimeout(() => location.reload(), 6000);
+                if (data.restart === 'services') {
+                    status.textContent = '登录成功，正在后台重启服务...';
+                    const ok = await waitServicesReady(60);
+                    status.textContent = ok ? '登录成功，服务已重启好' : '登录成功，服务还在重启，稍后刷新页面看看';
+                    await reloadSettingsInPlace();
+                } else {
+                    status.textContent = '登录成功，正在重启服务...';
+                    setTimeout(() => location.reload(), 6000);
+                }
                 return;
             }
             if (data.state === 'expired' || data.state === 'failed') {

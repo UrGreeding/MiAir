@@ -188,6 +188,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 .tip.active { opacity: 1; }
 .tip-success { color: var(--green); }
 .tip-error { color: var(--red); }
+.tip-info { color: var(--text-secondary); }
 
 /* 折叠的「端口」 */
 .advanced summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }

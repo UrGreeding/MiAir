@@ -365,8 +365,20 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
 
         config.save()
 
+        # 改了网页端口才要整个程序重启；改了音箱、名字、账号、DLNA 端口、AirPlay 设置只在后台重启服务；
+        # 其它设置程序用到时才读，保存后马上生效。以前每次保存都让整个容器重启（十几秒，正在放的会断）
+        running_port = getattr(app_instance, "_running_web_port", None)
+        if hasattr(app_instance, "request_restart_services") and running_port in (None, config.web_port):
+            if app_instance.restart_key() == getattr(app_instance, "_applied_key", None):
+                return web.json_response({"ok": True, "restart": False, "message": "已保存，马上生效"})
+            app_instance.restarting = True       # 网页马上就能看到“正在重启”
+            app_instance.request_restart_services()
+            return web.json_response({"ok": True, "restart": "services",
+                                      "message": "已保存，正在后台重启服务"})
+
         # 先返回响应，然后重启进程
-        resp = web.json_response({"ok": True, "message": "配置已保存，正在重启..."})
+        resp = web.json_response({"ok": True, "restart": True, "web_port": config.web_port,
+                                  "message": "配置已保存，正在重启..."})
         await resp.prepare(request)
         await resp.write_eof()
 
@@ -456,6 +468,7 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             "version": VERSION,
             "dlna_running": app_instance.dlna_running,
             "renderers_count": len(app_instance.renderers),
+            "restarting": bool(getattr(app_instance, "restarting", False)),
             "hostname": config.hostname,
             "dlna_port": config.dlna_port,
             "web_port": config.web_port,
@@ -590,6 +603,13 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             config.cookie = session.cookie()
             config.save()
             await qr.finish(sid)
+            if hasattr(app_instance, "request_restart_services"):
+                # 换了账号：只在后台重新登录、重启服务，网页和容器都不用重启
+                log.info("扫码登录成功，已保存凭据，在后台重启服务...")
+                app_instance.restarting = True
+                app_instance.request_restart_services()
+                return web.json_response({"state": CONFIRMED, "restart": "services",
+                                          "message": "登录成功，正在后台重启服务..."})
             log.info("扫码登录成功，已保存凭据，正在重启...")
             resp = web.json_response({"state": CONFIRMED, "message": "登录成功，正在重启..."})
             await resp.prepare(request)
