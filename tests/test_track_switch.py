@@ -101,7 +101,7 @@ class FakeController:
         self.calls.append("stop")
         return True
 
-    async def get_volume(self):
+    async def get_volume(self, strict=False):
         return 30
 
     async def set_volume(self, v):
