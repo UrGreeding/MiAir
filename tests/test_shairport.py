@@ -540,3 +540,106 @@ def test_watch_loop_survives_spawn_error():
     finally:
         sp.time.sleep = old_sleep
     assert calls == ["spawn", "spawn"], f"出一次错看守线程就没了: {calls}"
+
+
+# ---- shairport 内存只涨不落：没在放时太大就重启 ----
+# .10 2026-12-27 18:38：shairport 播放中涨到 77M，加上主程序把容器 128M 撑满，被系统杀掉，正在放的歌断了
+
+def _fake_proc_root(rss_kb: int, pid: int = 4321, tcp_lines=()):
+    d = tempfile.mkdtemp()
+    os.makedirs(os.path.join(d, str(pid)))
+    with open(os.path.join(d, str(pid), "status"), "w") as f:
+        f.write(f"Name:\tshairport-sync\nVmRSS:\t   {rss_kb} kB\nThreads:\t14\n")
+    os.makedirs(os.path.join(d, "net"))
+    head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    with open(os.path.join(d, "net", "tcp"), "w") as f:
+        f.write(head + "".join(tcp_lines))
+    with open(os.path.join(d, "net", "tcp6"), "w") as f:
+        f.write(head)
+    return d
+
+
+def _tcp_line(port: int, state: str):
+    # 本地 192.0.2.10:port，对端 192.0.2.20:50000
+    return f"   0: 0A0200C0:{port:04X} 140200C0:C350 {state} 00000000:00000000 00:00000000 00000000     0        0 1 1\n"
+
+
+def _mem_srv(rss_kb, tcp_lines=(), playing=False):
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    srv._running = True
+    srv.rtsp_port = 5010
+    srv._playing = playing
+
+    class Alive:
+        pid = 4321
+        returncode = None
+        def poll(self):
+            return None
+    srv._proc = Alive()
+    srv._proc_root = _fake_proc_root(rss_kb, tcp_lines=tcp_lines)
+    calls = []
+    srv._respawn = lambda: calls.append("respawn")
+    return srv, calls
+
+
+def test_proc_rss_and_tcp_helpers():
+    root = _fake_proc_root(81920, tcp_lines=[_tcp_line(5010, "01"), _tcp_line(5011, "0A")])
+    assert sp.proc_rss_mb(4321, root) == 80.0
+    assert sp.proc_rss_mb(9999, root) is None
+    assert sp.tcp_established_on(5010, root) is True
+    assert sp.tcp_established_on(5011, root) is False   # 只是在监听，不算有人连着
+    assert sp.tcp_established_on(5012, root) is False
+
+
+def test_mem_check_restarts_big_idle_shairport():
+    srv, calls = _mem_srv(100 * 1024)
+    srv._mem_check(time.time())
+    assert calls == ["respawn"], f"没在放、内存 100M 应该重启: {calls}"
+
+
+def test_mem_check_not_while_playing():
+    srv, calls = _mem_srv(100 * 1024, playing=True)
+    srv._mem_check(time.time())
+    assert calls == [], "正在放的时候重启会把歌掐断"
+
+
+def test_mem_check_not_while_phone_connected():
+    srv, calls = _mem_srv(100 * 1024, tcp_lines=[_tcp_line(5010, "01")])
+    srv._mem_check(time.time())
+    assert calls == [], "手机还连着（暂停中），重启会把连接断掉"
+
+
+def test_mem_check_not_while_end_pending():
+    srv, calls = _mem_srv(100 * 1024)
+    srv._pending_end = time.time() + 1
+    srv._mem_check(time.time())
+    assert calls == [], "切歌的空当（等结束中）不能重启"
+
+
+def test_mem_check_small_and_interval():
+    srv, calls = _mem_srv(20 * 1024)
+    now = time.time()
+    srv._mem_check(now)
+    assert calls == [], "内存不大不用重启"
+    srv._proc_root = _fake_proc_root(100 * 1024)
+    srv._mem_check(now + 1)
+    assert calls == [], "没到下次检查时间就不查"
+    srv._mem_check(now + sp.MEM_CHECK_SEC + 1)
+    assert calls == ["respawn"]
+
+
+def test_watch_loop_runs_mem_check():
+    srv, calls = _mem_srv(100 * 1024)
+    n = [0]
+    old_sleep = sp.time.sleep
+
+    def fake_sleep(s):
+        n[0] += 1
+        if n[0] > 2:
+            srv._running = False
+    sp.time.sleep = fake_sleep
+    try:
+        srv._watch_loop()
+    finally:
+        sp.time.sleep = old_sleep
+    assert calls == ["respawn"], f"看守线程没做内存检查: {calls}"

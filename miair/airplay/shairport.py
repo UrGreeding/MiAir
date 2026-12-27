@@ -69,6 +69,12 @@ BACKEND_BUFFER_SEC = 0.2
 # 正数是往后推，只会让声音更晚，也不让设。
 MIN_OFFSET, MAX_OFFSET = -0.5, 0.0
 
+# shairport 自己播放时内存只涨不落：.10 2026-12-27 实测约每分钟 1.5M，18:38 涨到 77M，
+# 加上主程序把容器上限撑满，被系统杀掉，正在放的歌断了。
+# 每 MEM_CHECK_SEC 秒看一次：没在放、手机也没连着时超过 MEM_RESTART_MB 就重启它（几秒，不打断播放）
+MEM_RESTART_MB = 80
+MEM_CHECK_SEC = 30.0
+
 # 有声 / 静音判断：每秒看一次峰值
 SILENT_PEAK = 64
 # 手机能不能搜到：启动后 MDNS_FIRST_CHECK_SEC 秒查一次局域网广播，之后每 MDNS_CHECK_EVERY_SEC 秒查一次。
@@ -92,6 +98,34 @@ DEBUG_LOG_MAX_BYTES = 16 * 1024 * 1024   # 容器内存上限 128M，日志文�
 def shairport_available() -> bool:
     """镜像里带了 AirPlay 2 版 shairport-sync 才能用"""
     return shutil.which(SHAIRPORT_BIN) is not None
+
+
+def proc_rss_mb(pid: int, proc_root: str = "/proc") -> float | None:
+    """进程实际占的内存（MB）；进程没了或读不了返回 None"""
+    try:
+        with open(os.path.join(proc_root, str(pid), "status")) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def tcp_established_on(port: int, proc_root: str = "/proc") -> bool:
+    """本机这个端口上有没有建立好的 TCP 连接（手机连着 shairport 的 RTSP）"""
+    want = f"{port:04X}"
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(proc_root, "net", name)) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) > 3 and parts[3] == "01" and parts[1].rsplit(":", 1)[-1] == want:
+                        return True
+        except OSError:
+            continue
+    return False
 
 
 def nqptp_running(proc_root: str = "/proc") -> bool:
@@ -446,6 +480,7 @@ class ShairportAirPlayServer:
                     self._restart_count = 0
                 self._idle_check(time.time())
                 self._nqptp_check(time.time())
+                self._mem_check(time.time())
             except Exception as e:
                 # 出错（比如写配置失败）不能让看守线程死掉，不然之后再也不自动重启
                 log.error(f"AirPlay 2: 看守线程出错（接着看）: {e!r}")
@@ -477,6 +512,23 @@ class ShairportAirPlayServer:
         finally:
             if logf is not subprocess.DEVNULL:
                 logf.close()
+
+    def _mem_check(self, now: float):
+        """shairport 内存涨太多就趁空闲重启（见 MEM_RESTART_MB）"""
+        if now < getattr(self, "_mem_next_check", 0.0):
+            return
+        self._mem_next_check = now + MEM_CHECK_SEC
+        p = self._proc
+        if p is None or self._playing or self._pending_end is not None:
+            return
+        root = getattr(self, "_proc_root", "/proc")
+        mb = proc_rss_mb(p.pid, root)
+        if mb is None or mb < MEM_RESTART_MB:
+            return
+        if self.rtsp_port and tcp_established_on(self.rtsp_port, root):
+            return   # 手机还连着（暂停中），重启会把连接断掉，等它走了再说
+        log.info(f"AirPlay 2: shairport 占了 {mb:.0f}M 内存（它自己只涨不落），趁没在放重启一下")
+        self._respawn()
 
     # ---- 手机搜不到时自动恢复广播 ----
 
