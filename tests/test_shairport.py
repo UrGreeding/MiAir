@@ -545,11 +545,11 @@ def test_watch_loop_survives_spawn_error():
 # ---- shairport 内存只涨不落：没在放时太大就重启 ----
 # .10 2026-12-27 18:38：shairport 播放中涨到 77M，加上主程序把容器 128M 撑满，被系统杀掉，正在放的歌断了
 
-def _fake_proc_root(rss_kb: int, pid: int = 4321, tcp_lines=()):
+def _fake_proc_root(rss_kb: int, pid: int = 4321, tcp_lines=(), swap_kb: int = 0):
     d = tempfile.mkdtemp()
     os.makedirs(os.path.join(d, str(pid)))
     with open(os.path.join(d, str(pid), "status"), "w") as f:
-        f.write(f"Name:\tshairport-sync\nVmRSS:\t   {rss_kb} kB\nThreads:\t14\n")
+        f.write(f"Name:\tshairport-sync\nVmRSS:\t   {rss_kb} kB\nVmSwap:\t   {swap_kb} kB\nThreads:\t14\n")
     os.makedirs(os.path.join(d, "net"))
     head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
     with open(os.path.join(d, "net", "tcp"), "w") as f:
@@ -564,7 +564,7 @@ def _tcp_line(port: int, state: str):
     return f"   0: 0A0200C0:{port:04X} 140200C0:C350 {state} 00000000:00000000 00:00000000 00000000     0        0 1 1\n"
 
 
-def _mem_srv(rss_kb, tcp_lines=(), playing=False):
+def _mem_srv(rss_kb, tcp_lines=(), playing=False, swap_kb=0):
     srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
     srv._running = True
     srv.rtsp_port = 5010
@@ -576,7 +576,7 @@ def _mem_srv(rss_kb, tcp_lines=(), playing=False):
         def poll(self):
             return None
     srv._proc = Alive()
-    srv._proc_root = _fake_proc_root(rss_kb, tcp_lines=tcp_lines)
+    srv._proc_root = _fake_proc_root(rss_kb, tcp_lines=tcp_lines, swap_kb=swap_kb)
     calls = []
     srv._respawn = lambda: calls.append("respawn")
     return srv, calls
@@ -584,8 +584,8 @@ def _mem_srv(rss_kb, tcp_lines=(), playing=False):
 
 def test_proc_rss_and_tcp_helpers():
     root = _fake_proc_root(81920, tcp_lines=[_tcp_line(5010, "01"), _tcp_line(5011, "0A")])
-    assert sp.proc_rss_mb(4321, root) == 80.0
-    assert sp.proc_rss_mb(9999, root) is None
+    assert sp.proc_mem_mb(4321, root) == 80.0
+    assert sp.proc_mem_mb(9999, root) is None
     assert sp.tcp_established_on(5010, root) is True
     assert sp.tcp_established_on(5011, root) is False   # 只是在监听，不算有人连着
     assert sp.tcp_established_on(5012, root) is False
@@ -643,3 +643,12 @@ def test_watch_loop_runs_mem_check():
     finally:
         sp.time.sleep = old_sleep
     assert calls == ["respawn"], f"看守线程没做内存检查: {calls}"
+
+
+def test_mem_counts_swap():
+    """.10 2026-12-27 21:42：shairport 内存里 36M + 交换区 35M = 71M，只看内存里的会一直不重启"""
+    root = _fake_proc_root(36 * 1024, swap_kb=50 * 1024)
+    assert sp.proc_mem_mb(4321, root) == 86.0
+    srv, calls = _mem_srv(36 * 1024, swap_kb=50 * 1024)
+    srv._mem_check(time.time())
+    assert calls == ["respawn"], f"连交换区共 86M 应该重启: {calls}"

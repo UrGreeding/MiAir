@@ -71,7 +71,7 @@ MIN_OFFSET, MAX_OFFSET = -0.5, 0.0
 
 # shairport 自己播放时内存只涨不落：.10 2026-12-27 实测约每分钟 1.5M，18:38 涨到 77M，
 # 加上主程序把容器上限撑满，被系统杀掉，正在放的歌断了。
-# 每 MEM_CHECK_SEC 秒看一次：没在放、手机也没连着时超过 MEM_RESTART_MB 就重启它（几秒，不打断播放）
+# 每 MEM_CHECK_SEC 秒看一次（内存里 + 交换区）：没在放、手机也没连着时超过 MEM_RESTART_MB 就重启它（几秒，不打断播放）
 MEM_RESTART_MB = 80
 MEM_CHECK_SEC = 30.0
 
@@ -100,16 +100,21 @@ def shairport_available() -> bool:
     return shutil.which(SHAIRPORT_BIN) is not None
 
 
-def proc_rss_mb(pid: int, proc_root: str = "/proc") -> float | None:
-    """进程实际占的内存（MB）；进程没了或读不了返回 None"""
+def proc_mem_mb(pid: int, proc_root: str = "/proc") -> float | None:
+    """进程实际占的内存（MB）：内存里的 + 被挪到交换区的。
+    只算内存里的不够：shairport 涨上去的那部分它自己不再用，系统会挪去交换区，
+    .10 2026-12-27 21:42 内存里 36M + 交换区 35M，只看前者一直到不了重启线。
+    进程没了或读不了返回 None"""
+    kb, found = 0, False
     try:
         with open(os.path.join(proc_root, str(pid), "status")) as f:
             for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024
+                if line.startswith(("VmRSS:", "VmSwap:")):
+                    kb += int(line.split()[1])
+                    found = True
     except (OSError, ValueError, IndexError):
         return None
-    return None
+    return kb / 1024 if found else None
 
 
 def tcp_established_on(port: int, proc_root: str = "/proc") -> bool:
@@ -522,7 +527,7 @@ class ShairportAirPlayServer:
         if p is None or self._playing or self._pending_end is not None:
             return
         root = getattr(self, "_proc_root", "/proc")
-        mb = proc_rss_mb(p.pid, root)
+        mb = proc_mem_mb(p.pid, root)
         if mb is None or mb < MEM_RESTART_MB:
             return
         if self.rtsp_port and tcp_established_on(self.rtsp_port, root):
