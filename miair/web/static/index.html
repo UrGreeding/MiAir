@@ -68,8 +68,11 @@
                 </section>
 
                 <section id="mon-section">
+                    <div class="fold-list">
+                    <details class="fold" data-fold="mon" id="mon-fold">
+                        <summary><span class="fold-dot" id="dot-mon"></span><span class="fold-title">运行监控</span><span class="fold-hint" id="hint-mon"></span><span class="fold-chev" aria-hidden="true"></span></summary>
+                        <div class="fold-body">
                     <div class="mon-head">
-                        <h2 class="group-title">运行监控</h2>
                         <div class="seg" id="mon-range" role="tablist" aria-label="时间范围">
                             <button type="button" data-h="6">6 小时</button>
                             <button type="button" data-h="24" class="on">24 小时</button>
@@ -77,21 +80,31 @@
                         </div>
                     </div>
                     <div class="group mon">
-                        <div class="mon-tiles" id="mon-tiles"><div class="empty">正在读取…</div></div>
-                        <div class="mon-chart-wrap">
-                            <div class="mon-ctitle">内存</div>
+                        <div class="mon-tabs" id="mon-tabs" role="tablist" aria-label="看哪一项"><div class="empty">正在读取…</div></div>
+                        <div class="mon-pane" data-tab="mem" hidden>
                             <div class="mon-legend" id="mon-legend-mem"></div>
                             <div class="mon-chart" id="mon-chart-mem"></div>
-                            <div class="mon-ctitle">CPU（整台机器满是 100%）</div>
-                            <div class="mon-legend" id="mon-legend-cpu"></div>
-                            <div class="mon-chart mon-chart-sm" id="mon-chart-cpu"></div>
-                            <div class="mon-ctitle">声音积压（miair 手里还没送到音箱的，越多越晚）</div>
-                            <div class="mon-legend" id="mon-legend-lag"></div>
-                            <div class="mon-chart mon-chart-sm" id="mon-chart-lag"></div>
+                            <div class="mon-sub" id="mon-sub-mem"></div>
                         </div>
-                        <div class="mon-events" id="mon-events"></div>
+                        <div class="mon-pane" data-tab="cpu" hidden>
+                            <div class="mon-legend" id="mon-legend-cpu"></div>
+                            <div class="mon-chart" id="mon-chart-cpu"></div>
+                            <div class="mon-sub" id="mon-sub-cpu"></div>
+                        </div>
+                        <div class="mon-pane" data-tab="lag" hidden>
+                            <div class="mon-legend" id="mon-legend-lag"></div>
+                            <div class="mon-chart" id="mon-chart-lag"></div>
+                            <div class="mon-sub" id="mon-sub-lag"></div>
+                        </div>
+                        <div class="mon-pane" data-tab="ev" hidden>
+                            <div class="mon-chips" id="mon-chips"></div>
+                            <div class="mon-events" id="mon-events"></div>
+                        </div>
                     </div>
-                    <p class="group-note">每分钟记一次，保留 3 天，重启也不丢。浅色底是在播放的时段；内存图的虚线是 shairport 自动重启线（没在放时超过就重启）。积压是每分钟里最多的那一刻；音箱自己还会再缓冲 2～3 秒，这里看不到。</p>
+                    <p class="group-note">每分钟记一次，保留 3 天，重启也不丢。图上浅色底是在播放的时段；按住图能看那一分钟的数。</p>
+                    </div>
+                    </details>
+                </div>
                 </section>
             </div>
 
@@ -130,7 +143,11 @@
                 </section>
 
                 <section>
-                    <h2 class="group-title">音量</h2>
+                    <h2 class="group-title">更多设置</h2>
+                    <div class="fold-list">
+                    <details class="fold" data-fold="vol">
+                        <summary><span class="fold-title">音量</span><span class="fold-hint" id="hint-vol"></span><span class="fold-chev" aria-hidden="true"></span></summary>
+                        <div class="fold-body">
                     <div class="group">
                         <label class="row">
                             <div class="row-text">
@@ -151,10 +168,11 @@
                                 oninput="document.getElementById('volume-display').textContent = this.value + '%'">
                         </div>
                     </div>
-                </section>
-
-                <section>
-                    <h2 class="group-title">AirPlay</h2>
+                    </div>
+                    </details>
+                    <details class="fold" data-fold="airplay">
+                        <summary><span class="fold-title">AirPlay</span><span class="fold-hint" id="hint-airplay"></span><span class="fold-chev" aria-hidden="true"></span></summary>
+                        <div class="fold-body">
                     <div class="group">
                         <div class="row row-stack">
                             <div class="row-line">
@@ -179,10 +197,11 @@
                         </div>
                     </div>
                     <p class="group-note">看视频时声音比画面晚，就把提前量往负数调。最多 -0.5：B 站等视频 App 只比画面早约 0.7 秒把声音发过来，调得更多会完全没声音。听歌不受影响。</p>
-                </section>
-
-                <section>
-                    <h2 class="group-title">通知（Bark）</h2>
+                    </div>
+                    </details>
+                    <details class="fold" data-fold="bark">
+                        <summary><span class="fold-title">通知（Bark）</span><span class="fold-hint" id="hint-bark"></span><span class="fold-chev" aria-hidden="true"></span></summary>
+                        <div class="fold-body">
                     <div class="group">
                         <label class="row">
                             <div class="row-text">
@@ -208,11 +227,11 @@
                         </div>
                     </div>
                     <p class="group-note">只推这些：shairport 意外退出或被系统杀（正在放的会断）、手机搜不到且自动恢复不了、小米账号登录失败、10 分钟内小米云出错或卡顿 3 次以上。同一种 30 分钟内只推一次。</p>
-                </section>
-
-                <section>
-                    <details class="advanced">
-                        <summary class="group-title">端口</summary>
+                    </div>
+                    </details>
+                    <details class="fold" data-fold="ports">
+                        <summary><span class="fold-title">端口</span><span class="fold-hint" id="hint-ports"></span><span class="fold-chev" aria-hidden="true"></span></summary>
+                        <div class="fold-body">
                         <div class="group">
                             <div class="row">
                                 <div class="row-text"><div class="row-title">DLNA 端口</div></div>
@@ -224,7 +243,9 @@
                             </div>
                         </div>
                         <p class="group-note">一般不用改；改了要重启后生效。</p>
+                    </div>
                     </details>
+                </div>
                 </section>
 
                 <div class="save-row">

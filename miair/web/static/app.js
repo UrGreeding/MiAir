@@ -22,6 +22,30 @@
 
     document.addEventListener('DOMContentLoaded', init);
 
+    // ---- 能收起的块：记住开着还是收着，收着时标题右边写一句现在的状态 ----
+    function initFolds() {
+        for (const d of document.querySelectorAll('details.fold[data-fold]')) {
+            const k = 'miair-fold-' + d.dataset.fold;
+            try { const v = localStorage.getItem(k); if (v !== null) d.open = v === '1'; } catch (e) { /* 无痕模式 */ }
+            d.addEventListener('toggle', () => { try { localStorage.setItem(k, d.open ? '1' : '0'); } catch (e) { /* 同上 */ } });
+        }
+        for (const ev of ['input', 'change', 'click']) document.addEventListener(ev, updateFoldHints);
+        updateFoldHints();
+    }
+    function setHint(id, text) { const el = document.getElementById(id); if (el) el.textContent = text; }
+    function updateFoldHints() {
+        const v = id => { const el = document.getElementById(id); return el ? el.value : ''; };
+        const c = id => { const el = document.getElementById(id); return !!(el && el.checked); };
+        setHint('hint-vol', c('chk-follow-volume') ? '跟随音箱' : ('开始时 ' + v('input-default-volume') + '%'));
+        const mode = { auto: '自动', ap2: 'AirPlay 2', ap1: 'AirPlay 1' }[v('input-airplay-mode')] || '';
+        const off = Number(v('input-airplay2-offset')) || 0;
+        setHint('hint-airplay', mode + (off ? ' · 提前 ' + off + ' 秒' : ''));
+        setHint('hint-bark', c('chk-bark') ? '开' : '关');
+        setHint('hint-ports', 'DLNA ' + (v('input-dlna-port') || '—') + ' · 网页 ' + (v('input-web-port') || '—'));
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initFolds);
+    else initFolds();
+
     // 开了网页登录：登录过期（换了密码 / Cookie 没了）时接口回 401，回登录页
     const _fetch = window.fetch.bind(window);
     window.fetch = async function (...args) {
@@ -138,6 +162,7 @@
             ? '已装好 AirPlay 2'
             : '这个版本没有 AirPlay 2，只能用 AirPlay 1';
         toggleDefaultVolume();
+        updateFoldHints();
 
         // 保存初始值快照，用于变更检测（和 experimentalValues 用同一套取值，空的数字是 null 不是 NaN，
         // 以前 NaN !== NaN，端口框是空的时候“有改动”永远为真）

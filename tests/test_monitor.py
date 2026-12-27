@@ -316,3 +316,35 @@ def test_backlog_peak_sec_only_when_streaming():
     srv._audio_queue.put_pcm(b"\x01" * (44100 * 4))
     srv._active = True
     assert srv.backlog_peak_sec() == 2.0
+
+
+# ---- 网页：几块能收起，收起时标题旁有一句状态；监控收着时不画图 ----
+def test_web_sections_foldable():
+    import re
+    base = os.path.join(os.path.dirname(__file__), '..', 'miair', 'web', 'static')
+    html = open(os.path.join(base, 'index.html'), encoding='utf-8').read()
+    for key in ('mon', 'vol', 'airplay', 'bark', 'ports'):
+        m = re.search(r'<details class="fold" data-fold="%s"[^>]*>\s*<summary>(<span class="fold-dot"[^>]*></span>)?'
+                      r'<span class="fold-title">[^<]+</span><span class="fold-hint" id="hint-%s">' % (key, key), html)
+        assert m, f'{key} 那块不能收起，或标题旁没有状态'
+    assert html.count('<details') == html.count('</details>'), 'details 没配对'
+    app = open(os.path.join(base, 'app.js'), encoding='utf-8').read()
+    assert "'miair-fold-' + d.dataset.fold" in app and 'localStorage.setItem' in app, '没记住开着还是收着'
+    assert 'updateFoldHints();' in app.split('function loadFormData', 1)[1].split('\n    }\n', 1)[0], '读完设置没更新状态'
+    mon = open(os.path.join(base, 'monitor.js'), encoding='utf-8').read()
+    assert 'if (isOpen()) render();' in mon, '监控收着时还在画图'
+    assert "$('mon-fold').addEventListener('toggle'" in mon, '展开监控时没补画'
+
+
+# ---- 监控展开后不再一大坨：四个数字当标签，一次只显示一张图或事件 ----
+def test_web_monitor_tabs():
+    base = os.path.join(os.path.dirname(__file__), '..', 'miair', 'web', 'static')
+    html = open(os.path.join(base, 'index.html'), encoding='utf-8').read()
+    assert 'id="mon-tabs"' in html, '没有标签'
+    for t in ('mem', 'cpu', 'lag', 'ev'):
+        assert '<div class="mon-pane" data-tab="%s" hidden>' % t in html, f'{t} 没有自己的一页'
+    mon = open(os.path.join(base, 'monitor.js'), encoding='utf-8').read()
+    assert "p.hidden = p.dataset.tab !== tab" in mon, '没有只显示选中的那页'
+    assert "localStorage.setItem('miair-mon-tab', tab)" in mon, '没记住看的哪个标签'
+    body = mon.split('    function render() {', 1)[1].split('\n    }\n', 1)[0]
+    assert 'for (const c of CHARTS)' not in body, '还在一次画全部图'

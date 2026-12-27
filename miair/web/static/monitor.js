@@ -40,6 +40,13 @@
         },
     ];
 
+    // 上面四个数字也是标签：点哪个下面就看哪个
+    const TABS = ['mem', 'cpu', 'lag', 'ev'];
+    // 算「出事」的种类（自动重启内存是正常保养，单独写）
+    const PROBLEM_KINDS = ['crash', 'oom', 'stutter', 'cloud_fail', 'mdns', 'nqptp', 'error'];
+    const CHIP_NAMES = { crash: '意外退出', oom: '被系统杀', stutter: '卡顿', cloud_fail: '小米云出错', mdns: '搜不到', nqptp: '对时重启', error: '其他出错', mem_restart: '内存大自动重启' };
+    let tab = 'mem';
+    try { if (TABS.includes(localStorage.getItem('miair-mon-tab'))) tab = localStorage.getItem('miair-mon-tab'); } catch (e) { /* 无痕模式 */ }
     let hours = 24;
     let data = null;
     let showAll = false;
@@ -65,45 +72,85 @@
             const r = await fetch('./api/monitor?hours=' + hours);
             if (!r.ok) throw new Error('HTTP ' + r.status);
             data = await r.json();
-            render();
+            renderHint();
+            if (isOpen()) render();   // 收着时不画：看不见，宽度也是 0
         } catch (e) {
-            $('mon-tiles').innerHTML = '<div class="empty">监控数据读不到（' + esc(e.message) + '）</div>';
+            $('mon-tabs').innerHTML = '<div class="empty">监控数据读不到（' + esc(e.message) + '）</div>';
         }
+    }
+
+    const isOpen = () => { const f = $('mon-fold'); return !f || f.open; };
+
+    // 收起时标题右边：shairport 内存 + 这段时间出过的事
+    function renderHint() {
+        const el = $('hint-mon');
+        if (!el || !data) return;
+        const n = data.counts || {}, c = data.current || {};
+        const killed = (n.crash || 0) + (n.oom || 0);
+        const bits = [];
+        if (killed) bits.push('被杀 ' + killed);
+        if (n.stutter) bits.push('卡顿 ' + n.stutter);
+        if (n.cloud_fail) bits.push('云出错 ' + n.cloud_fail);
+        if (n.mdns) bits.push('搜不到 ' + n.mdns);
+        const span = data.hours >= 72 ? '3 天' : data.hours + ' 小时';
+        el.textContent = 'shairport ' + mb(c.shairport_mb) + ' · ' + (bits.length ? bits.slice(0, 2).join(' · ') + (bits.length > 2 ? ' 等' : '') : '没出事');
+        el.title = '近 ' + span + '：' + (bits.length ? bits.join('，') : '没出事');
+        el.classList.toggle('bad', killed > 0);
+        const dot = $('dot-mon');
+        if (dot) { dot.classList.toggle('bad', bits.length > 0); dot.classList.toggle('ok', !bits.length); }
     }
 
     function render() {
         renderTiles();
-        for (const c of CHARTS) { renderLegend(c); renderChart(c); }
-        renderEvents();
+        for (const p of document.querySelectorAll('#mon-section .mon-pane')) p.hidden = p.dataset.tab !== tab;
+        hideHover();
+        const c = CHARTS.find((x) => x.id === tab);
+        if (c) { renderLegend(c); renderChart(c); renderSub(c.id); }
+        else { renderChips(); renderEvents(); }
     }
 
     // ---- 上面的数字 ----
+    function problems(n) { return PROBLEM_KINDS.reduce((a, k) => a + (n[k] || 0), 0); }
     function renderTiles() {
         const d = data, c = d.current || {}, n = d.counts || {};
         const over = c.shairport_mb != null && c.shairport_mb >= d.threshold_mb;
-        const killed = (n.crash || 0) + (n.oom || 0);
-        const span = d.hours >= 72 ? '3 天' : d.hours + ' 小时';
-        const grow = d.grow_mb_per_hour == null ? '—' : ('+' + d.grow_mb_per_hour + '<small>M/小时</small>');
-        const growSub = d.grow_mb_per_hour == null ? ('放满 10 分钟才算（这段放了 ' + d.play_minutes + ' 分钟）')
-            : ('按这段放的 ' + d.play_minutes + ' 分钟算');
+        const killed = (n.crash || 0) + (n.oom || 0), bad = problems(n);
         const cpu = d.cpu, host = d.host_cpu, lag = d.backlog;
-        const other = (n.mdns || 0) + (n.nqptp || 0);
-        $('mon-tiles').innerHTML =
-            tile('shairport 内存', '<div class="v' + (over ? ' bad' : '') + '">' + mb(c.shairport_mb) + '</div>',
-                '超过 ' + d.threshold_mb + 'M、没在放时自动重启') +
-            tile('整个容器内存', '<div class="v">' + mb(c.container_mb) + (d.limit_mb ? '<small> / ' + mb(d.limit_mb) + '</small>' : '') + '</div>',
-                '主程序 ' + mb(c.miair_mb)) +
-            tile('播放时 shairport 涨速', '<div class="v">' + grow + '</div>', growSub) +
-            tile('近 ' + span + ' 重启 / 被杀', '<div class="v' + (killed ? ' bad' : '') + '">' + (n.mem_restart || 0) +
-                ' <small>/</small> ' + killed + '</div>', '卡顿 / 断声 ' + (n.stutter || 0) + ' 次') +
-            tile('CPU（miair 容器）', '<div class="v">' + pct(cpu && cpu.avg) + '<small> 平均</small></div>',
-                '最高 ' + pct(cpu && cpu.max) + ' · 整台机器平均 ' + pct(host && host.avg)) +
-            tile('播放时声音积压', '<div class="v">' + sec(lag && lag.avg) + '<small> 平均</small></div>',
-                lag ? ('最多 ' + sec(lag.max)) : '这段没在播放') +
-            tile('小米云出错', '<div class="v' + (n.cloud_fail ? ' bad' : '') + '">' + (n.cloud_fail || 0) + '<small> 次</small></div>',
-                '推送、调音量、停止等没成功') +
-            tile('手机搜不到 / 对时重启', '<div class="v' + (other ? ' bad' : '') + '">' + (n.mdns || 0) + ' <small>/</small> ' + (n.nqptp || 0) + '</div>',
-                '自动重新广播 / 拉起 nqptp');
+        const span = d.hours >= 72 ? '3 天' : d.hours + ' 小时';
+        const t = (id, k, v, sub, cls) => '<button type="button" role="tab" class="mon-tab' + (tab === id ? ' on' : '') + '" data-tab="' + id + '" aria-selected="' + (tab === id) + '">' +
+            '<span class="k">' + esc(k) + '</span><span class="v' + (cls ? ' ' + cls : '') + '">' + v + '</span><span class="s">' + esc(sub) + '</span></button>';
+        $('mon-tabs').innerHTML =
+            t('mem', 'shairport', mb(c.shairport_mb), '容器 ' + mb(c.container_mb), over ? 'bad' : '') +
+            t('cpu', 'CPU', pct(cpu && cpu.avg), '整台 ' + pct(host && host.avg)) +
+            t('lag', '积压', sec(lag && lag.avg), lag ? '最多 ' + sec(lag.max) : '没在放') +
+            t('ev', '出事', String(bad), bad ? '近 ' + span : '近 ' + span + '没有', killed ? 'bad' : (bad ? 'warn' : ''));
+    }
+    // 每张图下面一句说明
+    function renderSub(id) {
+        const d = data, c = d.current || {}, el = $('mon-sub-' + id);
+        if (!el) return;
+        if (id === 'mem') {
+            const grow = d.grow_mb_per_hour == null ? '播放时涨速要放满 10 分钟才算（这段放了 ' + d.play_minutes + ' 分钟）'
+                : '播放时 shairport 每小时涨 ' + d.grow_mb_per_hour + 'M（按放的 ' + d.play_minutes + ' 分钟算）';
+            el.textContent = '容器 ' + mb(c.container_mb) + (d.limit_mb ? ' / ' + mb(d.limit_mb) : '') + '，主程序 ' + mb(c.miair_mb) +
+                '。' + grow + '；没在放时超过 ' + d.threshold_mb + 'M 会自动重启。';
+        } else if (id === 'cpu') {
+            const cpu = d.cpu, host = d.host_cpu;
+            el.textContent = 'miair 平均 ' + pct(cpu && cpu.avg) + '、最高 ' + pct(cpu && cpu.max) + '；整台机器平均 ' + pct(host && host.avg) +
+                '（' + (d.ncpu || '?') + ' 核，全满算 100%）。卡顿时看看那会儿整台机器是不是很忙。';
+        } else if (id === 'lag') {
+            const lag = d.backlog;
+            el.textContent = (lag ? '播放时平均 ' + sec(lag.avg) + '、最多 ' + sec(lag.max) + '。' : '这段时间没在播放。') +
+                'miair 手里还没送到音箱的声音，越多声音越晚；音箱自己还会再缓冲 2～3 秒，这里看不到。';
+        }
+    }
+    // 「出事」标签：各种各几次
+    function renderChips() {
+        const n = data.counts || {};
+        const kinds = PROBLEM_KINDS.concat(['mem_restart']).filter((k) => n[k]);
+        $('mon-chips').innerHTML = kinds.length ? kinds.map((k) =>
+            '<span class="mon-chip" style="--mon-c:' + (KIND_COLOR[k] || 'var(--text-muted)') + '">' + esc(CHIP_NAMES[k] || k) + ' <b>' + n[k] + '</b></span>').join('')
+            : '<span class="mon-chip ok">这段时间没出事</span>';
     }
     function tile(k, v, s) {
         return '<div class="mon-tile"><div class="k">' + esc(k) + '</div>' + v + '<div class="s">' + esc(s) + '</div></div>';
@@ -275,6 +322,13 @@
     // ---- 启动 ----
     function initMonitor() {
         if (!$('mon-section')) return;
+        $('mon-tabs').addEventListener('click', (ev) => {
+            const b = ev.target.closest('button[data-tab]');
+            if (!b || b.dataset.tab === tab) return;
+            tab = b.dataset.tab;
+            try { localStorage.setItem('miair-mon-tab', tab); } catch (e) { /* 同上 */ }
+            if (data) render();
+        });
         $('mon-range').addEventListener('click', (ev) => {
             const b = ev.target.closest('button[data-h]');
             if (!b) return;
@@ -293,10 +347,11 @@
             box.addEventListener('touchend', () => setTimeout(hideHover, 1500));
         }
         document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+        if ($('mon-fold')) $('mon-fold').addEventListener('toggle', () => { if (isOpen() && data) render(); });
         let rt = null;
         window.addEventListener('resize', () => {
             clearTimeout(rt);
-            rt = setTimeout(() => { if (data) for (const c of CHARTS) renderChart(c); }, 150);
+            rt = setTimeout(() => { const c = CHARTS.find((x) => x.id === tab); if (data && isOpen() && c) renderChart(c); }, 150);
         });
         load();
         clearInterval(timer);
