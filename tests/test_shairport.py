@@ -652,3 +652,34 @@ def test_mem_counts_swap():
     srv, calls = _mem_srv(36 * 1024, swap_kb=50 * 1024)
     srv._mem_check(time.time())
     assert calls == ["respawn"], f"连交换区共 86M 应该重启: {calls}"
+
+
+# ---- 在放什么：流类型 + 歌名歌手；结束时记收到哪些元数据（认 App 用） ----
+def test_source_label_and_codes_summary():
+    import logging
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    srv.on_play_start = lambda url: None
+    srv.on_play_stop = lambda: None
+    seen = []
+    h = logging.Handler(); h.emit = lambda r: seen.append(r.getMessage())
+    sp.log.addHandler(h)
+    try:
+        assert srv.source_label() == ""
+        srv.handle_metadata("ssnc", "styp", b"Buffered")
+        srv.handle_metadata("ssnc", "pbeg", b"")
+        srv.handle_metadata("core", "minm", "晴天".encode())
+        srv.handle_metadata("core", "asar", "周杰伦".encode())
+        assert srv.source_label() == "听歌 · 晴天 - 周杰伦", srv.source_label()
+        assert any("在放 听歌 · 晴天" in m for m in seen), seen
+        srv.handle_metadata("core", "minm", "晴天".encode())       # 同一首不重复记
+        assert sum("在放" in m for m in seen) == 1
+        srv.handle_metadata("ssnc", "pend", b"")
+        srv._end_session("测试")
+        summ = [m for m in seen if "这次收到的元数据" in m]
+        assert summ and "core/minm×2" in summ[0] and "ssnc/styp×1" in summ[0] and "Buffered" in summ[0], summ
+        # 换成看视频：上一首的歌名不能留着
+        srv.handle_metadata("ssnc", "styp", b"Realtime")
+        srv.handle_metadata("ssnc", "pbeg", b"")
+        assert srv.source_label() == "看视频", srv.source_label()
+    finally:
+        sp.log.removeHandler(h)

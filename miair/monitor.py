@@ -33,6 +33,7 @@ EVENT_RULES: list[tuple[str, re.Pattern]] = [
     ("silence", re.compile(r"shairport 在出静音")),
     ("catchup", re.compile(r"加快 1% 慢慢追")),
     ("play_start", re.compile(r"AirPlay 2: 开始播放")),
+    ("now", re.compile(r"AirPlay 2: 在放 ")),
     ("play_stop", re.compile(r"AirPlay 2: 停止播放")),
     ("mdns", re.compile(r"局域网里搜不到|还是搜不到|广播恢复不了")),
     ("nqptp", re.compile(r"nqptp 不在了|nqptp 拉不起来")),
@@ -49,6 +50,7 @@ EVENT_LABELS = {
     "catchup": "积压多了，加快追延迟",
     "play_start": "开始播放",
     "play_stop": "停止播放",
+    "now": "在放",
     "mdns": "手机搜不到，重新广播",
     "nqptp": "对时程序 nqptp 重新拉起",
     "cloud_fail": "小米云出错",
@@ -168,11 +170,12 @@ class Monitor:
                  backlog: Callable[[], float | None] | None = None,
                  notify: Callable[[str, str, float], None] | None = None,
                  proc_root: str = "/proc", cg_root: str = "/sys/fs/cgroup",
-                 ncpu: int | None = None):
+                 ncpu: int | None = None, source: Callable[[], str] | None = None):
         self.path = os.path.join(conf_dir, FILE_NAME)
         self.playing = playing or (lambda: False)
         self.backlog = backlog or (lambda: None)
         self.notify = notify          # 重要的事推到手机（Bark），见 miair/notify.py
+        self.source = source          # 正在放的是什么（「听歌 · 歌名」「看视频」），记在事件上
         self.proc_root = proc_root
         self.cg_root = cg_root
         self.ncpu = ncpu or os.cpu_count() or 1
@@ -198,7 +201,7 @@ class Monitor:
             with open(self.path, encoding="utf-8") as f:
                 d = json.load(f)
             self.samples = [s for s in d.get("samples", []) if isinstance(s, list) and len(s) == N_FIELDS]
-            self.events = [e for e in d.get("events", []) if isinstance(e, list) and len(e) == 3]
+            self.events = [e for e in d.get("events", []) if isinstance(e, list) and len(e) in (3, 4)]
         except (OSError, ValueError):
             pass
         self._trim(time.time())
@@ -225,7 +228,13 @@ class Monitor:
 
     def add_event(self, kind: str, text: str, t: float | None = None):
         t = t or time.time()
-        self.events.append([round(t, 1), kind, text[:200]])
+        src = ""
+        if self.source:
+            try:
+                src = self.source() or ""
+            except Exception:
+                src = ""
+        self.events.append([round(t, 1), kind, text[:200]] + ([src[:80]] if src else []))
         if len(self.events) > MAX_EVENTS:
             self.events = self.events[-MAX_EVENTS:]
         if self.notify:

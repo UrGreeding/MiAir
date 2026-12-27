@@ -453,12 +453,14 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             # 获取 AirPlay 状态
             airplay_active = False
             airplay_client = ""
+            airplay_source = ""
             if app_instance.airplay_manager:
                 sap = app_instance.airplay_manager.speaker_airplays.get(did)
                 if sap and sap.airplay_server:
                     if sap.airplay_server.is_playing:
                         airplay_active = True
                         airplay_client = sap.airplay_server.client_name
+                        airplay_source = getattr(sap.airplay_server, "source_label", lambda: "")()
 
             speakers_info.append({
                 "did": did,
@@ -471,6 +473,7 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
                 "current_uri": current_uri,
                 "airplay_active": airplay_active,
                 "airplay_client": airplay_client,
+                "airplay_source": airplay_source,
             })
         return web.json_response(speakers_info)
 

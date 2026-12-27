@@ -7,12 +7,12 @@
         crash: 'var(--mon-bad)', oom: 'var(--mon-bad)', error: 'var(--mon-bad)', cloud_fail: 'var(--mon-bad)',
         mem_restart: 'var(--mon-info)', start: 'var(--mon-info)', nqptp: 'var(--mon-info)', mdns: 'var(--mon-warn)',
         stutter: 'var(--mon-warn)', silence: 'var(--text-muted)', catchup: 'var(--text-muted)',
-        play_start: 'var(--text-muted)', play_stop: 'var(--text-muted)',
+        play_start: 'var(--text-muted)', play_stop: 'var(--text-muted)', now: 'var(--text-muted)',
     };
     // 内存图底部打点的种类（其余只在列表里）
     const MARK_KINDS = ['crash', 'oom', 'error', 'cloud_fail', 'mem_restart', 'start', 'nqptp', 'mdns', 'stutter'];
     // 列表默认不显示的（太多太碎）；「手机没送声音」.10 上实测每首歌换歌时都有一次（3 秒），不是毛病
-    const QUIET_KINDS = ['play_start', 'play_stop', 'catchup', 'silence'];
+    const QUIET_KINDS = ['play_start', 'play_stop', 'catchup', 'silence', 'now'];
     const LIST_STEP = 20;
 
     // 三张图：各自的线、纵轴
@@ -42,7 +42,7 @@
 
     // 上面四个数字也是标签：点哪个下面就看哪个
     const TABS = ['mem', 'cpu', 'lag', 'ev'];
-    // 算「出事」的种类（自动重启内存是正常保养，单独写）
+    // 算「事件」里问题的种类（自动重启内存是正常保养，单独写）
     const PROBLEM_KINDS = ['crash', 'oom', 'stutter', 'cloud_fail', 'mdns', 'nqptp', 'error'];
     const CHIP_NAMES = { crash: '意外退出', oom: '被系统杀', stutter: '卡顿', cloud_fail: '小米云出错', mdns: '搜不到', nqptp: '对时重启', error: '其他出错', mem_restart: '内存大自动重启' };
     let tab = 'mem';
@@ -50,6 +50,8 @@
     let hours = 24;
     let data = null;
     let showAll = false;
+    let onlyKind = null;           // 点了上面某个小标签：列表只看这一种
+    const openEv = new Set();      // 点开看全文的那几条（按时间+种类认）
     let listN = LIST_STEP;
     let timer = null;
     const geos = {};
@@ -93,8 +95,8 @@
         if (n.cloud_fail) bits.push('云出错 ' + n.cloud_fail);
         if (n.mdns) bits.push('搜不到 ' + n.mdns);
         const span = data.hours >= 72 ? '3 天' : data.hours + ' 小时';
-        el.textContent = 'shairport ' + mb(c.shairport_mb) + ' · ' + (bits.length ? bits.slice(0, 2).join(' · ') + (bits.length > 2 ? ' 等' : '') : '没出事');
-        el.title = '近 ' + span + '：' + (bits.length ? bits.join('，') : '没出事');
+        el.textContent = 'shairport ' + mb(c.shairport_mb) + ' · ' + (bits.length ? bits.slice(0, 2).join(' · ') + (bits.length > 2 ? ' 等' : '') : '一切正常');
+        el.title = '近 ' + span + '：' + (bits.length ? bits.join('，') : '一切正常');
         el.classList.toggle('bad', killed > 0);
         const dot = $('dot-mon');
         if (dot) { dot.classList.toggle('bad', bits.length > 0); dot.classList.toggle('ok', !bits.length); }
@@ -123,7 +125,7 @@
             t('mem', 'shairport', mb(c.shairport_mb), '容器 ' + mb(c.container_mb), over ? 'bad' : '') +
             t('cpu', 'CPU', pct(cpu && cpu.avg), '整台 ' + pct(host && host.avg)) +
             t('lag', '积压', sec(lag && lag.avg), lag ? '最多 ' + sec(lag.max) : '没在放') +
-            t('ev', '出事', String(bad), bad ? '近 ' + span : '近 ' + span + '没有', killed ? 'bad' : (bad ? 'warn' : ''));
+            t('ev', '事件', String(bad), bad ? '近 ' + span : '近 ' + span + '没有', killed ? 'bad' : (bad ? 'warn' : ''));
     }
     // 每张图下面一句说明
     function renderSub(id) {
@@ -144,13 +146,13 @@
                 'miair 手里还没送到音箱的声音，越多声音越晚；音箱自己还会再缓冲 2～3 秒，这里看不到。';
         }
     }
-    // 「出事」标签：各种各几次
+    // 「事件」标签：各种各几次
     function renderChips() {
         const n = data.counts || {};
         const kinds = PROBLEM_KINDS.concat(['mem_restart']).filter((k) => n[k]);
         $('mon-chips').innerHTML = kinds.length ? kinds.map((k) =>
-            '<span class="mon-chip" style="--mon-c:' + (KIND_COLOR[k] || 'var(--text-muted)') + '">' + esc(CHIP_NAMES[k] || k) + ' <b>' + n[k] + '</b></span>').join('')
-            : '<span class="mon-chip ok">这段时间没出事</span>';
+            '<button type="button" class="mon-chip' + (onlyKind === k ? ' on' : '') + '" data-kind="' + k + '" style="--mon-c:' + (KIND_COLOR[k] || 'var(--text-muted)') + '">' + esc(CHIP_NAMES[k] || k) + ' <b>' + n[k] + '</b></button>').join('')
+            : '<span class="mon-chip ok">这段时间一切正常</span>';
     }
     function tile(k, v, s) {
         return '<div class="mon-tile"><div class="k">' + esc(k) + '</div>' + v + '<div class="s">' + esc(s) + '</div></div>';
@@ -302,15 +304,26 @@
     // ---- 事件列表 ----
     function renderEvents() {
         const all = data.events.slice().reverse();
-        const list = showAll ? all : all.filter((e) => !QUIET_KINDS.includes(e[1]));
-        const rows = list.slice(0, listN).map((e) =>
-            '<div class="ev"><span class="tm">' + fmtTime(e[0], true) + '</span>' +
-            '<span class="lb" style="--mon-c:' + (KIND_COLOR[e[1]] || 'var(--text-muted)') + '">' + esc(data.labels[e[1]] || e[1]) + '</span>' +
-            '<span class="dt" title="' + esc(e[2]) + '">' + esc(detail(e)) + '</span></div>').join('');
+        const list = onlyKind ? all.filter((e) => e[1] === onlyKind)
+            : (showAll ? all : all.filter((e) => !QUIET_KINDS.includes(e[1])));
+        const rows = list.slice(0, listN).map((e) => {
+            const id = e[0] + '|' + e[1], open = openEv.has(id);
+            return '<div class="ev' + (open ? ' open' : '') + '" data-id="' + esc(id) + '" role="button" tabindex="0" aria-expanded="' + open + '">' +
+                '<div class="ev-line"><span class="tm">' + fmtTime(e[0], true) + '</span>' +
+                '<span class="lb" style="--mon-c:' + (KIND_COLOR[e[1]] || 'var(--text-muted)') + '">' + esc(data.labels[e[1]] || e[1]) + '</span>' +
+                (e[3] ? '<span class="src">' + esc(e[3].split(' · ')[0]) + '</span>' : '') +
+                '<span class="dt">' + esc(detail(e)) + '</span></div>' +
+                (open ? '<div class="ev-full">' + esc(e[2]) + (e[3] ? '<div class="ev-src">当时在放：' + esc(e[3]) + '</div>' : '') +
+                    '<div class="ev-src">' + fmtTime(e[0], true) + ':' + pad(new Date(e[0] * 1000).getSeconds()) + '</div></div>' : '') +
+                '</div>';
+        }).join('');
         const more = list.length > listN ? '<button type="button" id="mon-more">再显示 ' + Math.min(LIST_STEP, list.length - listN) + ' 条</button>' : '<span></span>';
-        $('mon-events').innerHTML = (rows || '<div class="empty">这段时间没有重启、卡顿或出错</div>') +
-            '<div class="more"><label><input type="checkbox" id="mon-all"' + (showAll ? ' checked' : '') + '>也显示开始 / 停止播放、换歌空当、追延迟</label>' + more + '</div>';
-        $('mon-all').onchange = (ev) => { showAll = ev.target.checked; listN = LIST_STEP; renderEvents(); };
+        const empty = onlyKind ? '这段时间没有这一种' : '这段时间没有重启、卡顿或出错';
+        $('mon-events').innerHTML = (rows || '<div class="empty">' + empty + '</div>') +
+            '<div class="more">' + (onlyKind ? '<button type="button" id="mon-allkinds">看全部种类</button>'
+                : '<label><input type="checkbox" id="mon-all"' + (showAll ? ' checked' : '') + '>也显示开始 / 停止、在放什么、换歌空当、追延迟</label>') + more + '</div>';
+        if ($('mon-all')) $('mon-all').onchange = (ev) => { showAll = ev.target.checked; listN = LIST_STEP; renderEvents(); };
+        if ($('mon-allkinds')) $('mon-allkinds').onclick = () => { onlyKind = null; listN = LIST_STEP; renderChips(); renderEvents(); };
         const m = $('mon-more');
         if (m) m.onclick = () => { listN += LIST_STEP; renderEvents(); };
     }
@@ -329,6 +342,22 @@
             try { localStorage.setItem('miair-mon-tab', tab); } catch (e) { /* 同上 */ }
             if (data) render();
         });
+        $('mon-chips').addEventListener('click', (ev) => {
+            const b = ev.target.closest('button[data-kind]');
+            if (!b) return;
+            onlyKind = onlyKind === b.dataset.kind ? null : b.dataset.kind;
+            listN = LIST_STEP;
+            renderChips(); renderEvents();
+        });
+        const toggleEv = (ev) => {
+            const r = ev.target.closest('.ev[data-id]');
+            if (!r || ev.target.closest('button, input, label')) return;
+            const id = r.dataset.id;
+            if (openEv.has(id)) openEv.delete(id); else openEv.add(id);
+            renderEvents();
+        };
+        $('mon-events').addEventListener('click', toggleEv);
+        $('mon-events').addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggleEv(ev); } });
         $('mon-range').addEventListener('click', (ev) => {
             const b = ev.target.closest('button[data-h]');
             if (!b) return;

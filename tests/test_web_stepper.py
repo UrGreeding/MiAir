@@ -50,11 +50,11 @@ s.inp.value = '14'; click(s.plus); click(s.plus); out.atMax = s.inp.value; out.p
 s.inp.value = '2'; click(s.minus); click(s.minus); out.atMin = s.inp.value; out.minusDisabled = s.minus.disabled;
 """,
     "offset": r"""
-const s = mkStepper({ value: '0', step: '0.1', min: '-0.5', max: '0' }); steppers.push(s);
-click(s.minus); out.one = s.inp.value;
-for (let i = 0; i < 3; i++) click(s.minus); out.four = s.inp.value;
-for (let i = 0; i < 4; i++) click(s.minus); out.floor = s.inp.value;
-for (let i = 0; i < 5; i++) click(s.plus); out.back = s.inp.value;
+const s = mkStepper({ value: '0', step: '0.1', min: '0', max: '0.5' }); steppers.push(s);
+click(s.plus); out.one = s.inp.value;
+for (let i = 0; i < 3; i++) click(s.plus); out.four = s.inp.value;
+for (let i = 0; i < 4; i++) click(s.plus); out.floor = s.inp.value;
+for (let i = 0; i < 5; i++) click(s.minus); out.back = s.inp.value;
 """,
 }
 
@@ -85,9 +85,9 @@ def test_offset_steps_by_tenth_without_float_noise():
     r = _run("offset")
     if r is None:
         return print("（没有 node，跳过）")
-    assert r["one"] == "-0.1" and r["four"] == "-0.4", f"0.1 一格加减不对: {r}"
-    assert r["floor"] == "-0.5", f"低于 -0.5 了: {r}"
-    assert r["back"] == "0", f"加回去应显示 0（不是 -0.0 或 1e-17 之类）: {r}"
+    assert r["one"] == "0.1" and r["four"] == "0.4", f"0.1 一格加减不对: {r}"
+    assert r["floor"] == "0.5", f"超过 0.5 了: {r}"
+    assert r["back"] == "0", f"减回去应显示 0（不是 0.0 或 1e-17 之类）: {r}"
 
 
 def test_both_second_fields_have_steppers():

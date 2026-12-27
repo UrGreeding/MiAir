@@ -352,6 +352,11 @@ class ShairportAirPlayServer:
         self._sec_start, self._sec_peak, self._sec_bytes = time.time(), 0, 0
         self._silent_since: float | None = None
         self.client_name = ""         # 发送端设备名（元数据 snam），网页状态里显示
+        # 在放什么：iPhone 不告诉是哪个 App，只能看流类型（听歌是缓冲、看视频是实时）和歌名歌手
+        self.stream_type = ""         # 元数据 styp：Buffered / Realtime
+        self.now_title = ""           # core/minm
+        self.now_artist = ""          # core/asar
+        self._codes_seen: dict[str, int] = {}   # 这次播放收到的元数据代号，结束时记一行（认 App 用）
         # 开始/结束会话、切歌判断都在这把锁里做完（含通知音箱）：
         # 以前看守线程清掉「等结束」和真正结束之间没锁，pbeg 落进空当里新歌会被停掉
         self._lock = threading.RLock()
@@ -746,10 +751,33 @@ class ShairportAirPlayServer:
             except OSError:
                 time.sleep(1.0)
 
+    def source_label(self) -> str:
+        """「听歌 · 晴天 - 周杰伦」「看视频」这样一句；什么都不知道时空串"""
+        kind = {"Buffered": "听歌", "Realtime": "看视频"}.get(getattr(self, "stream_type", ""), "")
+        title, artist = getattr(self, "now_title", ""), getattr(self, "now_artist", "")
+        song = title + (" - " + artist if title and artist else "")
+        return " · ".join(x for x in (kind, song) if x)
+
     def handle_metadata(self, typ: str, code: str, payload: bytes):
+        seen = self.__dict__.setdefault("_codes_seen", {})
+        seen[typ + "/" + code] = seen.get(typ + "/" + code, 0) + 1
+        if typ == "core":
+            if code in ("minm", "asar"):
+                v = payload.decode("utf-8", "replace").strip()
+                old = getattr(self, "now_title" if code == "minm" else "now_artist", "")
+                if code == "minm":
+                    self.now_title = v
+                else:
+                    self.now_artist = v
+                if v and v != old and code == "minm":
+                    log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
+            return
         if typ != "ssnc":
             return
         self._meta_seen = True
+        if code == "styp":
+            self.stream_type = payload.decode("utf-8", "replace").strip()
+            return
         if code in ("pfls", "prsm", "pend", "pbeg", "paus", "pres", "abeg", "aend", "conn", "disc"):
             log.info(f"AirPlay 2 元数据: {code}")
         if code == "snam":
@@ -789,6 +817,7 @@ class ShairportAirPlayServer:
             self._idle_stopped = False
             self._pending_end = None
             self._last_pcm = time.time()
+            self.now_title = self.now_artist = ""   # 上一个 App 的歌名别留着
             log.info(f"AirPlay 2: 开始播放 ({why}) → {self.device_name}")
             self._stream_server.start_streaming()
             if self.on_play_start:      # 只是把任务交给事件循环，不会卡住
@@ -807,6 +836,11 @@ class ShairportAirPlayServer:
             self._idle_stopped = idle
             self._pending_end = None
             log.info(f"AirPlay 2: 停止播放 ({why}) → {self.device_name}")
+            codes = getattr(self, "_codes_seen", None)
+            if codes:
+                seen = " ".join(f"{k}×{n}" for k, n in sorted(codes.items()))
+                log.info(f"AirPlay 2: 这次收到的元数据（流类型 {getattr(self, 'stream_type', '') or '没说'}）: {seen[:400]}")
+                self._codes_seen = {}
             self._end_seq += 1
             t = threading.Timer(STREAM_CLOSE_MAX, self._close_stream_later, args=(self._end_seq,))
             t.daemon = True

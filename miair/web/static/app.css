@@ -641,11 +641,13 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 .mon-sub { font-size: 12px; color: var(--text-secondary); line-height: 1.5; padding: 6px 4px 0; }
 .mon-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 12px 10px; }
 .mon-chip {
-    font-size: 12.5px; padding: 3px 10px; border-radius: 999px; color: var(--text);
+    font: inherit; font-size: 12.5px; padding: 3px 10px; border-radius: 999px; color: var(--text); border: 0; cursor: pointer;
+    -webkit-tap-highlight-color: transparent; transition: box-shadow .15s;
     background: color-mix(in srgb, var(--mon-c, var(--text-muted)) 14%, transparent);
 }
 .mon-chip b { font-weight: 600; color: var(--mon-c, var(--text)); }
-.mon-chip.ok { --mon-c: var(--green); color: var(--green); }
+.mon-chip.ok { --mon-c: var(--green); color: var(--green); cursor: default; }
+.mon-chip.on { box-shadow: inset 0 0 0 1.5px var(--mon-c, var(--text-muted)); }
 .mon-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-secondary); padding: 0 4px 4px; }
 .mon-legend i { display: inline-block; width: 12px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 5px; }
 .mon-legend i.dash { height: 0; border-top: 1.5px dashed var(--text-muted); }
@@ -660,7 +662,15 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
     color: var(--text); white-space: nowrap; z-index: 2; }
 .mon-tip .t { color: var(--text-secondary); margin-bottom: 2px; }
 .mon-tip i { display: inline-block; width: 10px; height: 2px; vertical-align: middle; margin-right: 5px; }
-.mon-events .ev { display: flex; gap: 10px; align-items: baseline; padding: 8px 16px; font-size: 13px; position: relative; }
+.mon-events .ev { padding: 8px 16px; font-size: 13px; position: relative; cursor: pointer; transition: background-color .15s; -webkit-tap-highlight-color: transparent; }
+.mon-events .ev:hover { background: var(--surface-hover); }
+.mon-events .ev:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.mon-events .ev-line { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
+.mon-events .ev .src { flex-shrink: 0; font-size: 11px; padding: 1px 6px; border-radius: 5px; background: var(--surface-2); color: var(--text-secondary); }
+.mon-events .ev-full { margin: 6px 0 2px 102px; font-size: 12.5px; color: var(--text); line-height: 1.5; word-break: break-all; }
+.mon-events .ev-src { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
+.mon-events .ev.open .dt { visibility: hidden; }
+@media (max-width: 480px) { .mon-events .ev-full { margin-left: 0; } }
 .mon-events .ev + .ev::before { content: ""; position: absolute; top: 0; left: 16px; right: 0; border-top: 0.5px solid var(--border); }
 .mon-events .ev .tm { color: var(--text-secondary); font-variant-numeric: tabular-nums; flex-shrink: 0; width: 92px; }
 .mon-events .ev .lb { flex-shrink: 0; }

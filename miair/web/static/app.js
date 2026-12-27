@@ -155,7 +155,8 @@
         if (data.bark_key !== undefined) document.getElementById('input-bark-key').value = data.bark_key;
         toggleBarkRows();
         if (data.airplay2_latency_offset !== undefined) {
-            document.getElementById('input-airplay2-offset').value = data.airplay2_latency_offset;
+            // 存的是负数（shairport 要的「往前挪」），网页上显示成正的「提前几秒」
+            document.getElementById('input-airplay2-offset').value = String(0 - (Number(data.airplay2_latency_offset) || 0));
         }
         refreshSteppers();
         document.getElementById('airplay2-hint').textContent = data.airplay2_available
@@ -760,7 +761,7 @@
             dlna_port: intOrNull('input-dlna-port'),
             web_port: intOrNull('input-web-port'),
             airplay_mode: document.getElementById('input-airplay-mode').value,
-            airplay2_latency_offset: parseFloat(document.getElementById('input-airplay2-offset').value) || 0,
+            airplay2_latency_offset: 0 - (parseFloat(document.getElementById('input-airplay2-offset').value) || 0),
             bark_enabled: document.getElementById('chk-bark').checked,
             bark_server: document.getElementById('input-bark-server').value.trim(),
             bark_key: document.getElementById('input-bark-key').value.trim(),
@@ -948,6 +949,7 @@
 
             const info = getDeviceInfo(s.hardware);
             let source = s.airplay_active ? (s.airplay_client || '苹果设备') : formatSource(s.current_uri);
+            if (s.airplay_active && s.airplay_source) source += ' · ' + s.airplay_source;
 
             html += `
             <div class="speaker-item">

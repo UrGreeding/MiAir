@@ -348,3 +348,32 @@ def test_web_monitor_tabs():
     assert "localStorage.setItem('miair-mon-tab', tab)" in mon, '没记住看的哪个标签'
     body = mon.split('    function render() {', 1)[1].split('\n    }\n', 1)[0]
     assert 'for (const c of CHARTS)' not in body, '还在一次画全部图'
+
+
+# ---- 事件记上当时在放什么（听歌还是看视频），事件列表能点开、能按种类筛 ----
+def test_event_records_source():
+    d = tempfile.mkdtemp()
+    cur = {"s": "看视频"}
+    t0 = time.time() - 60
+    m = mon.Monitor(d, proc_root=_proc(), cg_root=_cg(), source=lambda: cur["s"])
+    m.on_log(logging.INFO, "音箱卡了一下，扔掉积压 1.0s", t0 + 0)
+    cur["s"] = ""
+    m.on_log(logging.INFO, "AirPlay 2: 停止播放 (pend) → x", t0 + 1)
+    assert m.events[0] == [round(t0 + 0, 1), "stutter", "音箱卡了一下，扔掉积压 1.0s", "看视频"], m.events
+    assert len(m.events[1]) == 3, "没在放时不该带来源"
+    m.on_log(logging.INFO, "AirPlay 2: 在放 听歌 · 晴天 - 周杰伦 → x", t0 + 2)
+    assert m.events[-1][1] == "now"
+    m.save()
+    assert len(mon.Monitor(d).events) == 3, "带来源的事件存了读不回来"
+    # 抛错的来源不影响记事件
+    m2 = mon.Monitor(d, proc_root=_proc(), cg_root=_cg(), source=lambda: 1 / 0)
+    m2.on_log(logging.INFO, "音箱卡了一下", t0 + 3)
+    assert m2.events[-1][1] == "stutter"
+
+
+def test_web_events_clickable():
+    base = os.path.join(os.path.dirname(__file__), '..', 'miair', 'web', 'static')
+    js = open(os.path.join(base, 'monitor.js'), encoding='utf-8').read()
+    assert "$('mon-events').addEventListener('click', toggleEv)" in js, '事件点不开'
+    assert "class=\"ev-full\"" in js and "当时在放" in js, '点开没有全文 / 当时在放什么'
+    assert "$('mon-chips').addEventListener('click'" in js and 'onlyKind' in js, '小标签点了不能只看这一种'

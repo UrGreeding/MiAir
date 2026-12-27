@@ -304,7 +304,7 @@ class MiAir:
         try:
             self.notifier = Notifier(self.config, device_name=self._speaker_names)
             self.monitor = Monitor(self.config.conf_path, playing=self.any_playing, backlog=self.backlog_peak_sec,
-                                   notify=self.notifier.on_event)
+                                   notify=self.notifier.on_event, source=self.playing_source)
             await self.monitor.start()
         except Exception as e:
             self.monitor = None
@@ -481,6 +481,16 @@ class MiAir:
             return "、".join(self.config.get_speaker(d).get_dlna_name() for d in self.config.get_did_list())
         except Exception:
             return ""
+
+    def playing_source(self) -> str:
+        """正在 AirPlay 2 放的是什么（「听歌 · 晴天 - 周杰伦」「看视频」）；没在放或不知道时空串"""
+        if not self.airplay_manager:
+            return ""
+        for sap in list(self.airplay_manager.speaker_airplays.values()):
+            srv = getattr(sap, "airplay_server", None)
+            if srv is not None and getattr(srv, "is_playing", False) and hasattr(srv, "source_label"):
+                return srv.source_label()
+        return ""
 
     def backlog_peak_sec(self) -> float | None:
         """这一分钟里 AirPlay 推给音箱的声音最多积压了几秒（几个音箱取最大）；都没在推流返回 None"""
