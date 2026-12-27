@@ -16,6 +16,8 @@ from miair.dlna.ssdp import SSDPServer
 from miair.speaker import SpeakerManager
 from miair.web.api import create_web_app
 from miair.airplay.speaker_airplay import AirPlayManager
+from miair.monitor import Monitor
+from miair.notify import Notifier
 
 log = logging.getLogger("miair")
 
@@ -43,6 +45,7 @@ class MiAir:
         self._web_runner: web.AppRunner | None = None
         self.dlna_running = False
         self.airplay_manager: AirPlayManager | None = None
+        self.monitor: Monitor | None = None   # 网页「运行监控」的数据
         # 网页保存设置后在程序里重启服务用：当前跑着的服务是按哪套设置起的
         self._applied_key: tuple | None = None
         self._running_web_port: int | None = None
@@ -297,6 +300,16 @@ class MiAir:
         log.info(f"DLNA 端口: {self.config.dlna_port}")
         log.info(f"Web 端口: {self.config.web_port}")
 
+        # 运行监控：先挂上，后面启动过程里的重启、出错也能记到
+        try:
+            self.notifier = Notifier(self.config, device_name=self._speaker_names)
+            self.monitor = Monitor(self.config.conf_path, playing=self.any_playing, backlog=self.backlog_peak_sec,
+                                   notify=self.notifier.on_event)
+            await self.monitor.start()
+        except Exception as e:
+            self.monitor = None
+            log.warning(f"运行监控没起来（不影响播放）: {e!r}")
+
         # 1. 先启动 Web 管理界面 (始终启动)
         web_app = create_web_app(self.config, self)
         self._web_runner = web.AppRunner(web_app, access_log=None)
@@ -452,6 +465,39 @@ class MiAir:
         self._did_to_udn.clear()
         self.dlna_running = False
 
+    def any_playing(self) -> bool:
+        """AirPlay 或 DLNA 有没有在放（监控画播放时段用）"""
+        mgr = self.airplay_manager
+        if mgr is not None:
+            for sa in list(mgr.speaker_airplays.values()):
+                srv = getattr(sa, "airplay_server", None)
+                if srv is not None and srv.is_playing:
+                    return True
+        return any(r.transport_state == TRANSPORT_STATE_PLAYING for r in list(self.renderers.values()))
+
+    def _speaker_names(self) -> str:
+        """通知里写上是哪个音箱"""
+        try:
+            return "、".join(self.config.get_speaker(d).get_dlna_name() for d in self.config.get_did_list())
+        except Exception:
+            return ""
+
+    def backlog_peak_sec(self) -> float | None:
+        """这一分钟里 AirPlay 推给音箱的声音最多积压了几秒（几个音箱取最大）；都没在推流返回 None"""
+        mgr = self.airplay_manager
+        if mgr is None:
+            return None
+        best = None
+        for sa in list(mgr.speaker_airplays.values()):
+            stream = getattr(getattr(sa, "airplay_server", None), "_stream_server", None)
+            fn = getattr(stream, "backlog_peak_sec", None)
+            if fn is None:
+                continue
+            v = fn()          # 每个都要读：读的同时从现在重新算
+            if v is not None and (best is None or v > best):
+                best = v
+        return best
+
     async def stop(self):
         """停止所有服务"""
         log.info("MiAir 正在关闭...")
@@ -481,6 +527,9 @@ class MiAir:
         await self.auth.close()
 
         log.info("MiAir 已关闭")
+        if self.monitor:
+            await self.monitor.stop()       # 最后写一次盘，“已关闭”也记进去
+            self.monitor = None
 
     async def run_forever(self):
         """运行直到收到终止信号"""

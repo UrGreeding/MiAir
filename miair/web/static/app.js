@@ -126,6 +126,10 @@
             document.getElementById('chk-follow-volume').checked = data.follow_device_volume;
         }
         if (data.airplay_mode) document.getElementById('input-airplay-mode').value = data.airplay_mode;
+        if (data.bark_enabled !== undefined) document.getElementById('chk-bark').checked = data.bark_enabled;
+        if (data.bark_server !== undefined) document.getElementById('input-bark-server').value = data.bark_server;
+        if (data.bark_key !== undefined) document.getElementById('input-bark-key').value = data.bark_key;
+        toggleBarkRows();
         if (data.airplay2_latency_offset !== undefined) {
             document.getElementById('input-airplay2-offset').value = data.airplay2_latency_offset;
         }
@@ -678,7 +682,7 @@
 
     const EXPERIMENTAL_FIELDS = ['chk-auto-resume', 'input-resume-delay', 'input-default-volume',
         'chk-follow-volume', 'input-dlna-port', 'input-web-port',
-        'input-airplay-mode', 'input-airplay2-offset'];
+        'input-airplay-mode', 'input-airplay2-offset', 'chk-bark', 'input-bark-server', 'input-bark-key'];
     function snapshotExperimental() {
         const snap = {};
         EXPERIMENTAL_FIELDS.forEach(id => {
@@ -732,6 +736,9 @@
             web_port: intOrNull('input-web-port'),
             airplay_mode: document.getElementById('input-airplay-mode').value,
             airplay2_latency_offset: parseFloat(document.getElementById('input-airplay2-offset').value) || 0,
+            bark_enabled: document.getElementById('chk-bark').checked,
+            bark_server: document.getElementById('input-bark-server').value.trim(),
+            bark_key: document.getElementById('input-bark-key').value.trim(),
         };
     }
 
@@ -823,6 +830,35 @@
         if (inp) stepNumber(inp, parseFloat(b.dataset.step) > 0 ? 1 : -1);
     });
     document.addEventListener('input', e => { if (e.target.classList && e.target.classList.contains('stepper-input')) refreshSteppers(); });
+
+    // Bark：关着时只留开关这一行
+    function toggleBarkRows() {
+        const on = document.getElementById('chk-bark').checked;
+        document.querySelectorAll('.bark-row').forEach(r => { r.hidden = !on; });
+    }
+    document.addEventListener('change', e => { if (e.target && e.target.id === 'chk-bark') toggleBarkRows(); });
+
+    async function testBark() {
+        const btn = document.getElementById('btn-bark-test');
+        const tip = document.getElementById('tip-bark-test');
+        const key = document.getElementById('input-bark-key').value.trim();
+        if (!key) { tip.textContent = '先填设备 Key'; tip.className = 'row-desc tip-error'; return; }
+        btn.disabled = true;
+        tip.textContent = '正在发…'; tip.className = 'row-desc';
+        try {
+            const r = await fetch('./api/bark/test', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ bark_server: document.getElementById('input-bark-server').value.trim(), bark_key: key }),
+            });
+            const d = await r.json();
+            tip.textContent = d.ok ? '已发出，看看手机收到没有' : (d.message || '没发成');
+            tip.className = 'row-desc ' + (d.ok ? 'tip-ok' : 'tip-error');
+        } catch (e) {
+            tip.textContent = '没发成，请再试一次'; tip.className = 'row-desc tip-error';
+        }
+        btn.disabled = false;
+    }
+    window.testBark = testBark;
 
     async function saveExperimental() {
         const btn = document.getElementById('btn-save-experimental');

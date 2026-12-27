@@ -66,6 +66,33 @@
                         <div class="empty">没有在播放</div>
                     </div>
                 </section>
+
+                <section id="mon-section">
+                    <div class="mon-head">
+                        <h2 class="group-title">运行监控</h2>
+                        <div class="seg" id="mon-range" role="tablist" aria-label="时间范围">
+                            <button type="button" data-h="6">6 小时</button>
+                            <button type="button" data-h="24" class="on">24 小时</button>
+                            <button type="button" data-h="72">3 天</button>
+                        </div>
+                    </div>
+                    <div class="group mon">
+                        <div class="mon-tiles" id="mon-tiles"><div class="empty">正在读取…</div></div>
+                        <div class="mon-chart-wrap">
+                            <div class="mon-ctitle">内存</div>
+                            <div class="mon-legend" id="mon-legend-mem"></div>
+                            <div class="mon-chart" id="mon-chart-mem"></div>
+                            <div class="mon-ctitle">CPU（整台机器满是 100%）</div>
+                            <div class="mon-legend" id="mon-legend-cpu"></div>
+                            <div class="mon-chart mon-chart-sm" id="mon-chart-cpu"></div>
+                            <div class="mon-ctitle">声音积压（miair 手里还没送到音箱的，越多越晚）</div>
+                            <div class="mon-legend" id="mon-legend-lag"></div>
+                            <div class="mon-chart mon-chart-sm" id="mon-chart-lag"></div>
+                        </div>
+                        <div class="mon-events" id="mon-events"></div>
+                    </div>
+                    <p class="group-note">每分钟记一次，保留 3 天，重启也不丢。浅色底是在播放的时段；内存图的虚线是 shairport 自动重启线（没在放时超过就重启）。积压是每分钟里最多的那一刻；音箱自己还会再缓冲 2～3 秒，这里看不到。</p>
+                </section>
             </div>
 
             <div class="col">
@@ -152,6 +179,35 @@
                         </div>
                     </div>
                     <p class="group-note">看视频时声音比画面晚，就把提前量往负数调。最多 -0.5：B 站等视频 App 只比画面早约 0.7 秒把声音发过来，调得更多会完全没声音。听歌不受影响。</p>
+                </section>
+
+                <section>
+                    <h2 class="group-title">通知（Bark）</h2>
+                    <div class="group">
+                        <label class="row">
+                            <div class="row-text">
+                                <div class="row-title">出了重要的事推到手机</div>
+                                <div class="row-desc">用 iPhone 上的 Bark App 收</div>
+                            </div>
+                            <span class="switch">
+                                <input type="checkbox" id="chk-bark">
+                                <span class="slider"></span>
+                            </span>
+                        </label>
+                        <div class="row bark-row">
+                            <div class="row-text"><div class="row-title">服务器</div></div>
+                            <input type="text" class="form-input bark-input" id="input-bark-server" placeholder="https://api.day.app" autocomplete="off" spellcheck="false">
+                        </div>
+                        <div class="row bark-row">
+                            <div class="row-text"><div class="row-title">设备 Key</div></div>
+                            <input type="text" class="form-input bark-input" id="input-bark-key" placeholder="Bark App 首页网址里的那串" autocomplete="off" spellcheck="false">
+                        </div>
+                        <div class="row bark-row">
+                            <div class="row-text"><div class="row-desc" id="tip-bark-test">填好后可以先发一条试试，不用先保存</div></div>
+                            <button type="button" class="btn btn-secondary" id="btn-bark-test" onclick="testBark()">发一条测试</button>
+                        </div>
+                    </div>
+                    <p class="group-note">只推这些：shairport 意外退出或被系统杀（正在放的会断）、手机搜不到且自动恢复不了、小米账号登录失败、10 分钟内小米云出错或卡顿 3 次以上。同一种 30 分钟内只推一次。</p>
                 </section>
 
                 <section>
@@ -351,6 +407,7 @@
     </div>
 
     <script src="/static/app.js?v=__ASSET_VER__"></script>
+    <script src="/static/monitor.js?v=__ASSET_VER__"></script>
 </body>
 
 </html>

@@ -86,6 +86,7 @@ class PcmQueue:
     def __init__(self, max_bytes: int):
         self.max_bytes = max_bytes
         self.queued_bytes = 0
+        self.peak_bytes = 0      # 上次 take_peak 以来积压最多的时候（运行监控用）
         self._dq: deque[tuple[bytes | None, int | None]] = deque()
         self._cv = threading.Condition()
 
@@ -108,8 +109,17 @@ class PcmQueue:
                     dropped += len(old)
             self._dq.append((data, ts))
             self.queued_bytes += len(data)
+            if self.queued_bytes > self.peak_bytes:
+                self.peak_bytes = self.queued_bytes
             self._cv.notify()
         return dropped
+
+    def take_peak(self) -> int:
+        """读出上次以来积压最多时的字节数，并从现在的积压重新算起"""
+        with self._cv:
+            p = max(self.peak_bytes, self.queued_bytes)
+            self.peak_bytes = self.queued_bytes
+            return p
 
     def trim_to(self, keep_bytes: int) -> int:
         """从最旧的扔，直到剩下不超过 keep_bytes，返回扔掉的字节数（结束标记不动）"""
@@ -241,6 +251,13 @@ class AudioStreamServer:
 
     def _bytes_per_sec(self) -> int:
         return self._sample_rate * self._channels * self._sample_width
+
+    def backlog_peak_sec(self) -> float | None:
+        """上次读以来 miair 手里积压最多时有几秒声音（运行监控每分钟读一次）；没在推流返回 None"""
+        peak = self._audio_queue.take_peak()
+        if not self._active:
+            return None
+        return round(peak / self._bytes_per_sec(), 2)
 
     def _queue_max_bytes(self) -> int:
         return int(_QUEUE_MAX_SEC * self._bytes_per_sec())

@@ -62,6 +62,19 @@ def _mask_cookie(cookie: str) -> str:
     return "; ".join(parts)
 
 
+def _mask_key(key: str) -> str:
+    """Bark 设备 Key 只给网页看最后 4 位（拿到 Key 就能往手机推消息）"""
+    if not key:
+        return ""
+    return MASKED_TOKEN + key[-4:] if len(key) > 4 else MASKED_TOKEN
+
+
+def _unmask_key(new_key: str, current_key: str) -> str:
+    """网页回写的还是打码的（没改）就用原来的"""
+    new_key = (new_key or "").strip()
+    return current_key if MASKED_TOKEN in new_key else new_key
+
+
 def _unmask_cookie(new_cookie: str, current_cookie: str) -> str:
     """将前端回写的 cookie 还原为真实值。
 
@@ -209,9 +222,9 @@ _index_cache: tuple[float, str] | None = None
 
 
 def _render_index() -> str | None:
-    """index.html 里的 __ASSET_VER__ 换成 app.css + app.js 内容的哈希；文件没改就用缓存"""
+    """index.html 里的 __ASSET_VER__ 换成 app.css + app.js + monitor.js 内容的哈希；文件没改就用缓存"""
     global _index_cache
-    paths = [os.path.join(_STATIC_DIR, n) for n in ("index.html", "app.css", "app.js")]
+    paths = [os.path.join(_STATIC_DIR, n) for n in ("index.html", "app.css", "app.js", "monitor.js")]
     try:
         stamp = max(os.path.getmtime(p) for p in paths)
     except OSError:
@@ -266,6 +279,9 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             "airplay_mode": config.airplay_mode,
             "airplay2_latency_offset": config.airplay2_latency_offset,
             "airplay2_available": _airplay2_available(),
+            "bark_enabled": config.bark_enabled,
+            "bark_server": config.bark_server,
+            "bark_key": _mask_key(config.bark_key),
             "in_docker": _is_docker(),
             "login_enabled": login.enabled,
             "login_user": login.user if login.enabled else "",
@@ -353,6 +369,12 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             config.airplay_mode = data["airplay_mode"]
         if "airplay2_latency_offset" in data:
             config.airplay2_latency_offset = clamp_airplay2_offset(data["airplay2_latency_offset"])
+        if "bark_enabled" in data:
+            config.bark_enabled = bool(data["bark_enabled"])
+        if isinstance(data.get("bark_server"), str):
+            config.bark_server = data["bark_server"].strip()[:200] or "https://api.day.app"
+        if isinstance(data.get("bark_key"), str):
+            config.bark_key = _unmask_key(data["bark_key"], config.bark_key)[:200]
 
         # 更新 speaker 名称和兼容模式
         if "speakers" in data:
@@ -485,6 +507,32 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             "dlna_port": config.dlna_port,
             "web_port": config.web_port,
         })
+
+    async def handle_bark_test(request):
+        """发一条测试通知：用网页上现在填的（还没保存也行），Key 没改就用存着的"""
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        server = str(data.get("bark_server") or config.bark_server or "").strip()
+        key = _unmask_key(str(data.get("bark_key") or ""), config.bark_key)
+        from miair.notify import send_bark
+        ok, msg = await asyncio.to_thread(send_bark, server, key, "miair · 测试通知",
+                                          "能收到这条，说明 Bark 通知设置好了")
+        return web.json_response({"ok": ok, "message": msg})
+
+    async def handle_monitor(request):
+        """运行监控：内存曲线、播放时段、重启 / 卡顿等事件"""
+        mon = getattr(app_instance, "monitor", None)
+        if mon is None:
+            return web.json_response({"ok": False, "error": "运行监控没开"}, status=503)
+        try:
+            hours = float(request.query.get("hours", "24"))
+        except ValueError:
+            hours = 24.0
+        hours = min(72.0, max(1.0, hours))
+        from miair.airplay.shairport import MEM_RESTART_MB
+        return web.json_response(mon.report(hours, MEM_RESTART_MB))
 
     async def handle_execute_update(request):
         """执行一键更新：从 GitHub 下载最新代码覆盖后重启"""
@@ -645,6 +693,8 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
     web_app.router.add_get("/api/speakers", handle_get_speakers)
     web_app.router.add_post("/api/speakers/{did}/rename", handle_rename_speaker)
     web_app.router.add_get("/api/status", handle_status)
+    web_app.router.add_get("/api/monitor", handle_monitor)
+    web_app.router.add_post("/api/bark/test", handle_bark_test)
     web_app.router.add_post("/api/update", handle_execute_update)
 
     # 静态文件

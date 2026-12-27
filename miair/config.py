@@ -132,6 +132,10 @@ class Config:
     airplay_mode: str = "auto"
     # AirPlay 2 声音提前量（秒，负数 = 提前出声，抵掉小爱音箱拉流的缓冲，让口型对上）
     airplay2_latency_offset: float = 0.0
+    # 出了重要的事推到手机（Bark，可选）：服务器默认官方的，也可以填自建的
+    bark_enabled: bool = False
+    bark_server: str = "https://api.day.app"
+    bark_key: str = ""
     speakers: dict = field(default_factory=dict)
 
     # 保存配置的线程锁（类级别共享）
