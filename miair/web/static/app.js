@@ -75,7 +75,9 @@
         _lastDeviceListAt = Date.now();
         await fetchSetting(true);
         // 网页在后台（切到别的标签、手机锁屏）时不刷新，回到前台马上刷一次；以前一直每 5 秒拉两个接口
-        document.addEventListener('visibilitychange', () => { if (!document.hidden) fetchSetting(false); });
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && _settingInflight === 0) fetchSetting(false);
+        });
         setInterval(() => {
             if (document.hidden) return;
             let want = false;
@@ -84,15 +86,31 @@
                 want = true;
                 _lastDeviceListAt = Date.now();
             }
+            if (_settingInflight > 0 && !want) return;   // 上一次还没回来（走小米云时慢）：这次不叠
             fetchSetting(want);      // 里面服务在跑时会顺带刷新播放状态
         }, 5000);
     }
 
+    // 刷新设置的请求编号：只认最新一次的结果。以前慢的旧请求（带设备列表、走小米云）在保存之后才回来，
+    // 把表单和对比基准都改回保存前的值
+    let _settingSeq = 0;
+    let _settingInflight = 0;
+
     async function fetchSetting(withDeviceList) {
+        const my = ++_settingSeq;
+        _settingInflight++;
         try {
             const url = withDeviceList ? './api/setting?need_device_list=true' : './api/setting';
             const resp = await fetch(url);
             const data = await resp.json();
+            if (my !== _settingSeq) {
+                // 被后发的盖掉了：表单不用它的，但它带着设备列表（后发的那次可能没带）就照样重画列表，
+                // 不然切回网页那一下发的请求会把换账号后的新列表扔掉，一直显示旧的
+                if (data.device_list && withDeviceList && !selectionDirty()) {
+                    renderDeviceList(data.device_list, data.mi_did || '');
+                }
+                return;
+            }
             currentSetting = data;
             renderWebLogin(data);
 
@@ -127,6 +145,8 @@
             if (data.dlna_running) fetchRenderers();
         } catch (e) {
             console.error('Fetch error:', e);
+        } finally {
+            _settingInflight--;
         }
     }
 
@@ -609,12 +629,18 @@
         }
 
         const speakersData = {};
+        const chosen = new Set(selected);
         document.querySelectorAll('.device-name-input').forEach(input => {
             const did = input.dataset.did;
             const dlnaName = input.value;
             const compatibilityCheckbox = input.closest('.device-item').querySelector('.compatibility-checkbox');
             // 没显示开关的型号传 null：服务端按型号用默认的播放命令（以前固定传 false，会把别的型号改坏）
             const compatibilityMode = compatibilityCheckbox ? compatibilityCheckbox.checked : null;
+            // 只发选中的和改过的：没选的音箱名字是小米云给的，可能很长，以前一起发过去被拒，保存不了
+            // 没显示兼容开关的型号发的是 null，基准里存的是 true/false：没开关就不算改了兼容
+            const changed = (_initialDeviceNames || {})[did] !== dlnaName ||
+                (compatibilityCheckbox ? compatibilityMode !== (_initialCompatibilityModes || {})[did] : false);
+            if (!chosen.has(did) && !changed) return;
             speakersData[did] = {
                 dlna_name: dlnaName,
                 compatibility_mode: compatibilityMode
@@ -1323,6 +1349,12 @@
     }
 
     function closeAccountModal() {
+        // 关了就不再等扫码结果：二维码也收起来（以前留着，再打开时扫了也没人去问结果，登录不上）
+        if (_qrSid !== null || !document.getElementById('btn-qr-start')) {
+            document.getElementById('qr-box').innerHTML =
+                '<button class="btn btn-primary" id="btn-qr-start" onclick="startQrLogin()">扫码登录</button>';
+            document.getElementById('qr-status').textContent = '打开米家 App，扫一扫二维码，在手机上确认即可';
+        }
         _qrSid = null;
         document.getElementById('modal-account').classList.remove('active');
     }

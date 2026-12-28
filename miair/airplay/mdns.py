@@ -140,8 +140,9 @@ class AirPlayMDNS:
                     if attempt < 2:
                         log.warning(f"RAOP 服务名冲突 ({type(e).__name__})，等待 2 秒后重试 ({attempt+1}/3)...")
                         # 旧进程重启时 zeroconf 可能还未清理，等待旧服务超时
+                        # 只注销自己这条：zeroconf 是几台音箱共用的，以前全注销，别的音箱也从手机上消失
                         try:
-                            self.zeroconf.unregister_all_services()
+                            self.zeroconf.unregister_service(self.raop_info)
                         except Exception:
                             pass
                         time.sleep(2)

@@ -557,6 +557,12 @@ class MiAir:
                     except (asyncio.CancelledError, Exception):
                         pass
         try:
+            # 先叫正在放的音箱停，再关流：以前直接关，docker stop / 更新部署时小爱报“播放失败”
+            # （后台重启早就这样做了）。Docker 只给 10 秒，这步最多 3 秒
+            try:
+                await asyncio.wait_for(self._stop_playing_speakers(), timeout=3.0)
+            except (asyncio.TimeoutError, Exception) as e:
+                log.warning(f"关闭前叫音箱停没做完: {e!r}")
             await self._stop_dlna_services()
             if self.airplay_manager:
                 await self.airplay_manager.stop()

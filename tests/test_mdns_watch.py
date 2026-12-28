@@ -19,7 +19,7 @@ def _srv(visible_seq, avahi_ok=True):
     actions = []
     srv.mdns_visible = lambda: (actions.append("check"), seq.pop(0) if seq else seq_last[0])[1]
     seq_last = [visible_seq[-1]]
-    srv._respawn = lambda: actions.append("respawn")
+    srv._respawn = lambda: (actions.append("respawn"), True)[1]   # 真的重启了
     srv.restart_avahi = lambda: (actions.append("avahi"), avahi_ok)[1]
     return srv, actions
 

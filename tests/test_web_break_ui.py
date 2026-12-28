@@ -172,7 +172,7 @@ def test_speaker_name_length_checked_on_save_and_rename():
         try:
             async with aiohttp.ClientSession() as s:
                 for bad in (long_cn, emoji, "   "):
-                    body = {"dlna_port": 8210, "speakers": {"1": {"dlna_name": bad}}}
+                    body = {"dlna_port": 8210, "mi_did": "1", "speakers": {"1": {"dlna_name": bad}}}
                     async with s.post(base + "/api/setting", json=body) as r:
                         txt = await r.text()
                         assert r.status == 400, f"{bad!r} 应该被拒: {r.status} {txt[:200]}"
@@ -181,7 +181,7 @@ def test_speaker_name_length_checked_on_save_and_rename():
                     assert not os.path.exists(os.path.join(d, "config.json")), f"{bad!r} 不合法还存盘了"
                     async with s.post(base + "/api/speakers/1/rename", json={"dlna_name": bad}) as r:
                         assert r.status == 400, f"改名接口 {bad!r} 应该被拒: {r.status}"
-                async with s.post(base + "/api/setting", json={"speakers": {"1": {"dlna_name": "  " + ok20 + " "}}}) as r:
+                async with s.post(base + "/api/setting", json={"mi_did": "1", "speakers": {"1": {"dlna_name": "  " + ok20 + " "}}}) as r:
                     assert r.status == 200, await r.text()
                 assert config.get_speaker("1").dlna_name == ok20
                 async with s.post(base + "/api/speakers/1/rename", json={"dlna_name": " 书房 "}) as r:

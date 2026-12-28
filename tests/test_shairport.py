@@ -578,7 +578,7 @@ def _mem_srv(rss_kb, tcp_lines=(), playing=False, swap_kb=0):
     srv._proc = Alive()
     srv._proc_root = _fake_proc_root(rss_kb, tcp_lines=tcp_lines, swap_kb=swap_kb)
     calls = []
-    srv._respawn = lambda: calls.append("respawn")
+    srv._respawn = lambda: (calls.append("respawn"), True)[1]
     return srv, calls
 
 

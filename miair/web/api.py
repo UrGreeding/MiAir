@@ -88,6 +88,62 @@ def _unmask_key(new_key: str, current_key: str) -> str:
     return current_key if MASKED_TOKEN in new_key else new_key
 
 
+def masked_key_edited(new_key, current_key: str) -> bool:
+    """在打码的那串后面接着粘贴了新 Key（“********abcdNEW…”）：以前当成没改，悄悄用旧的，
+    网页还说“已保存”。只有和发给网页的打码值一模一样才算没改"""
+    if not isinstance(new_key, str):
+        return False
+    new_key = new_key.strip()
+    if MASKED_TOKEN not in new_key or new_key == _mask_key(current_key):
+        return False
+    # 只是打码值本身（另一个标签页刚改过 Key，这页还显示旧的后 4 位）：当没改，不拒
+    rest = new_key.split(MASKED_TOKEN, 1)
+    return not (rest[0] == "" and len(rest[1]) <= 4)
+
+
+def _download_and_extract(url: str, app_dir: str) -> None:
+    """一键更新：下载源码包解压到程序目录（在线程里跑）"""
+    import shutil
+    tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".tar.gz")
+    try:
+        log.info(f"正在下载更新: {url}")
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            shutil.copyfileobj(resp, tmp_file)
+        tmp_file.close()
+        log.info("正在解压更新...")
+        root = os.path.realpath(app_dir)
+        with tarfile.open(tmp_file.name, "r:gz") as tar:
+            members = tar.getmembers()
+            prefix = members[0].name.split("/")[0] + "/"
+            for member in members:
+                if not member.name.startswith(prefix):
+                    continue
+                name = member.name[len(prefix):]
+                if not name:
+                    continue
+                target = os.path.realpath(os.path.join(app_dir, name))
+                if target != root and not target.startswith(root + os.sep):
+                    raise ValueError(f"压缩包里的路径跑出了程序目录: {member.name}")
+                if member.isdir():
+                    os.makedirs(target, exist_ok=True)
+                elif member.isfile():
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    src = tar.extractfile(member)
+                    if src:
+                        with open(target, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+        log.info("更新下载并解压完成")
+    finally:
+        try:
+            tmp_file.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp_file.name)
+        except OSError:
+            pass
+
+
 def _unmask_cookie(new_cookie: str, current_cookie: str) -> str:
     """将前端回写的 cookie 还原为真实值。
 
@@ -326,9 +382,19 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
 
     async def handle_save_setting(request):
         """保存设置 (账号、密码、cookie、选中的设备)"""
-        data = await request.json()
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
         if not isinstance(data, dict):
             return web.json_response({"ok": False, "error": "设置格式不对"}, status=400)
+        # 格式先全部查完再改：以前 speakers 不对时在账号、端口已经改进内存后才 500，
+        # 没存盘，下一次保存把这半截改动一起写进去
+        if "speakers" in data and not (isinstance(data["speakers"], dict) and
+                                       all(isinstance(v, dict) for v in data["speakers"].values())):
+            return web.json_response({"ok": False, "error": "设置格式不对"}, status=400)
+        if masked_key_edited(data.get("bark_key"), config.bark_key):
+            return web.json_response({"ok": False, "error": "Bark Key 要先清空再填新的"}, status=400)
 
         # 数字项先全部校验，有一个不合法就整个不存（以前空端口会存成 null，重启后 DLNA 永久坏掉）
         nums = {}
@@ -345,14 +411,23 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             nums[key] = v
 
         # 音箱名字也先校验：手机上 AirPlay / DLNA 看到的就是它，太长广播不出去（mDNS 名字最多 63 字节）
+        # 只管选中的、以前存过的音箱：账号里没选的音箱名字是小米云给的，可能很长，
+        # 以前也拿来检查，一台超过 20 个字就怎么都保存不了
         names = {}
-        if isinstance(data.get("speakers"), dict):
-            for did, sd in data["speakers"].items():
-                if isinstance(sd, dict) and "dlna_name" in sd:
-                    name, err = check_speaker_name(sd["dlna_name"])
-                    if err:
-                        return web.json_response({"ok": False, "error": err}, status=400)
-                    names[did] = name
+        sel = data.get("mi_did", config.mi_did)
+        selected = {d.strip() for d in sel.split(",") if d.strip()} if isinstance(sel, str) else set()
+        for did, sd in (data.get("speakers") or {}).items():
+            if did not in selected and did not in config.speakers:
+                continue
+            if "dlna_name" in sd:
+                cur = config.get_speaker(did)
+                # 网页上显示的是 get_dlna_name()（没起名时是小米云给的名字），跟它比才知道改没改
+                if did not in selected and sd["dlna_name"] in (cur.dlna_name, cur.get_dlna_name()):
+                    continue                      # 没选、名字也没改：不查
+                name, err = check_speaker_name(sd["dlna_name"])
+                if err:
+                    return web.json_response({"ok": False, "error": err}, status=400)
+                names[did] = name
 
         # 更新账号信息
         if "account" in data:
@@ -402,6 +477,8 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
         # 更新 speaker 名称和兼容模式
         if "speakers" in data:
             for did, speaker_data in data["speakers"].items():
+                if did not in selected and did not in config.speakers:
+                    continue                      # 没选过的音箱不建记录
                 speaker = config.get_speaker(did)
                 if did in names:
                     speaker.dlna_name = names[did]
@@ -576,67 +653,16 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
 
         log.info(f"开始一键更新 (目录: {app_dir}, Docker: {in_docker})")
 
-        tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".tar.gz")
         try:
-            # 下载最新代码压缩包
-            log.info(f"正在下载更新: {url}")
-            urllib.request.urlretrieve(url, tmp_file.name)
-            tmp_file.close()
-
-            # 解压并覆盖当前代码
-            log.info("正在解压更新...")
-            import shutil
-            with tarfile.open(tmp_file.name, "r:gz") as tar:
-                members = tar.getmembers()
-                prefix = members[0].name.split("/")[0] + "/"
-
-                for member in members:
-                    if not member.name.startswith(prefix):
-                        continue
-                    member.name = member.name[len(prefix):]
-                    if not member.name:
-                        continue
-
-                    target = os.path.join(app_dir, member.name)
-                    if member.isdir():
-                        os.makedirs(target, exist_ok=True)
-                    elif member.isfile():
-                        parent = os.path.dirname(target)
-                        if parent:
-                            os.makedirs(parent, exist_ok=True)
-                        src = tar.extractfile(member)
-                        if src:
-                            with open(target, "wb") as dst:
-                                shutil.copyfileobj(src, dst)
-
-            # Docker 环境下重新安装依赖（可能有新增依赖）
-            if in_docker:
-                import subprocess
-                try:
-                    pyproject = os.path.join(app_dir, "pyproject.toml")
-                    if os.path.exists(pyproject):
-                        subprocess.run(
-                            [sys.executable, "-m", "pip", "install", "--no-cache-dir", "."],
-                            cwd=app_dir,
-                            capture_output=True,
-                            timeout=120,
-                        )
-                except Exception as e:
-                    log.warning(f"更新后重新安装依赖失败: {e}")
-
-            log.info("更新下载并解压完成")
-
+            # 下载、解压、写文件都在线程里做：以前直接在主循环里跑（下载还没设超时），
+            # 下载那几十秒 AirPlay、DLNA 全停，GitHub 连不上时一直卡着
+            await asyncio.to_thread(_download_and_extract, url, app_dir)
         except Exception as e:
             log.error(f"更新失败: {e}")
             return web.json_response(
                 {"ok": False, "error": f"更新失败: {e}"},
                 status=500,
             )
-        finally:
-            try:
-                os.unlink(tmp_file.name)
-            except OSError:
-                pass
 
         # 更新完成后重启
         resp = web.json_response({"ok": True, "message": "更新完成，正在重启..."})

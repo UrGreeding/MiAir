@@ -347,6 +347,10 @@ def parse_volume(payload: bytes) -> float | None:
         return None
 
 
+# 歌名隔多久以内又换、歌手那栏没变，算歌词模式在滚歌词（真换歌不会这么快）
+LYRIC_GAP_SEC = 20.0
+
+
 class ShairportAirPlayServer:
     """一台音箱对应一个 shairport-sync 进程"""
 
@@ -372,7 +376,10 @@ class ShairportAirPlayServer:
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._proc: subprocess.Popen | None = None
-        self._meta_pipe = os.path.join(conf_dir, f"miair-sps-{self.device_id.replace(':', '')}.meta")
+        # 管道、配置文件按端口分（端口按音箱分好了）：以前按名字算的设备号分，两台同名音箱
+        # （都叫“小米AI音箱”）写同一个管道、同一份配置，元数据被两边的线程各读走一半
+        self._file_key = str(port) if port else self.device_id.replace(':', '')
+        self._meta_pipe = os.path.join(conf_dir, f"miair-sps-{self._file_key}.meta")
         self._threads: list[threading.Thread] = []
         self._running = False
         self._playing = False
@@ -389,6 +396,11 @@ class ShairportAirPlayServer:
         self.stream_type = ""         # 元数据 styp：Buffered / Realtime
         self.now_title = ""           # core/minm
         self.now_artist = ""          # core/asar
+        # 歌词模式：QQ 音乐开着歌词时每唱一句就把这句当“歌名”发一次（歌手那栏是“歌名 — 歌手”）。
+        # 认出来以后算“听歌”（视频不会滚歌词），显示歌手那栏，歌词不一句句记
+        self._lyric_mode = False
+        self._title_changed_at = 0.0
+        self._logged_artist = None
         self._codes_seen: dict[str, int] = {}   # 这次播放收到的元数据代号，结束时记一行（认 App 用）
         # 开始/结束会话、切歌判断都在这把锁里做完（含通知音箱）：
         # 以前看守线程清掉「等结束」和真正结束之间没锁，pbeg 落进空当里新歌会被停掉
@@ -456,7 +468,7 @@ class ShairportAirPlayServer:
     # ---- shairport 进程 ----
 
     def _conf_path(self) -> str:
-        return os.path.join(self._conf_dir, f"miair-sps-{self.device_id.replace(':', '')}.conf")
+        return os.path.join(self._conf_dir, f"miair-sps-{self._file_key}.conf")
 
     def _spawn(self):
         self._verbosity = _clamp_verbosity(os.environ.get("MIAIR_SHAIRPORT_VERBOSITY", 0))
@@ -507,9 +519,17 @@ class ShairportAirPlayServer:
         while self._running:
             try:
                 time.sleep(1.0)
-                p = self._proc
+                # 别的线程正在杀 / 起进程（广播检查重启）：这一轮不看。以前正好看到中间那一下
+                # （旧的杀了、新的还没起），当成“意外退出”记一笔，Bark 还推一条
+                if not self._proc_lock.acquire(blocking=False):
+                    continue
+                try:
+                    p = self._proc
+                    dead = self._running and (p is None or p.poll() is not None)
+                finally:
+                    self._proc_lock.release()
                 # p 是 None：上次重启时没起来（写配置失败、内存不够），也要接着试
-                if self._running and (p is None or p.poll() is not None):
+                if dead:
                     self._restart_count += 1
                     wait = min(30.0, RESTART_BACKOFF_SEC * self._restart_count)
                     why = f"code={p.returncode}" if p is not None else "上次没起来"
@@ -604,24 +624,35 @@ class ShairportAirPlayServer:
         finally:
             zc.close()
 
+    def _busy(self) -> bool:
+        """正在放、刚停正等切歌、或者手机还连着（暂停中）：这时重启 shairport 会把手机断开"""
+        if self._playing or self._pending_end is not None:
+            return True
+        root = getattr(self, "_proc_root", "/proc")
+        return bool(self.rtsp_port and tcp_established_on(self.rtsp_port, root))
+
     def _mdns_check_once(self) -> bool:
         """查一轮，必要时修；返回最后能不能搜到（查不了当作能）"""
-        if self._playing:
-            # 正在放说明手机连得上；慢机器忙、组播丢一次包就重启 shairport 会把播放掐断
+        if self._busy():
+            # 手机连着说明搜得到；慢机器忙、组播丢一次包就重启 shairport 会把播放 / 暂停中的连接掐断
             return True
         ok = self.mdns_visible()
         if ok is None or ok:
             return True
         log.warning(f"AirPlay 2: 局域网里搜不到「{self.device_name}」，重启 shairport 重新广播")
-        self._respawn()
+        if not self._respawn():
+            return True
         if self._sleep(MDNS_RETRY_SEC) and self.mdns_visible() is not False:
             log.info("AirPlay 2: 重新广播成功")
             return True
         if not self._running:
             return True
         log.warning("AirPlay 2: 还是搜不到，重启 avahi-daemon 再试")
+        if self._busy():
+            return True          # 这十秒里手机连上了：搜得到，别再动
         if self.restart_avahi() and self._running:
-            self._respawn()
+            if not self._respawn():
+                return True
             if self._sleep(MDNS_RETRY_SEC) and self.mdns_visible() is not False:
                 log.info("AirPlay 2: 重启 avahi 后广播成功")
                 return True
@@ -647,13 +678,19 @@ class ShairportAirPlayServer:
             time.sleep(min(0.5, max(0.0, end - time.time())))
         return self._running
 
-    def _respawn(self):
+    def _respawn(self) -> bool:
+        """重启 shairport；拿到锁后再看一次手机是不是刚连上（查广播那几秒可能已经开始放了），
+        连上了就不动。返回有没有重启"""
         with self._proc_lock:
             if not self._running:
-                return
+                return False
+            if self._busy():
+                log.info("AirPlay 2: 手机连着，先不重启 shairport")
+                return False
             self._kill()
             self._end_session("重新广播")
             self._spawn_safe()
+            return True
 
     def _spawn_safe(self):
         """起 shairport；起不来只记日志，_proc 留 None，看守线程会接着试"""
@@ -793,8 +830,31 @@ class ShairportAirPlayServer:
         # 只认关键字：不同版本可能写 Buffered / Buffered Audio / Realtime Audio 这样
         kind = "听歌" if "buffered" in st else "看视频" if "realtime" in st else ""
         title, artist = getattr(self, "now_title", ""), getattr(self, "now_artist", "")
+        if getattr(self, "_lyric_mode", False):
+            # QQ 音乐开着歌词：实时那种传法也是在听歌；“歌名”那栏是一句歌词，显示歌手那栏（歌名 — 歌手）
+            return " · ".join(x for x in ("听歌", artist or title) if x)
         song = title + (" - " + artist if title and artist else "")
         return " · ".join(x for x in (kind, song) if x)
+
+    def _note_title_change(self, code: str, v: str):
+        """歌名 / 歌手变了：记一条“在放”。歌词模式下歌名一句句地换、歌手那栏不变，不一句句记
+        （以前每 4 秒一条，监控里 98 条事件 60 条是歌词，正经的事件被挤掉）"""
+        now = time.time()
+        if code == "minm":
+            fast = now - self._title_changed_at < LYRIC_GAP_SEC
+            self._title_changed_at = now
+            if fast and self.now_artist and self.now_artist == self._logged_artist:
+                # 连着两次才算（同一个歌手的歌连按两下“下一首”也会这么快）
+                self._fast_titles = getattr(self, "_fast_titles", 0) + 1
+                if self._fast_titles >= 2 or self._lyric_mode:
+                    self._lyric_mode = True
+                    return
+            else:
+                self._fast_titles = 0
+        elif not (self._lyric_mode and v != self._logged_artist):
+            return            # 歌手变了一般跟着歌名一起变，歌名那条记过了；歌词模式下歌手那栏才是换歌
+        self._logged_artist = self.now_artist
+        log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
 
     def handle_metadata(self, typ: str, code: str, payload: bytes):
         seen = self.__dict__.setdefault("_codes_seen", {})
@@ -809,8 +869,8 @@ class ShairportAirPlayServer:
                     self.now_artist = v
                 # pend 之后（等切歌的 2 秒里）或没在放时来的歌名是下一首的，结束会话时别清
                 self._title_next = getattr(self, "_pending_end", None) is not None or not getattr(self, "_playing", False)
-                if v and v != old and code == "minm":
-                    log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
+                if v and v != old:
+                    self._note_title_change(code, v)
             return
         if typ != "ssnc":
             return
@@ -885,6 +945,9 @@ class ShairportAirPlayServer:
             # pend 后已经来了下一首的歌名（pbeg 晚于 2 秒宽限才到）就留着
             if not getattr(self, "_title_next", False):
                 self.now_title = self.now_artist = ""
+                self._lyric_mode = False
+                self._logged_artist = None
+                self._fast_titles = 0
             self._title_next = False
             self._end_seq += 1
             t = threading.Timer(STREAM_CLOSE_MAX, self._close_stream_later, args=(self._end_seq,))

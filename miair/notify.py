@@ -103,12 +103,21 @@ class Notifier:
             self._last_sent[kind] = t
         name = self.device_name()
         body = (f"{name}：" if name else "") + text[:150]
-        self._enqueue("miair · " + title, body)
+        self._enqueue("miair · " + title, body, kind, t)
 
-    def _enqueue(self, title: str, body: str):
+    def _release(self, kind, t):
+        """没发出去：撤掉这次占的冷却（以前发送失败也占 30 分钟，这期间再出事也不推）"""
+        if kind is None:
+            return
+        with self._lock:
+            if self._last_sent.get(kind) == t:
+                del self._last_sent[kind]
+
+    def _enqueue(self, title: str, body: str, kind=None, t=None):
         try:
-            self._q.put_nowait((title, body))
+            self._q.put_nowait((title, body, kind, t))
         except queue.Full:
+            self._release(kind, t)
             return
         # 发送线程起一次就一直等着（以前空闲 30 秒就退：退的那一刻放进来的一条会卡在队列里没人发）
         with self._lock:
@@ -118,11 +127,12 @@ class Notifier:
 
     def _worker(self):
         while True:
-            title, body = self._q.get()
+            title, body, kind, t = self._q.get()
             try:
                 ok, msg = self.sender(self.config.bark_server, self.config.bark_key, title, body)
             except Exception as e:
                 ok, msg = False, repr(e)
             if not ok:
+                self._release(kind, t)
                 # 用 info：不能让这句又被当成“出错”事件，再触发通知
                 log.info(f"Bark 通知没发成（{msg}）")
