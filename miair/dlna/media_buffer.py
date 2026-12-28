@@ -74,31 +74,38 @@ class MediaBuffer:
     async def _do_download(self, session: aiohttp.ClientSession):
         """执行下载，写入内存 bytearray"""
         try:
-            # 首先尝试获取文件信息
+            # 首先尝试获取文件信息。HEAD 失败（带签名的地址常常拒绝 HEAD、超时）不算下载失败，
+            # 接着用 GET 下，类型和大小从 GET 的回应里拿
             headers = {"User-Agent": _UA}
-            async with session.head(
-                self.remote_url,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=30, connect=10),
-                allow_redirects=True,
-            ) as resp:
-                if resp.status in (200, 206):
-                    ct = resp.headers.get("Content-Type")
-                    if ct:
-                        self.content_type = ct.split(";")[0].strip()
-                    
-                    cl = resp.headers.get("Content-Length")
-                    if cl:
-                        try:
-                            self.total_size = int(cl)
-                        except ValueError:
-                            pass
-                    
-                    # 检查是否支持Range请求
-                    accept_ranges = resp.headers.get("Accept-Ranges", "")
-                    self._supports_range = "bytes" in accept_ranges.lower()
-                
-                self._headers_event.set()
+            try:
+                async with session.head(
+                    self.remote_url,
+                    headers=headers,
+                    # HEAD 失败已经不要紧（接着用 GET 下），别等太久：不理 HEAD 的服务器以前要白等 30 秒
+                    timeout=aiohttp.ClientTimeout(total=5, connect=3),
+                    allow_redirects=True,
+                ) as resp:
+                    if resp.status in (200, 206):
+                        ct = resp.headers.get("Content-Type")
+                        if ct:
+                            self.content_type = ct.split(";")[0].strip()
+                            self._ct_from_server = True
+
+                        cl = resp.headers.get("Content-Length")
+                        if cl:
+                            try:
+                                self.total_size = int(cl)
+                            except ValueError:
+                                pass
+
+                        # 检查是否支持Range请求
+                        accept_ranges = resp.headers.get("Accept-Ranges", "")
+                        self._supports_range = "bytes" in accept_ranges.lower()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.info(f"HEAD 请求失败（{e!r}），直接下载")
+            self._headers_event.set()
             
             if self.total_size > _MAX_BYTES:
                 self.error = TOO_BIG
@@ -124,8 +131,9 @@ class MediaBuffer:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            self.error = str(e)
-            log.error(f"音频缓冲下载失败: {e}")
+            self.error = str(e) or type(e).__name__
+            self.data = bytearray()           # 下了一半的不留（以前一直占着内存上限）
+            log.error(f"音频缓冲下载失败: {e!r}")
         finally:
             self._headers_event.set()
             self._complete_event.set()
@@ -168,6 +176,17 @@ class MediaBuffer:
             if resp.status not in (200, 206):
                 self.error = f"HTTP {resp.status}"
                 return
+            if not getattr(self, "_ct_from_server", False):
+                ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                # 只认音频 / 视频类型；“二进制文件”这种笼统的不要（代理下完会按文件头再认）
+                if ct.startswith(("audio/", "video/")):
+                    self.content_type = ct
+            if not self.total_size and resp.status == 200 and resp.content_length:
+                if resp.content_length > _MAX_BYTES:
+                    self.error = TOO_BIG
+                    log.info("音频太大，不缓冲，让音箱直接拉原地址")
+                    return
+                self.total_size = resp.content_length
 
             async for chunk in resp.content.iter_chunked(65536):
                 if len(self.data) + len(chunk) > _MAX_BYTES:   # 没报大小、边下边发现太大
@@ -288,11 +307,14 @@ class MediaBuffer:
         except asyncio.TimeoutError:
             self.error = "等待响应头超时"
 
-    async def wait_for_completion(self, timeout: float = 120.0):
-        """等待整个下载完成"""
+    async def wait_for_completion(self, timeout: float = 120.0, abort: bool = True):
+        """等待整个下载完成。abort=False：等不到就回来，下载接着下（音箱来拉时用：
+        以前到点就把还在下的删了，一首慢慢下的大文件要从头再下一遍）"""
         try:
             await asyncio.wait_for(self._complete_event.wait(), timeout=timeout)
         except asyncio.TimeoutError:
+            if not abort:
+                return
             self.error = "下载超时"
             # 把下载停掉：以前还在后台接着下，手机一重试又开一份，内存里就是两份
             if self._download_task and not self._download_task.done():

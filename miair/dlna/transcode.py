@@ -257,6 +257,8 @@ class TranscodeMixin:
             return True
         
         buf._converting = True
+        # 上次没转成（被暂停 / 切歌打断、失败）事件还亮着：清掉，不然这次同时来的请求不等就走了
+        buf._convert_event.clear()
         input_path = None
         output_path = None
         process = None

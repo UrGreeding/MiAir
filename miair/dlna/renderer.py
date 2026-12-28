@@ -211,6 +211,15 @@ class DLNARenderer:
         await self.notify_state_change()
         return True
 
+    def on_media_started(self):
+        """代理开始给音箱发这首的数据：从这时开始算进度。play_url 一返回就开始计时的话，
+        音箱还在等下载 / 转码（大文件好几秒），计时比声音快，快放完时会把歌尾切掉"""
+        if self.transport_state != TRANSPORT_STATE_PLAYING or self._play_start_time <= 0:
+            return
+        now = time.time()
+        if 0 < now - self._play_start_time < 150:   # 代理最多等下载 120 秒，再留点转码的时间
+            self._play_start_time = now
+
     async def _check_play_status(self):
         """定期检查播放状态，当歌曲接近结束时主动触发下一曲"""
         near_end_count = 0  # 连续检测到接近结尾的次数
@@ -553,6 +562,12 @@ class DLNARenderer:
                         else:
                             self._play_start_time = time.time()
                             self.transport_state = TRANSPORT_STATE_PLAYING
+                            # 停止 / 准备中快进等于开始放：清掉“用户停了”，补上快放完的检查
+                            # （以前漏了，之后被小爱打断不会续播）
+                            self._user_stopped = False
+                            self._stuck_paused_since = 0.0
+                            if self._play_check_task is None or self._play_check_task.done():
+                                self._play_check_task = self._spawn(self._check_play_status())
                             # 音箱加载新地址要几秒，这段时间轮询读到“停了”不算
                             self._play_grace_until = time.time() + 8.0
                             log.info(f"[{self.friendly_name}] Seek 成功")

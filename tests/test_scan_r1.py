@@ -164,8 +164,8 @@ class _FakeAuth:
         raise RuntimeError("未登录" if not self._li else "网络不通")
 
 
-def _run_device_check(logged_in, playing):
-    """定时检查跑 20 轮（每轮当过了 60 秒），回重启了几次"""
+def _run_device_check(logged_in, playing, rounds=20):
+    """定时检查跑 rounds 轮（每轮当过了 60 秒），回重启了几次"""
     import miair.app as appmod
     import miair.web.api as api
 
@@ -182,12 +182,13 @@ def _run_device_check(logged_in, playing):
     restarts = []
     old_restart, old_sleep, old_time = api._restart_process, asyncio.sleep, time.time
     clock = [old_time()]
+    max_rounds = rounds
     rounds = [0]
 
     async def fast_sleep(d):
         clock[0] += d
         rounds[0] += 1
-        if rounds[0] > 20:
+        if rounds[0] > max_rounds:
             raise asyncio.CancelledError
         await old_sleep(0)
     api._restart_process = lambda: restarts.append(1)
@@ -215,6 +216,11 @@ def test_device_check_no_restart_when_login_failed():
 def test_device_check_no_restart_while_playing():
     """外网断一会儿：音箱放的是本机的流，照样能放。以前连错 3 次就重启进程，正放着的歌断掉"""
     assert _run_device_check(logged_in=True, playing=True) == 0
+
+
+def test_device_check_playing_skip_is_capped():
+    """“在放”只是本机以为的：小米云坏了可能一直显示在放。最多跳过 30 分钟，之后照常检查、重启"""
+    assert _run_device_check(logged_in=True, playing=True, rounds=45) >= 1
 
 
 def test_device_check_still_restarts_when_idle():
@@ -271,6 +277,57 @@ def test_stop_waits_for_running_restart():
         return Mgr.stopped, app.airplay_manager
     stopped, left = asyncio.run(run())
     assert stopped and left is None, "关闭后后台重启又起了 AirPlay，没被关掉"
+
+
+def test_stop_cancels_the_restart_holding_the_lock():
+    """正在做的重启卡住（拿着锁不放）、后面还排着一个：等 4 秒后要取消正拿着锁的那个，
+    不是最后排的那个，然后关掉；整个关闭不能超过 Docker 给的 10 秒"""
+    import miair.app as appmod
+
+    async def run():
+        app = appmod.MiAir.__new__(appmod.MiAir)
+        app._restart_lock = asyncio.Lock()
+        app._stopping = False
+        app._device_check_task = None
+        app.airplay_manager = None
+        app._web_runner = None
+        app.monitor = None
+
+        async def nothing():
+            pass
+        app._stop_dlna_services = nothing
+
+        class A:
+            async def close(self):
+                pass
+        app.auth = A()
+        started = []
+
+        async def holder():
+            async with app._restart_lock:
+                app._restart_holder = asyncio.current_task()
+                await asyncio.sleep(30)            # 卡住
+                started.append("airplay")
+
+        async def queued():
+            async with app._restart_lock:
+                app._restart_holder = asyncio.current_task()
+                if app._stopping:
+                    return
+                started.append("queued")
+        h = asyncio.create_task(holder())
+        await asyncio.sleep(0.01)
+        app._restart_task = asyncio.create_task(queued())
+        await asyncio.sleep(0.01)
+        t0 = time.monotonic()
+        await app.stop()
+        took = time.monotonic() - t0
+        await asyncio.gather(h, app._restart_task, return_exceptions=True)
+        return took, h.cancelled(), started
+    took, cancelled, started = asyncio.run(run())
+    assert took < 6, f"关闭用了 {took:.1f}s"
+    assert cancelled, "卡住的那个重启没被取消"
+    assert started == [], f"关闭后还起了服务: {started}"
 
 
 # ---------------------------------------------------------------- 配置里多出来的音箱字段
@@ -359,6 +416,9 @@ def test_gap_fill_after_stall_skips_ahead():
     assert abs(n / bps - 0.27) < 0.001 and n % frame == 0
     n2, upto2 = asm.gap_fill_span(now=100.29, last_rx=100.0, filled_upto=upto, bps=bps, frame=frame)
     assert abs(n2 / bps - 0.02) < 0.001
+    # 音箱一阵一阵拉（两次隔 1.2 秒）：照常补满，不能只补 0.25 秒（音箱会断粮）
+    n3, _ = asm.gap_fill_span(now=101.5, last_rx=100.0, filled_upto=100.3, bps=bps, frame=frame)
+    assert abs(n3 / bps - 1.2) < 0.001, f"隔 1.2 秒只补了 {n3 / bps:.2f}s"
 
 
 # ---------------------------------------------------------------- AirPlay 续播

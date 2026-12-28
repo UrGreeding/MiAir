@@ -1,5 +1,6 @@
 """DLNA：手机投来的媒体地址 → 下载缓冲 / 转码 / 视频只取声音，再给音箱拉"""
 
+from collections import OrderedDict
 import asyncio
 import logging
 import os
@@ -23,6 +24,41 @@ _SEEK_READY_MARGIN = 512 * 1024
 # 读曲长（ffmpeg 读文件头）最多等这么久（秒）：在状态轮询里跑
 _PROBE_TIMEOUT = 3.0
 
+
+# 音箱来拉时最多等下载这么久；等不到回 503 让音箱再试，下载接着下（以前到点就把下了一半的删掉）
+_PROXY_WAIT_SEC = 120.0
+# 按文件头认出的格式 → 发给音箱的 Content-Type（服务器拒绝 HEAD 时只能靠这个）
+_FMT_CONTENT_TYPE = {
+    "mp3": "audio/mpeg", "wav": "audio/wav", "flac": "audio/flac", "ogg": "audio/ogg",
+    "m4a": "audio/mp4", "aac": "audio/aac", "wma": "audio/x-ms-wma",
+}
+# 估算曲长只写这么多到临时文件（FLAC / MP3 的曲长都在开头）；m4a 的信息可能在末尾，写整首
+_PROBE_HEAD_BYTES = 2 * 1024 * 1024
+
+
+def _probe_head_len(data) -> int:
+    """读曲长要写到临时文件的前多少字节；0 = 写整首（m4a 的信息可能在末尾，别的格式不认识）。
+    MP3 开头的 ID3 标签、FLAC 开头的元数据块里常带几 MB 的封面：跳过它们再多写 2MB"""
+    if len(data) < 10:
+        return 0
+    if bytes(data[:3]) == b"ID3":
+        size = 0
+        for b in bytes(data[6:10]):
+            size = (size << 7) | (b & 0x7F)        # syncsafe 整数
+        size += 10 + (10 if data[5] & 0x10 else 0)  # 头 10 字节，有尾巴再加 10
+        return size + _PROBE_HEAD_BYTES
+    if bytes(data[:4]) == b"fLaC":
+        pos = 4
+        while pos + 4 <= len(data):
+            hdr = data[pos]
+            pos += 4 + int.from_bytes(bytes(data[pos + 1:pos + 4]), "big")
+            if hdr & 0x80:                          # 最后一个元数据块
+                break
+        return pos + _PROBE_HEAD_BYTES
+    head = bytes(data[:4])
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        return _PROBE_HEAD_BYTES                   # 没标签的 MP3
+    return 0
 
 class MediaProxyMixin:
     """从 DeviceServer 拆出来的方法（原样搬过来），DeviceServer 继承它"""
@@ -288,6 +324,10 @@ class MediaProxyMixin:
         import re
         import tempfile
         data = buf.data
+        head = _probe_head_len(data)
+        if head:
+            # 曲长在文件开头：跳过封面等标签再写 2MB 就够（以前整首写进临时文件，几十 MB）
+            data = memoryview(data)[:head]
         fd, path = tempfile.mkstemp(prefix="miair_probe_")
         try:
             def write():
@@ -451,61 +491,99 @@ class MediaProxyMixin:
         try:
             while True:
                 await asyncio.sleep(60)  # 每 1 分钟检查一次
-                now = time.time()
-                
-                # 收集当前正在播放的 URL 集合（包括 next_uri）
-                active_urls = set()
-                for renderer in self.renderers.values():
-                    if renderer.current_uri:
-                        active_urls.add(renderer.current_uri)
-                    if renderer.next_uri:
-                        active_urls.add(renderer.next_uri)
-                
-                # 清理过时缓冲（创建超过 120 秒且已完成下载的）
-                to_remove = []
-                for bid, buf in self._media_buffers.items():
-                    if not buf.download_complete:
-                        continue
-                    # 跳过最近 120 秒内被代理访问过的缓冲（正在被流式传输）
-                    last_access = self._buffer_last_accessed.get(bid, 0)
-                    if last_access > 0 and (now - last_access) < 120:
-                        continue
-                    created = self._buffer_created_time.get(bid, 0)
-                    if created > 0 and (now - created) > 120:
-                        # 检查是否是当前播放的源 URL
-                        is_active = False
-                        source_url = buf.remote_url
-                        if source_url in active_urls:
-                            # 检查这个 buffer_id 是否是该 URL 的最新缓冲
-                            if self._url_to_buffer.get(source_url) == bid:
-                                is_active = True
-                        if not is_active:
-                            to_remove.append(bid)
-                
-                for bid in to_remove:
-                    self._remove_buffer(bid)
-                if to_remove:
-                    log.info(f"周期清理: 移除 {len(to_remove)} 个过时缓冲")
-                
-                # 原有的数量限制清理（也要跳过最近访问过的缓冲）
-                if len(self._media_buffers) > _MAX_BUFFERS // 2:
-                    ids = list(self._media_buffers.keys())
-                    to_remove = ids[:len(ids) - _MAX_BUFFERS // 2]
-                    for bid in to_remove:
-                        buf = self._media_buffers.get(bid)
-                        if not buf or not buf.download_complete:
-                            continue
-                        # 跳过最近被访问的缓冲
-                        la = self._buffer_last_accessed.get(bid, 0)
-                        if la > 0 and (now - la) < 120:
-                            continue
-                        self._remove_buffer(bid)
-                # 内存上限检查
-                self._cleanup_by_memory()
-                # 清理已完成的 background tasks
-                self._background_tasks = {t for t in self._background_tasks if not t.done()}
+                self._cleanup_once(time.time())
         except asyncio.CancelledError:
             pass
+
+    def _cleanup_once(self, now: float):
+        """定时清理的一轮"""
+        # 正在用的：各音箱当前 / 下一首的原曲、正在放的快进结果（以前快进结果过 2 分钟就被删，
+        # 音箱慢慢拉着的那份没了，重连 404，歌断掉；数据还在发，内存却不算了）
+        keep = self._protected_buffer_ids() | self._playing_seek_buffers()
+
+        # 收集当前正在播放的 URL 集合（包括 next_uri）
+        active_urls = set()
+        for renderer in self.renderers.values():
+            if renderer.current_uri:
+                active_urls.add(renderer.current_uri)
+            if renderer.next_uri:
+                active_urls.add(renderer.next_uri)
+
+        # 清理过时缓冲（创建超过 120 秒且已完成下载的）
+        to_remove = []
+        for bid, buf in self._media_buffers.items():
+            if bid in keep:
+                continue
+            if buf.error and buf.error != TOO_BIG:
+                # 下载失败的：过 2 分钟删掉（以前留着下了一半的数据，占着内存上限）
+                created = self._buffer_created_time.get(bid, 0)
+                if created > 0 and now - created > 120:
+                    to_remove.append(bid)
+                continue
+            if not buf.download_complete:
+                continue
+            # 跳过最近 120 秒内被代理访问过的缓冲（正在被流式传输）
+            last_access = self._buffer_last_accessed.get(bid, 0)
+            if last_access > 0 and (now - last_access) < 120:
+                continue
+            created = self._buffer_created_time.get(bid, 0)
+            if created > 0 and (now - created) > 120:
+                # 检查是否是当前播放的源 URL
+                is_active = False
+                source_url = buf.remote_url
+                if source_url in active_urls:
+                    # 检查这个 buffer_id 是否是该 URL 的最新缓冲
+                    if self._url_to_buffer.get(source_url) == bid:
+                        is_active = True
+                if not is_active:
+                    to_remove.append(bid)
+
+        for bid in to_remove:
+            self._remove_buffer(bid)
+        if to_remove:
+            log.info(f"周期清理: 移除 {len(to_remove)} 个过时缓冲")
+
+        # 原有的数量限制清理（也要跳过最近访问过的缓冲）
+        if len(self._media_buffers) > _MAX_BUFFERS // 2:
+            ids = list(self._media_buffers.keys())
+            to_remove = ids[:len(ids) - _MAX_BUFFERS // 2]
+            for bid in to_remove:
+                buf = self._media_buffers.get(bid)
+                if not buf or not buf.download_complete or bid in keep:
+                    continue
+                # 跳过最近被访问的缓冲
+                la = self._buffer_last_accessed.get(bid, 0)
+                if la > 0 and (now - la) < 120:
+                    continue
+                self._remove_buffer(bid)
+        # 内存上限检查
+        self._cleanup_by_memory()
+        # 清理已完成的 background tasks
+        self._background_tasks = {t for t in self._background_tasks if not t.done()}
+
+    def _note_media_started(self, token: str, udn: str):
+        """这个地址第一次开始给音箱发数据：告诉播放器从现在开始算进度
+        （等下载、转码耽误的那几秒不算，不然计时比声音快，快放完时把歌尾切掉）"""
+        started = getattr(self, "_started_tokens", None)
+        if started is None:
+            started = self._started_tokens = OrderedDict()
+        if token in started:
+            return
+        started[token] = True
+        while len(started) > 1000:
+            started.popitem(last=False)          # 只丢最老的
+        r = getattr(self, "renderers", {}).get(udn) if udn else None
+        # 只认这首歌的：切了歌以后音箱才来拉上一首的地址，不能把新歌的计时挪了
+        entry = self._proxy_tokens.get(token)
+        buf = self._media_buffers.get(entry[0]) if entry else None
+        if r is None or buf is None or getattr(r, "current_uri", None) != buf.remote_url:
+            return
+        fn = getattr(r, "on_media_started", None)
+        if fn:
+            try:
+                fn()
+            except Exception as e:
+                log.warning(f"通知播放器开始发数据出错: {e}")
 
     def abort_proxy_for_renderer(self, udn: str):
         """立即中止指定渲染器的所有活跃代理连接，并屏蔽后续重连请求"""
@@ -557,18 +635,25 @@ class MediaProxyMixin:
             f"代理请求: base_offset={base_offset}, "
             f"下载进度={buf.downloaded_size}/{buf.total_size or '?'}")
 
-        # 检查是否需要转码（不支持无损格式的音箱）
+        # 等待下载完成（等不到也不删：回 503 让音箱再来，下载接着下）
+        await buf.wait_for_completion(timeout=_PROXY_WAIT_SEC, abort=False)
+        if buf.error == TOO_BIG:
+            raise web.HTTPFound(buf.remote_url)    # 太大的不缓冲：让音箱直接去原地址拉
+        if not buf.error and not buf.download_complete:
+            log.warning(f"代理请求：{_PROXY_WAIT_SEC:.0f} 秒还没下完，让音箱等会儿再来")
+            return web.Response(status=503, headers={"Retry-After": "5"}, text="Downloading")
+        # 下完了再看格式：按文件头认（服务器拒绝 HEAD 时 Content-Type 只是默认的 mp3），
+        # 再决定要不要转码（以前下完之前就按默认类型判断了）
+        if buf.download_complete and not buf._converted:
+            ct = _FMT_CONTENT_TYPE.get(self._detect_audio_format(bytes(buf.data[:64])))
+            if ct:
+                buf.content_type = ct
         needs_conversion = False
         if udn and not buf._converted:
             renderer = self.renderers.get(udn)
             if renderer and renderer.speaker:
                 speaker = renderer.speaker.speaker
                 needs_conversion = speaker.needs_audio_conversion(buf.content_type)
-
-        # 等待下载完成
-        await buf.wait_for_completion(timeout=120)
-        if buf.error == TOO_BIG:
-            raise web.HTTPFound(buf.remote_url)    # 太大的不缓冲：让音箱直接去原地址拉
         
         # 如果需要转码，一次性转为 WAV 再提供服务（WAV转码极快，几乎无感）
         if needs_conversion:
@@ -586,6 +671,7 @@ class MediaProxyMixin:
         # 以前读进内存再复制一份 bytearray，40MB 的 FLAC 转出来峰值 160MB，128MB 的容器扛不住
         wav_path = buf._wav_path
         if wav_path and base_offset == 0 and os.path.exists(wav_path):
+            self._note_media_started(token, udn)
             return web.FileResponse(wav_path, headers={"Content-Type": "audio/wav"})
 
         data = buf.data
@@ -630,16 +716,21 @@ class MediaProxyMixin:
         # 用 memoryview 切片发，不再每块复制两次（data[a:b] 一次、bytes() 一次）。
         # 发的时候 data 不会被原地改：只有下完的缓冲才发，之后清理/转码都是换新对象
         mv = memoryview(data)
+        self._note_media_started(token, udn)
         try:
             await response.prepare(request)
             pos = actual_start
             end = actual_start + content_length
+            n_chunks = 0
             while pos < end:
                 chunk_end = min(pos + 65536, end)
                 chunk = mv[pos:chunk_end]
                 await response.write(chunk)
                 bytes_sent += len(chunk)
                 pos = chunk_end
+                n_chunks += 1
+                if n_chunks % 16 == 0:       # 每 1MB 记一次“还在用”，慢慢拉的不会被定时清理删掉
+                    self._buffer_last_accessed[buffer_id] = time.time()
             await response.write_eof()
             return response
         except asyncio.CancelledError:
@@ -664,7 +755,7 @@ class MediaProxyMixin:
     ) -> web.StreamResponse:
         """不使用转换的代理处理（回退方案）"""
         # 等待下载完成
-        await buf.wait_for_completion(timeout=120)
+        await buf.wait_for_completion(timeout=_PROXY_WAIT_SEC, abort=False)
         if buf.error == TOO_BIG:
             raise web.HTTPFound(buf.remote_url)    # 太大的不缓冲：让音箱直接去原地址拉
         if buf.error or not buf.download_complete:

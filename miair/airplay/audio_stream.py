@@ -62,6 +62,10 @@ _GAP_KEEP_SEC = 0.1
 _GAP_SETTLE_SEC = 2.0
 
 
+# 落后这么多才算“音箱卡住了”、不追：一阵一阵拉流的音箱两次之间常隔零点几秒到一秒多，照常补
+_GAP_STALL_SEC = 2.0
+
+
 def gap_fill_span(now: float, last_rx: float, filled_upto: float | None,
                   bps: int, frame: int) -> tuple[int, float | None]:
     """断档时这一次该补多少字节静音，回 (字节数, 补到哪个时间点)。
@@ -69,7 +73,7 @@ def gap_fill_span(now: float, last_rx: float, filled_upto: float | None,
     一口气补几秒静音会全塞进音箱，这截不在队列里，加速、扔旧都管不到，之后声音一直晚那么多。
     这时从“现在往前一个补静音间隔”接着补"""
     start = last_rx if filled_upto is None else filled_upto
-    if now - start > 2 * _GAP_FILL_SEC:
+    if now - start > _GAP_STALL_SEC:
         start = max(start, now - _GAP_FILL_SEC)
     n = int((now - start) * bps) // frame * frame
     if n <= 0:

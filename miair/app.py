@@ -115,6 +115,7 @@ class MiAir:
 
     async def restart_services(self, force: bool = False):
         async with self._restart_lock:
+            self._restart_holder = asyncio.current_task()
             if self._stopping:
                 return
             key = self.restart_key()
@@ -157,6 +158,7 @@ class MiAir:
         """程序刚启动时起 DLNA / AirPlay。拿着重启锁：网页先开起来了，这时点保存，
         后台重启要等启动做完再看要不要重启，不能两套一起起（抢端口，旧的那套没人管）"""
         async with self._restart_lock:
+            self._restart_holder = asyncio.current_task()
             key = self.restart_key()
             if self._should_run():
                 await self._start_dlna_services()
@@ -225,6 +227,8 @@ class MiAir:
 
     # 取设备列表连续出错几次才重启（网络抖一下不重启）
     _DEVICE_CHECK_MAX_ERRORS = 3
+    # 正在放时最多跳过定时检查多久
+    _PLAYING_SKIP_MAX_SEC = 1800
 
     async def _periodic_device_check(self):
         """每分钟自主检查设备列表：启动超过 5 分钟后，列表真的空了就重启；
@@ -232,6 +236,7 @@ class MiAir:
         import time
         start_time = time.time()
         errors = 0
+        playing_since = 0.0     # 从什么时候起一直“在放”（跳过检查）
         while True:
             await asyncio.sleep(60)
 
@@ -252,10 +257,16 @@ class MiAir:
             uptime = time.time() - start_time
             if uptime < 300:
                 continue
-            # 正在放：外网断一会儿音箱照样能放本机的流，重启反而把歌断了
+            # 正在放：外网断一会儿音箱照样能放本机的流，重启反而把歌断了。
+            # 但“在放”只是本机以为的：小米云坏了的话可能一直显示在放，最多跳过 30 分钟
             if self.any_playing():
-                errors = 0
-                continue
+                if not playing_since:
+                    playing_since = time.time()
+                if time.time() - playing_since < self._PLAYING_SKIP_MAX_SEC:
+                    errors = 0
+                    continue
+            else:
+                playing_since = 0.0
 
             reason = ""
             try:
@@ -532,17 +543,19 @@ class MiAir:
         self._stopping = True
         got = False
         try:
-            await asyncio.wait_for(self._restart_lock.acquire(), timeout=8.0)
+            # Docker 停容器只给 10 秒，后面还要关广播、网页、写监控：最多等 4 秒
+            await asyncio.wait_for(self._restart_lock.acquire(), timeout=4.0)
             got = True
         except asyncio.TimeoutError:
-            log.warning("后台重启 8 秒还没做完，取消它直接关")
-            t = self._restart_task
-            if t and not t.done():
-                t.cancel()
-                try:
-                    await t
-                except (asyncio.CancelledError, Exception):
-                    pass
+            log.warning("后台重启 4 秒还没做完，取消它直接关")
+            # 取消正拿着锁的那个（不一定是最后排的那个）；排着的看到 _stopping 自己退出
+            for t in {getattr(self, "_restart_holder", None), self._restart_task}:
+                if t and not t.done() and t is not asyncio.current_task():
+                    t.cancel()
+                    try:
+                        await t
+                    except (asyncio.CancelledError, Exception):
+                        pass
         try:
             await self._stop_dlna_services()
             if self.airplay_manager:

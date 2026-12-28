@@ -392,17 +392,31 @@ def test_play_unknown_duration_no_ratio_seek():
 
 # ---------------------------------------------------------------- 4. WAV 不放内存
 
+def _make_alac(seconds=3):
+    """要转码的格式（ALAC 的 m4a；镜像里的 ffmpeg 能编 ALAC）。代理按文件头认格式，
+    拿 mp3 冒充“未知类型”会被认出来、不转"""
+    d = tempfile.mkdtemp(prefix="miair_t_")
+    p = os.path.join(d, "a.m4a")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    f"sine=frequency=440:duration={seconds}", "-ac", "2", "-ar", "44100",
+                    "-c:a", "alac", p], check=True)
+    with open(p, "rb") as f:
+        data = f.read()
+    shutil.rmtree(d, ignore_errors=True)
+    return data
+
+
 def test_wav_served_from_file_not_memory():
     """要转 WAV 的音箱：转好的 WAV 放临时文件发（支持 Range），内存里还是原来的数据"""
-    src = _make_audio(3)
+    src = _make_alac(3)
 
     async def run():
         srv, r, sp = _setup()
         sp.speaker.needs_audio_conversion = lambda ct: True
-        # content_type 写成未知类型，让它走转 WAV（mp3/wav 类型的不转）
-        buf = _done_buf("http://192.0.2.1/a.flac", src, ct="application/octet-stream")
+        # 服务器没给类型：按文件头认出是 m4a，要转 WAV（mp3/wav 的不转）
+        buf = _done_buf("http://192.0.2.1/a.m4a", src, ct="application/octet-stream")
         srv._media_buffers["b1"] = buf
-        srv._url_to_buffer["http://192.0.2.1/a.flac"] = "b1"
+        srv._url_to_buffer["http://192.0.2.1/a.m4a"] = "b1"
         srv._proxy_tokens["tok"] = ("b1", 0, UDN)
         client = await _client(srv.app)
         try:
