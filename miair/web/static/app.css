@@ -689,3 +689,50 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 .row.bark-row[hidden] { display: none; }
 .row-desc.tip-ok { color: var(--green); }
 .row-desc.tip-error { color: var(--red); }
+
+/* ---------- 运行监控：电脑、平板上是顶部按钮 + 弹窗，手机上是卡片 ---------- */
+.mon-btn { display: none; position: relative; }
+.mon-btn .fold-dot { position: absolute; top: 7px; left: 22px; width: 7px; height: 7px; margin: 0;
+    box-shadow: 0 0 0 2px var(--surface-solid); }
+.mon-btn .fold-dot:not(.ok):not(.bad) { display: none; }
+.mon-modal .modal { max-width: 880px; padding: 22px 24px 20px; }
+.mon-modal .modal { position: relative; }
+.mon-modal .mon-head { position: absolute; top: 20px; right: 66px; padding: 0; }   /* 时间范围放到标题那一行，和关闭键挨着 */
+.mon-modal .group.mon { box-shadow: none; border: 1px solid var(--border); }
+.mon-modal .mon-tabs { padding: 12px 12px 10px; }
+.mon-modal .mon-chart { height: 240px; }
+.mon-modal .mon-events { max-height: 360px; overflow-y: auto; }
+.mon-modal .group-note { padding: 10px 4px 0; }
+@media (min-width: 880px) {
+    .mon-btn { display: inline-flex; }
+    #mon-section { display: none; }
+}
+
+/* 诊断：一句句人话 */
+.mon-report { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; }
+.mon-verdict { font-size: 15px; font-weight: 600; padding: 2px 4px 4px; }
+.mon-verdict.ok { color: var(--green); }
+.mon-verdict.warn { color: var(--mon-warn); }
+.mon-verdict.bad { color: var(--mon-bad); }
+.mon-finding {
+    display: flex; align-items: flex-start; gap: 10px; width: 100%; text-align: left; cursor: pointer;
+    border: none; border-radius: 12px; padding: 10px 12px; background: var(--surface-2); color: var(--text); font: inherit;
+}
+.mon-finding:hover { background: var(--border); }
+.mon-finding .ic {
+    flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%; margin-top: 1px;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: #fff;
+}
+.mon-finding.ok .ic { background: var(--green); }
+.mon-finding.warn .ic { background: var(--mon-warn); }
+.mon-finding.bad .ic { background: var(--mon-bad); }
+.mon-finding .tx { flex: 1; min-width: 0; font-size: 13.5px; line-height: 1.5; color: var(--text-secondary); }
+.mon-finding .tx b { display: block; font-size: 14.5px; font-weight: 600; color: var(--text); }
+.mon-finding .tx .d { display: block; }
+.mon-finding .go { flex-shrink: 0; font-size: 20px; line-height: 20px; color: var(--text-muted); }
+/* 手机上正常的几条只留一行，问题和注意的写全 */
+#mon-fold-body .mon-finding.ok .tx .d { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mon-modal .group-note { display: none; }
+#mon-fold-body .mon-report { padding: 0 12px; }
+.mon-modal .mon-report { display: grid; grid-template-columns: 1fr 1fr; }
+.mon-modal .mon-verdict { grid-column: 1 / -1; }

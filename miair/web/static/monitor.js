@@ -93,7 +93,23 @@
         }
     }
 
-    const isOpen = () => { const f = $('mon-fold'); return !f || f.open; };
+    // 电脑、平板（和页面两栏的分界一样宽）：监控在弹窗里；手机：在能收起的卡片里。同一份内容搬来搬去
+    const wide = window.matchMedia ? window.matchMedia('(min-width: 880px)') : { matches: false };
+    function place() {
+        const box = wide.matches ? $('mon-modal-body') : $('mon-fold-body'), c = $('mon-content');
+        if (box && c && c.parentNode !== box) box.appendChild(c);
+    }
+    const isOpen = () => {
+        if (wide.matches) { const m = $('modal-monitor'); return !!m && m.classList.contains('active'); }
+        const f = $('mon-fold'); return !f || f.open;
+    };
+    window.openMonitorModal = () => {
+        place();
+        $('modal-monitor').classList.add('active');
+        if (data) render();
+        load();
+    };
+    window.closeMonitorModal = () => { $('modal-monitor').classList.remove('active'); hideHover(); };
 
     // 收起时标题右边：shairport 内存 + 这段时间出过的事
     function renderHint() {
@@ -111,17 +127,108 @@
         el.textContent = 'shairport ' + mb(c.shairport_mb) + ' · ' + (bits.length ? bits.slice(0, 2).join(' · ') + (bits.length > 2 ? ' 等' : '') : '一切正常');
         el.title = '近 ' + span + '：' + (bits.length ? bits.join('，') : '一切正常');
         el.classList.toggle('bad', killed > 0);
-        const dot = $('dot-mon');
-        if (dot) { dot.classList.toggle('bad', bits.length > 0); dot.classList.toggle('ok', !bits.length); }
+        for (const dot of [$('dot-mon'), $('dot-mon-btn')]) {
+            if (dot) { dot.classList.toggle('bad', bits.length > 0); dot.classList.toggle('ok', !bits.length); }
+        }
+        if ($('btn-monitor')) $('btn-monitor').title = '运行监控 · ' + el.title;
     }
 
     function render() {
+        renderReport();
         renderTiles();
-        for (const p of document.querySelectorAll('#mon-section .mon-pane')) p.hidden = p.dataset.tab !== tab;
+        for (const p of document.querySelectorAll('#mon-content .mon-pane')) p.hidden = p.dataset.tab !== tab;
         hideHover();
         const c = CHARTS.find((x) => x.id === tab);
         if (c) { renderLegend(c); renderChart(c); renderSub(c.id); }
         else { renderChips(); renderEvents(); }
+    }
+
+    // ---- 诊断：把数字翻成一句句人话，哪里有问题、可能是什么原因 ----
+    // 每条：{ lv: 'ok' | 'warn' | 'bad', title, text, go: 点了去哪（tab 名，或 'ev:种类'） }
+    const BUSY_HOST = 70;          // 整台机器 CPU 到这个数算忙
+    const LAG_WARN = 1.5;          // 积压到这么多秒，声音会明显晚
+    function nearSample(S, t) {
+        let best = null;
+        for (const s of S) if (!best || Math.abs(s[F.T] - t) < Math.abs(best[F.T] - t)) best = s;
+        return best && Math.abs(best[F.T] - t) <= 120 ? best : null;
+    }
+    function diagnose(d) {
+        const out = [], n = d.counts || {}, c = d.current || {}, S = d.samples || [], E = d.events || [];
+        const span = d.hours >= 72 ? '3 天' : d.hours + ' 小时';
+        const last = (kinds) => { const e = E.filter((x) => kinds.includes(x[1])).pop(); return e ? fmtTime(e[0], d.hours > 24) : ''; };
+        // 1. 意外退出 / 被杀
+        const crash = n.crash || 0, oom = n.oom || 0;
+        if (crash || oom) {
+            let t = (crash ? '意外退出 ' + crash + ' 次' : '') + (crash && oom ? '，' : '') + (oom ? '容器内存满被系统杀 ' + oom + ' 次' : '') +
+                '，最近一次 ' + last(['crash', 'oom']) + '。当时正在放的会断几秒，之后自动恢复。';
+            if (oom) t += '内存上限 ' + mb(d.limit_mb) + '，不够的话把上限调大。';
+            out.push({ lv: 'bad', title: 'shairport 断过', text: t, go: 'ev:' + (oom ? 'oom' : 'crash') });
+        }
+        // 2. 账号
+        if (n.login_fail) out.push({ lv: 'bad', title: '小米账号登录失败', text: n.login_fail + ' 次，最近 ' + last(['login_fail']) + '。音箱可能控制不了，到右上角「小米账号」重新扫码。', go: 'ev:login_fail' });
+        // 3. 卡顿：看当时机器忙不忙、积压多不多，猜原因
+        const st = E.filter((e) => e[1] === 'stutter');
+        if (st.length) {
+            let busy = 0, lag = 0;
+            for (const e of st) {
+                const s = nearSample(S, e[0]);
+                if (!s) continue;
+                if (s[F.HOST] != null && s[F.HOST] >= BUSY_HOST) busy++;
+                else if (s[F.LAG] != null && s[F.LAG] >= LAG_WARN) lag++;
+            }
+            const why = busy ? '其中 ' + busy + ' 次当时整台机器很忙（CPU ≥ ' + BUSY_HOST + '%），多半是服务器上别的程序抢了资源。'
+                : lag ? '其中 ' + lag + ' 次当时声音积压很多，音箱拉得慢，多半是 Wi-Fi 信号或音箱那边的问题。'
+                : '当时机器不忙、积压也不多，多半是 Wi-Fi 一下子不稳。';
+            out.push({ lv: st.length >= 3 ? 'bad' : 'warn', title: '卡顿 ' + st.length + ' 次', text: '最近一次 ' + last(['stutter']) + '。' + why, go: 'ev:stutter' });
+        }
+        // 4. 内存
+        const grow = d.grow_mb_per_hour, thr = d.threshold_mb, restarts = n.mem_restart || 0;
+        let cgMax = null;
+        for (const s of S) if (s[F.CG] != null) cgMax = Math.max(cgMax || 0, s[F.CG]);
+        const full = d.limit_mb && cgMax != null && cgMax >= d.limit_mb * 0.85;
+        let mt = 'shairport 现在 ' + mb(c.shairport_mb) + (grow != null ? '，播放时每小时涨 ' + grow + 'M' : '') +
+            '；没在放时超过 ' + thr + 'M 会自动重启' + (restarts ? '（这段重启了 ' + restarts + ' 次，正常保养）' : '') + '。';
+        if (full) mt = '整个容器最多用到 ' + mb(cgMax) + ' / ' + mb(d.limit_mb) + '，快满了，满了会被系统杀掉。' + mt;
+        out.push({ lv: full ? 'warn' : 'ok', title: full ? '内存偏紧' : '内存正常', text: mt, go: 'mem' });
+        // 5. 延迟
+        const lg = d.backlog;
+        if (lg) {
+            const hi = lg.max >= LAG_WARN;
+            out.push({ lv: hi ? 'warn' : 'ok', title: hi ? '声音积压偏多' : '延迟正常',
+                text: '播放时积压平均 ' + sec(lg.avg) + '、最多 ' + sec(lg.max) + (hi ? '，积压多时声音会比画面晚，通常是音箱拉得慢。' : '。音箱自己另有 2～3 秒缓冲，这里看不到。'), go: 'lag' });
+        }
+        // 6. CPU
+        const hc = d.host_cpu, mc = d.cpu;
+        if (hc || mc) {
+            const busy = (hc && hc.avg >= 60) || (mc && mc.max >= 50);
+            out.push({ lv: busy ? 'warn' : 'ok', title: busy ? 'CPU 偏忙' : 'CPU 正常',
+                text: 'miair 平均 ' + pct(mc && mc.avg) + '、最高 ' + pct(mc && mc.max) + '；整台机器平均 ' + pct(hc && hc.avg) + '、最高 ' + pct(hc && hc.max) + '。' +
+                    (busy ? '机器忙的时候容易卡顿。' : ''), go: 'cpu' });
+        }
+        // 7. 其他小毛病
+        const minor = [['cloud_fail', '小米云出错'], ['mdns', '手机搜不到、重新广播'], ['nqptp', '对时程序重新拉起'], ['error', '其他出错']]
+            .filter(([k]) => n[k]);
+        if (minor.length) {
+            out.push({ lv: minor.some(([k]) => n[k] >= 3) ? 'warn' : 'ok', title: '偶尔出错',
+                text: minor.map(([k, name]) => name + ' ' + n[k] + ' 次').join('，') + '。都会自动重试，偶尔几次不影响；一直出现再看事件。', go: 'ev:' + minor[0][0] });
+        }
+        if (!S.length) return [{ lv: 'ok', title: '还没有数据', text: '每分钟记一次，等几分钟再来看。', go: 'mem' }];
+        const order = { bad: 0, warn: 1, ok: 2 };
+        return out.sort((a, b) => order[a.lv] - order[b.lv]).map((x) => Object.assign(x, { span }));
+    }
+    function renderReport() {
+        const box = $('mon-report');
+        if (!box) return;
+        const items = diagnose(data);
+        const bad = items.filter((x) => x.lv === 'bad').length, warn = items.filter((x) => x.lv === 'warn').length;
+        const span = data.hours >= 72 ? '3 天' : data.hours + ' 小时';
+        const head = bad ? '近 ' + span + '有 ' + bad + ' 个问题' + (warn ? '、' + warn + ' 个要注意' : '')
+            : warn ? '近 ' + span + '大体正常，' + warn + ' 个要注意' : '近 ' + span + '一切正常';
+        const icon = { ok: '✓', warn: '!', bad: '✕' };
+        box.innerHTML = '<div class="mon-verdict ' + (bad ? 'bad' : warn ? 'warn' : 'ok') + '">' + esc(head) + '</div>' +
+            items.map((x) => '<button type="button" class="mon-finding ' + x.lv + '" data-go="' + esc(x.go) + '">' +
+                '<span class="ic" aria-hidden="true">' + icon[x.lv] + '</span><span class="tx"><b>' + esc(x.title) + '</b><span class="d">' + esc(x.text) + '</span></span>' +
+                '<span class="go" aria-hidden="true">›</span></button>').join('');
     }
 
     // ---- 上面的数字 ----
@@ -347,12 +454,31 @@
     // ---- 启动 ----
     function initMonitor() {
         if (!$('mon-section')) return;
+        place();
+        if ($('btn-monitor')) $('btn-monitor').addEventListener('click', window.openMonitorModal);
+        const onWide = () => {
+            if (!wide.matches && $('modal-monitor')) $('modal-monitor').classList.remove('active');   // 窗口拉窄了就关掉弹窗
+            place();
+            if (data && isOpen()) render();
+        };
+        if (wide.addEventListener) wide.addEventListener('change', onWide);
         $('mon-tabs').addEventListener('click', (ev) => {
             const b = ev.target.closest('button[data-tab]');
             if (!b || b.dataset.tab === tab) return;
             tab = b.dataset.tab;
             try { localStorage.setItem('miair-mon-tab', tab); } catch (e) { /* 同上 */ }
             if (data) render();
+        });
+        $('mon-report').addEventListener('click', (ev) => {
+            const b = ev.target.closest('button[data-go]');
+            if (!b) return;
+            const [t, kind] = b.dataset.go.split(':');
+            tab = t;
+            try { localStorage.setItem('miair-mon-tab', tab); } catch (e) { /* 同上 */ }
+            if (kind) { onlyKind = kind; listN = LIST_STEP; }
+            render();
+            const pane = document.querySelector('#mon-content .mon-pane[data-tab="' + tab + '"]');
+            if (pane && pane.scrollIntoView) pane.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
         });
         $('mon-chips').addEventListener('click', (ev) => {
             const b = ev.target.closest('button[data-kind]');
@@ -400,5 +526,5 @@
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initMonitor);
     else initMonitor();
-    window._miairMonitor = { load, render: () => data && render() };
+    window._miairMonitor = { load, render: () => data && render(), diagnose };
 })();

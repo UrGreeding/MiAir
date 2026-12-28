@@ -1135,6 +1135,7 @@
         'modal-account': () => closeAccountModal(),
         'modal-web-login': () => closeWebLoginModal(),
         'modal-update': () => closeUpdateModal(),
+        'modal-monitor': () => window.closeMonitorModal && window.closeMonitorModal(),
     };
     function _modalDirty(id) {
         const val = k => (document.getElementById(k) || {}).value || '';
