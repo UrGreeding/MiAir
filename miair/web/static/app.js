@@ -1174,12 +1174,73 @@
             const m = ov.querySelector('.modal');
             if (on) {
                 ov._opener = document.activeElement;
+                // 电脑上从打开它的按钮那里放大出来（手机是从底下滑上来，样式里定）
+                const o = ov._opener;
+                if (o && o !== document.body && o.getBoundingClientRect && !_isSheet()) {
+                    const a = o.getBoundingClientRect(), b = m.getBoundingClientRect();
+                    m.style.transformOrigin = Math.round(a.left + a.width / 2 - b.left) + 'px ' + Math.round(a.top + a.height / 2 - b.top) + 'px';
+                } else {
+                    m.style.transformOrigin = '';
+                }
                 m.setAttribute('tabindex', '-1');
                 requestAnimationFrame(() => m.focus({ preventScroll: true }));
             } else if (ov._opener && ov._opener.isConnected && ov._opener !== document.body) {
                 ov._opener.focus({ preventScroll: true });
             }
         }).observe(ov, { attributes: true, attributeFilter: ['class'] });
+    });
+    // ---- 手机上的弹窗：按住顶部往下拉关（apple-design：跟手、往上拉有阻力、按松手速度算会停在哪） ----
+    const _sheetMQ = window.matchMedia ? window.matchMedia('(max-width: 480px)') : null;
+    function _isSheet() { return !!(_sheetMQ && _sheetMQ.matches); }
+    // 越拉越拉不动：真东西停下来之前会先慢下来
+    function _rubberband(over, dim, c = 0.55) { return (over * dim * c) / (dim + c * Math.abs(over)); }
+    // 按松手速度（px/s）算还会往前滑多远，和 iOS 滚动减速一样
+    function _project(v, d = 0.998) { return (v / 1000) * d / (1 - d); }
+    if (typeof document.querySelectorAll === 'function') document.querySelectorAll('.modal-overlay').forEach(ov => {
+        const m = ov.querySelector && ov.querySelector('.modal');
+        const head = m && m.querySelector('.modal-header');
+        if (!head || !head.addEventListener) return;
+        let drag = null, raf = 0;
+        const paint = y => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { m.style.transform = 'translateY(' + y + 'px)'; }); };
+        head.addEventListener('pointerdown', e => {
+            if (!_isSheet() || (e.button && e.button > 0) || e.target.closest('button, input, select, a')) return;
+            drag = { id: e.pointerId, y0: e.clientY, h: m.offsetHeight, y: 0, hist: [[e.timeStamp, 0]] };
+            head.setPointerCapture(e.pointerId);
+            m.classList.add('dragging');                 // 拉的时候不走过渡，1:1 跟手
+        });
+        head.addEventListener('pointermove', e => {
+            if (!drag || e.pointerId !== drag.id) return;
+            const dy = e.clientY - drag.y0;
+            drag.y = dy >= 0 ? dy : -_rubberband(-dy, drag.h);
+            drag.hist.push([e.timeStamp, drag.y]);
+            if (drag.hist.length > 6) drag.hist.shift();
+            paint(drag.y);
+        });
+        const end = (e, cancelled) => {
+            if (!drag || e.pointerId !== drag.id) return;
+            const d = drag; drag = null;
+            cancelAnimationFrame(raf);
+            // 松手时的速度：最后一下移动离松手超过 80ms 就算停住了（速度 0，弹回）；
+            // 否则看最后一下之前 100ms 内移动了多少
+            const [t1, y1] = d.hist[d.hist.length - 1];
+            const recent = d.hist.filter(([t]) => t1 - t <= 100);
+            const [t0, y0] = recent[0];
+            const v = (e.timeStamp - t1 > 80 || t1 - t0 <= 0) ? 0 : (y1 - y0) / (t1 - t0) * 1000;   // px/s，往下为正
+            const landing = d.y + _project(v);
+            m.style.transform = 'translateY(' + d.y + 'px)';
+            m.classList.remove('dragging');
+            // 接着手指的速度走完剩下的路：快甩就短，慢放就长（0.15～0.34 秒）
+            // 和另外几个 App 的窗口一样：停住松手弹回，往下甩才关（甩的力度按落点算，轻轻一拨不算）
+            const goClose = !cancelled && d.y > 0 && v > 150 && landing > d.h * 0.3;
+            const rest = goClose ? d.h - d.y : Math.abs(d.y);
+            const dur = Math.abs(v) > 50 ? Math.min(0.34, Math.max(0.15, rest / Math.abs(v))) : 0.34;
+            m.style.transitionDuration = dur + 's';
+            if (goClose) requestCloseModal(ov.id);       // 写了没保存的照样先问“放弃修改？”
+            m.style.transform = '';                      // 关了就滑到底，没关就弹回原位，都从现在的位置接着走
+            setTimeout(() => { m.style.transitionDuration = ''; }, dur * 1000 + 50);
+        };
+        head.addEventListener('pointerup', e => end(e, false));
+        head.addEventListener('pointercancel', e => end(e, true));
     });
     const _FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     document.addEventListener('keydown', e => {
