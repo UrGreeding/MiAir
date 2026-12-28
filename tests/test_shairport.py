@@ -729,3 +729,71 @@ def test_stream_type_matched_by_keyword():
     for raw, want in (("Realtime Audio", "看视频"), ("buffered", "听歌"), ("Buffered Audio Stream", "听歌"), ("", "")):
         srv.stream_type = raw
         assert srv.source_label() == want, (raw, srv.source_label())
+
+
+# ---- 刚开机 nqptp 还没准备好：先等它，不让 shairport 起来就退出 ----
+# .10 2026-12-28 16:14：容器刚起来 1 秒内就起 shairport，报 “NQPTP service ... does not seem to be
+# initialised” 退出，2 秒后自己好了，但被记成一次“意外退出”、发了通知。
+
+def _udp_table(ports):
+    head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    rows = "".join(f"   {i}: 0100007F:{p:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 {100 + i}\n"
+                   for i, p in enumerate(ports))
+    return head + rows
+
+
+def test_nqptp_ready_by_control_port():
+    with tempfile.TemporaryDirectory() as d:
+        open(os.path.join(d, "udp"), "w").write(_udp_table([319, 320]))
+        assert not sp.nqptp_ready(d), "只绑了 319/320，控制端口还没好"
+        open(os.path.join(d, "udp"), "w").write(_udp_table([319, 320, 9000]))
+        assert sp.nqptp_ready(d)
+        os.remove(os.path.join(d, "udp"))
+        open(os.path.join(d, "udp6"), "w").write(_udp_table([9000]))
+        assert sp.nqptp_ready(d), "只在 udp6 里也算"
+    assert not sp.nqptp_ready("/no/such/net")
+
+
+def test_start_waits_for_nqptp_before_spawn():
+    """nqptp 在跑但还没准备好：start() 要等它好了才起 shairport。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        srv = sp.ShairportAirPlayServer("127.0.0.1", "假音箱", conf_dir=tmp)
+        state = {"ready": False, "checks": 0, "spawn_ready": None}
+
+        def fake_ready(*a, **k):
+            state["checks"] += 1
+            if state["checks"] >= 4:
+                state["ready"] = True
+            return state["ready"]
+
+        old = (sp.nqptp_running, sp.nqptp_ready)
+        sp.nqptp_running = lambda *a, **k: True
+        sp.nqptp_ready = fake_ready
+        srv._spawn_safe = lambda: state.__setitem__("spawn_ready", state["ready"])
+        srv._meta_loop = srv._watch_loop = srv._mdns_loop = lambda: None
+
+        async def run():
+            await srv.start()
+            await srv.stop()
+        try:
+            asyncio.run(run())
+        finally:
+            sp.nqptp_running, sp.nqptp_ready = old
+        assert state["spawn_ready"] is True, f"nqptp 还没准备好就起了 shairport: {state}"
+
+
+def test_wait_nqptp_ready_gives_up():
+    """一直没准备好：最多等 timeout 秒就放行；nqptp 根本没在跑就不等。"""
+    slept = []
+    old = (sp.nqptp_running, sp.nqptp_ready)
+    try:
+        sp.nqptp_running = lambda *a, **k: True
+        sp.nqptp_ready = lambda *a, **k: False
+        t0 = time.monotonic()
+        assert sp.wait_nqptp_ready(timeout=0.3, sleep=lambda s: (slept.append(s), time.sleep(s))) is False
+        assert 0.25 <= time.monotonic() - t0 < 2, "没按时放行"
+        sp.nqptp_running = lambda *a, **k: False
+        slept.clear()
+        assert sp.wait_nqptp_ready(timeout=5, sleep=slept.append) is False and not slept
+    finally:
+        sp.nqptp_running, sp.nqptp_ready = old

@@ -83,6 +83,8 @@ SILENT_PEAK = 64
 RESTART_BACKOFF_SEC = 2.0       # shairport 意外退出后等多久重启，连续出事按次数加倍（最多 30 秒）
 RESTART_RESET_SEC = 60.0        # 重启后正常跑满这么久，次数清零
 MDNS_FIRST_CHECK_SEC = 10.0
+NQPTP_CONTROL_PORT = 9000      # nqptp 最后才绑本机的这个控制端口，绑好了才算准备好
+NQPTP_READY_WAIT_SEC = 5.0      # 启动 shairport 前最多等 nqptp 这么久
 NQPTP_CHECK_SEC = 60.0          # 多久看一次 nqptp 还在不在（没了就拉起来）
 MDNS_RETRY_SEC = 10.0
 MDNS_CHECK_EVERY_SEC = 300.0
@@ -131,6 +133,37 @@ def tcp_established_on(port: int, proc_root: str = "/proc") -> bool:
         except OSError:
             continue
     return False
+
+
+def nqptp_ready(proc_net: str = "/proc/net") -> bool:
+    """nqptp 绑好本机控制端口（9000）才算准备好。容器刚起来时它还在初始化，这时候起 shairport
+    会报 “NQPTP service ... does not seem to be initialised” 直接退出（.10 2026-12-28 16:14），
+    被当成一次意外退出记进监控、发通知。"""
+    want = f":{NQPTP_CONTROL_PORT:04X}"
+    for name in ("udp", "udp6"):
+        try:
+            with open(os.path.join(proc_net, name)) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) > 1 and parts[1].endswith(want):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def wait_nqptp_ready(timeout: float = NQPTP_READY_WAIT_SEC, proc_root: str = "/proc",
+                     proc_net: str = "/proc/net", sleep=time.sleep) -> bool:
+    """nqptp 在跑就等它准备好（最多 timeout 秒）；没在跑直接返回 False（只剩 AirPlay 1，不用等）。"""
+    if not nqptp_running(proc_root):
+        return False
+    end = time.monotonic() + timeout
+    while not nqptp_ready(proc_net):
+        if time.monotonic() >= end:
+            return False
+        sleep(0.1)
+    return True
 
 
 def nqptp_running(proc_root: str = "/proc") -> bool:
@@ -393,6 +426,9 @@ class ShairportAirPlayServer:
             log.warning(f"AirPlay 2: 建元数据管道失败（{e}），开始 / 结束 / 音量只能靠有没有声音判断")
 
         self.rtsp_port = self._want_port or _free_tcp_port()
+        # 先等 nqptp 准备好再起 shairport，不然刚开机那一下 shairport 会因为 nqptp 还没好直接退出
+        if nqptp_running() and not await asyncio.to_thread(wait_nqptp_ready):
+            log.warning(f"AirPlay 2: nqptp {NQPTP_READY_WAIT_SEC:.0f} 秒还没准备好，先启动 shairport 试试")
         self._running = True
         # 起不来（写配置失败、内存不够）不抛出去：音频端口已经占了，抛出去就没人还了；
         # 看守线程会接着试
