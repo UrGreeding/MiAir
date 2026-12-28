@@ -769,6 +769,8 @@ class ShairportAirPlayServer:
                     self.now_title = v
                 else:
                     self.now_artist = v
+                # pend 之后（等切歌的 2 秒里）或没在放时来的歌名是下一首的，结束会话时别清
+                self._title_next = getattr(self, "_pending_end", None) is not None or not getattr(self, "_playing", False)
                 if v and v != old and code == "minm":
                     log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
             return
@@ -816,6 +818,7 @@ class ShairportAirPlayServer:
             self._playing = True
             self._idle_stopped = False
             self._pending_end = None
+            self._title_next = False
             self._last_pcm = time.time()
             log.info(f"AirPlay 2: 开始播放 ({why}) → {self.device_name}")
             self._stream_server.start_streaming()
@@ -840,8 +843,11 @@ class ShairportAirPlayServer:
                 seen = " ".join(f"{k}×{n}" for k, n in sorted(codes.items()))
                 log.info(f"AirPlay 2: 这次收到的元数据（流类型 {getattr(self, 'stream_type', '') or '没说'}）: {seen[:400]}")
                 self._codes_seen = {}
-            # 歌名在这里清，不在开始时清：手机常常先发歌名再发 pbeg，开始时清会把这首的歌名清掉
-            self.now_title = self.now_artist = ""
+            # 歌名在这里清，不在开始时清：手机常常先发歌名再发 pbeg，开始时清会把这首的歌名清掉。
+            # pend 后已经来了下一首的歌名（pbeg 晚于 2 秒宽限才到）就留着
+            if not getattr(self, "_title_next", False):
+                self.now_title = self.now_artist = ""
+            self._title_next = False
             self._end_seq += 1
             t = threading.Timer(STREAM_CLOSE_MAX, self._close_stream_later, args=(self._end_seq,))
             t.daemon = True

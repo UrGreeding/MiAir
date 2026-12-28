@@ -697,3 +697,27 @@ def test_title_arriving_before_pbeg_is_kept():
     assert srv.source_label() == "听歌 · 晴天 - 周杰伦", srv.source_label()
     srv._end_session("测试")
     assert srv.now_title == "" and srv.now_artist == "", "结束后歌名还留着"
+
+
+def test_title_after_pend_kept_when_pbeg_late():
+    """pend 之后先来新歌名、pbeg 却过了 2 秒宽限才到：等结束时不能把新歌名清掉"""
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    srv.on_play_start = lambda url: None
+    srv.on_play_stop = lambda: None
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv.handle_metadata("core", "minm", "旧歌".encode())
+    srv.handle_metadata("ssnc", "pend", b"")
+    srv.handle_metadata("core", "minm", "新歌".encode())
+    srv.handle_metadata("core", "asar", "新歌手".encode())
+    srv._pending_end = time.time() - 1        # 宽限过了
+    srv._idle_check(time.time())             # 看守线程把旧会话结束
+    assert not srv.is_playing
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    assert srv.now_title == "新歌" and srv.now_artist == "新歌手", (srv.now_title, srv.now_artist)
+    # 正常结束（没有新歌名）照样清
+    srv.handle_metadata("ssnc", "pend", b"")
+    srv._pending_end = time.time() - 1
+    srv._idle_check(time.time())
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    srv._end_session("测试")
+    assert srv.now_title == ""

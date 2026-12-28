@@ -272,7 +272,8 @@ class Monitor:
         for kind, pat in EVENT_RULES:
             if pat.search(msg):
                 if kind == "play_start":
-                    self._played_since_sample = True
+                    with self._lock:
+                        self._played_since_sample = True
                 self.add_event(kind, msg, t)
                 return
         if level >= logging.ERROR:
@@ -310,9 +311,10 @@ class Monitor:
             playing = p if p in (0, 1, 2) and not isinstance(p, bool) else (1 if p else 0)
         except Exception:
             playing = 0
-        if self._played_since_sample:
+        with self._lock:      # 读和清一起做：中间别的线程刚记的那次不能丢
+            played, self._played_since_sample = self._played_since_sample, False
+        if played:
             playing = 2
-        self._played_since_sample = False
         cpu, host = self._cpu(now)
         try:
             lag = self.backlog()

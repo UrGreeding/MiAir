@@ -449,3 +449,4 @@ def test_app_login_warning_not_counted_twice():
     import re as _re
     for m_ in _re.finditer(r'log\.(?:warning|error|info)\(f?"([^"]*DLNA 服务[^"]*)"', src):
         assert not any(k == "login_fail" and p.search(m_.group(1)) for k, p in mon.EVENT_RULES), m_.group(1)
+
