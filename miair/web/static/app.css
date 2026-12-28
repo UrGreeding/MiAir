@@ -736,3 +736,11 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 #mon-fold-body .mon-report { padding: 0 12px; }
 .mon-modal .mon-report { display: grid; grid-template-columns: 1fr 1fr; }
 .mon-modal .mon-verdict { grid-column: 1 / -1; }
+
+/* 事件按轻重上底色（左边一条色带 + 淡底），一眼看出哪几条要紧 */
+.mon-events .ev.lv-bad { --ev-c: var(--mon-bad); }
+.mon-events .ev.lv-warn { --ev-c: var(--mon-warn); }
+.mon-events .ev.lv-info { --ev-c: var(--mon-info); }
+.mon-events .ev[class*="lv-"] { background: color-mix(in srgb, var(--ev-c) 10%, transparent); box-shadow: inset 3px 0 0 var(--ev-c); }
+.mon-events .ev[class*="lv-"]:hover { background: color-mix(in srgb, var(--ev-c) 16%, transparent); }
+.mon-events .ev.lv-bad .lb { color: var(--mon-bad); font-weight: 600; }

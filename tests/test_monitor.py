@@ -468,3 +468,18 @@ def test_web_event_detail_no_repeats():
     full = full[:full.index("\n")]
     assert "getSeconds" not in full and "fmtTime" not in full, "点开又写了一遍时间"
     assert "includes(e[3])" in full, "「在放」那条点开又重复一遍歌名"
+
+
+def test_web_events_colored_by_level():
+    """事件列表按轻重上底色：断了 / 出错红，卡顿 / 搜不到黄，重启蓝，开始停止这类不上色"""
+    base = os.path.join(os.path.dirname(__file__), '..', 'miair', 'web', 'static')
+    js = open(os.path.join(base, 'monitor.js'), encoding='utf-8').read()
+    css = open(os.path.join(base, 'app.css'), encoding='utf-8').read()
+    seg = js[js.index("const EV_LEVEL"):]
+    seg = seg[:seg.index("};")]
+    for k, lv in (("crash", "bad"), ("oom", "bad"), ("login_fail", "bad"), ("stutter", "warn"), ("mem_restart", "info")):
+        assert f"{k}: '{lv}'" in seg, (k, lv)
+    assert "play_start" not in seg and "now" not in seg
+    assert "' lv-' + lv" in js
+    for lv in ("bad", "warn", "info"):
+        assert f".mon-events .ev.lv-{lv}" in css, lv

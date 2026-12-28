@@ -14,6 +14,9 @@
     // 列表默认不显示的（太多太碎）；「手机没送声音」.10 上实测每首歌换歌时都有一次（3 秒），不是毛病
     const QUIET_KINDS = ['play_start', 'play_stop', 'catchup', 'silence', 'now', 'meta'];
     const LIST_STEP = 20;
+    // 事件列表每行按轻重上底色：红＝断了 / 出错，黄＝卡顿 / 搜不到，蓝＝重启这类保养，其余不上色
+    const EV_LEVEL = { crash: 'bad', oom: 'bad', error: 'bad', cloud_fail: 'bad', login_fail: 'bad',
+        stutter: 'warn', mdns: 'warn', mem_restart: 'info', start: 'info', nqptp: 'info' };
 
     // 三张图：各自的线、纵轴
     const CHARTS = [
@@ -427,7 +430,8 @@
             : (showAll ? all : all.filter((e) => !QUIET_KINDS.includes(e[1])));
         const rows = list.slice(0, listN).map((e) => {
             const id = e[0] + '|' + e[1], open = openEv.has(id);
-            return '<div class="ev' + (open ? ' open' : '') + '" data-id="' + esc(id) + '" role="button" tabindex="0" aria-expanded="' + open + '">' +
+            const lv = EV_LEVEL[e[1]];
+            return '<div class="ev' + (lv ? ' lv-' + lv : '') + (open ? ' open' : '') + '" data-id="' + esc(id) + '" role="button" tabindex="0" aria-expanded="' + open + '">' +
                 '<div class="ev-line"><span class="tm">' + fmtTime(e[0], true) + '</span>' +
                 '<span class="lb" style="--mon-c:' + (KIND_COLOR[e[1]] || 'var(--text-muted)') + '">' + esc(data.labels[e[1]] || e[1]) + '</span>' +
                 (e[3] ? '<span class="src">' + esc(e[3].split(' · ')[0]) + '</span>' : '') +
