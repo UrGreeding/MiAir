@@ -270,6 +270,13 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
     padding: 2px 6px; margin-left: -6px; border-radius: 6px; cursor: text;
 }
 .device-name-input:hover { background: var(--surface-2); }
+/* 名字平时显示成文字：长名字换行看全，点一下才变输入框 */
+.device-name {
+    display: block; width: 100%; text-align: left; border: none; background: transparent; font-size: 16px; font-weight: 600;
+    line-height: 1.4; padding: 2px 6px; margin-left: -6px; border-radius: 6px; cursor: text; overflow-wrap: anywhere;
+}
+.device-name[hidden] { display: none; }
+.device-name:hover { background: var(--surface-2); }
 .device-name-input:focus { background: var(--surface-2); box-shadow: 0 0 0 2px var(--accent-glow); }
 .device-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 13px; color: var(--text-secondary); margin-top: 2px; }
 .compatibility-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
@@ -653,7 +660,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 .mon-tab .v { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mon-tab .v.bad { color: var(--mon-bad); }
 .mon-tab .v.warn { color: var(--mon-warn-text); }
-.mon-tab .s { font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.mon-tab .s { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }   /* 数字不截，放不下就换行 */
 .mon-tabs .empty { grid-column: 1 / -1; }
 .mon-pane { padding: 2px 12px 12px; }
 .mon-pane[data-tab="ev"] { padding: 0 0 4px; }
@@ -689,7 +696,12 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 .mon-events .ev-full { margin: 6px 0 2px 102px; font-size: 12.5px; color: var(--text); line-height: 1.5; word-break: break-all; }
 .mon-events .ev-src { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
 .mon-events .ev.open .dt { visibility: hidden; }
-@media (max-width: 480px) { .mon-events .ev-full { margin-left: 0; } }
+@media (max-width: 480px) {
+    .mon-events .ev-full { margin-left: 0; }
+    /* 手机上一行放不下：时间、种类、听歌/看视频在第一行，说明挪到第二行，能多看到一截 */
+    .mon-events .ev-line { flex-wrap: wrap; row-gap: 2px; }
+    .mon-events .ev .ev-line .dt { flex-basis: 100%; }
+}
 .mon-events .ev + .ev::before { content: ""; position: absolute; top: 0; left: 16px; right: 0; border-top: 0.5px solid var(--border); }
 .mon-events .ev .tm { color: var(--text-secondary); font-variant-numeric: tabular-nums; flex-shrink: 0; width: 92px; }
 .mon-events .ev .lb { flex-shrink: 0; }

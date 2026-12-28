@@ -16,7 +16,7 @@ const els = {};
 function el(id) {
   if (!els[id]) els[id] = { id, value: '', checked: false, innerHTML: '', textContent: '', className: '',
     style: {}, dataset: {}, classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
-    querySelector(){ return null; }, addEventListener(){}, setAttribute(){}, removeAttribute(){} };
+    querySelector(){ return null; }, querySelectorAll(){ return []; }, addEventListener(){}, setAttribute(){}, removeAttribute(){} };
   return els[id];
 }
 const ctx = { console, URL, setInterval: () => 0, setTimeout: () => 0, fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),

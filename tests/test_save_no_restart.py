@@ -111,7 +111,7 @@ const els = {};
 function el(id) {
   if (!els[id]) els[id] = { id, value: '', checked: false, innerHTML: '', textContent: '', className: '',
     style: {}, dataset: {}, classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
-    querySelector(){ return null; }, addEventListener(){}, setAttribute(){}, removeAttribute(){} };
+    querySelector(){ return null; }, querySelectorAll(){ return []; }, addEventListener(){}, setAttribute(){}, removeAttribute(){} };
   return els[id];
 }
 const r = { statusPolls: 0, reloads: 0, posts: 0 };

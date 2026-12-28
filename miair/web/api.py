@@ -25,6 +25,19 @@ log = logging.getLogger("miair")
 MASKED_TOKEN = "********"
 
 
+SPEAKER_NAME_MAX = 20   # 字；再加上 63 字节的限制（AirPlay 用 mDNS 广播名字，一段最多 63 字节）
+
+
+def check_speaker_name(raw):
+    """音箱名字：去掉首尾空格，不能空，最多 20 个字、63 字节。返回 (名字, 错误)。"""
+    name = raw.strip() if isinstance(raw, str) else ""
+    if not name:
+        return "", "音箱名字不能空"
+    if len(name) > SPEAKER_NAME_MAX or len(name.encode("utf-8")) > 63:
+        return "", f"音箱名字太长了（最多 {SPEAKER_NAME_MAX} 个字）：{name[:SPEAKER_NAME_MAX]}…"
+    return name, None
+
+
 def _mask_value(key: str, value: str) -> str:
     """按字段生成脱敏后的展示值。
 
@@ -331,6 +344,16 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
                 return web.json_response({"ok": False, "error": f"{label}要填 {rng}"}, status=400)
             nums[key] = v
 
+        # 音箱名字也先校验：手机上 AirPlay / DLNA 看到的就是它，太长广播不出去（mDNS 名字最多 63 字节）
+        names = {}
+        if isinstance(data.get("speakers"), dict):
+            for did, sd in data["speakers"].items():
+                if isinstance(sd, dict) and "dlna_name" in sd:
+                    name, err = check_speaker_name(sd["dlna_name"])
+                    if err:
+                        return web.json_response({"ok": False, "error": err}, status=400)
+                    names[did] = name
+
         # 更新账号信息
         if "account" in data:
             config.account = data["account"]
@@ -380,8 +403,8 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
         if "speakers" in data:
             for did, speaker_data in data["speakers"].items():
                 speaker = config.get_speaker(did)
-                if "dlna_name" in speaker_data:
-                    speaker.dlna_name = speaker_data["dlna_name"]
+                if did in names:
+                    speaker.dlna_name = names[did]
                 if "compatibility_mode" in speaker_data:
                     speaker.compatibility_mode = speaker_data["compatibility_mode"]
 
@@ -481,9 +504,9 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
         """重命名音箱的 DLNA 名称"""
         did = request.match_info["did"]
         data = await request.json()
-        new_name = data.get("dlna_name", "")
-        if not new_name:
-            return web.json_response({"error": "名称不能为空"}, status=400)
+        new_name, err = check_speaker_name(data.get("dlna_name", ""))
+        if err:
+            return web.json_response({"error": err}, status=400)
 
         speaker = config.get_speaker(did)
         speaker.dlna_name = new_name

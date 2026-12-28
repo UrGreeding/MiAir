@@ -27,7 +27,7 @@ function mkEl(id) {
     style: {}, dataset: {}, _L: L, removed: 0,
     classList: { add(c){ active.add(c); }, remove(c){ if (c === 'active') e.removed++; active.delete(c); },
                  toggle(){}, contains(c){ return active.has(c); } },
-    querySelector(){ return null; }, addEventListener(t, f){ (L[t] = L[t] || []).push(f); },
+    querySelector(){ return null; }, querySelectorAll(){ return []; }, addEventListener(t, f){ (L[t] = L[t] || []).push(f); },
     setAttribute(){}, removeAttribute(){}, focus(){} };
   Object.defineProperty(e, 'value', { get: () => v, set: (x) => { v = String(x); } });
   return e;

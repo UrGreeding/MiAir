@@ -288,7 +288,7 @@ const els = {};
 function el(id) {
   if (!els[id]) els[id] = { id, value: '', checked: false, innerHTML: '', textContent: '', hidden: false,
     style: {}, dataset: {}, classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
-    querySelector(){ return null; }, addEventListener(){} };
+    querySelector(){ return null; }, querySelectorAll(){ return []; }, addEventListener(){} };
   return els[id];
 }
 const posts = [];

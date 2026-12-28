@@ -401,7 +401,9 @@
 
         if (data.dlna_running) {
             bar.className = 'status-bar status-running';
-            text.textContent = `运行中 · ${data.renderers_count} 台音箱可以投送`;
+            // 后台没给音箱数时只写“运行中”，不显示 undefined
+            const n = data.renderers_count;
+            text.textContent = typeof n === 'number' ? '运行中 · ' + n + ' 台音箱可以投送' : '运行中';
         } else if (!data.has_account) {
             bar.className = 'status-bar status-stopped';
             text.textContent = '等待配置小米账号';
@@ -467,15 +469,18 @@
             const displayName = (currentSetting.speakers && currentSetting.speakers[did])
                 ? currentSetting.speakers[did].dlna_name : dev.name;
             const compat = compatInfo(dev);
+            // 没报型号代码（或和型号名一样）就不写“ · 代码”，免得后面挂个孤零零的点
+            const metaText = (dev.hardware && dev.hardware !== info.model) ? info.model + ' · ' + dev.hardware : info.model;
 
             html += `
             <div class="device-item ${isSelected ? 'selected' : ''}" data-did="${escapeHtml(did)}" onclick="toggleDevice(this, this.dataset.did)">
                 <img src="./static/devicespic/${info.image}" class="device-img" alt="" width="44" height="44" onerror="this.src='./static/devicespic/L05B.webp'">
                 <div class="device-body">
-                    <input type="text" class="device-name-input" value="${escapeHtml(displayName)}" data-did="${escapeHtml(did)}"
-                        aria-label="音箱名字（手机投送时看到的）" onclick="event.stopPropagation()">
+                    <button type="button" class="device-name" aria-label="改名：${escapeHtml(displayName)}">${escapeHtml(displayName)}</button>
+                    <input type="text" class="device-name-input" value="${escapeHtml(displayName)}" data-did="${escapeHtml(did)}" maxlength="20" hidden
+                        aria-label="音箱名字（手机投送时看到的，最多 20 个字）" onclick="event.stopPropagation()">
                     <div class="device-meta">
-                        <span>${escapeHtml(info.model)} · ${escapeHtml(dev.hardware)}</span>
+                        <span>${escapeHtml(metaText)}</span>
                         ${compat.show ? `<label class="compatibility-label" onclick="event.stopPropagation()" title="换一种播放命令；音箱推送没声音时再试">
                             <input type="checkbox" class="compatibility-checkbox" data-did="${escapeHtml(did)}" ${compat.on ? 'checked' : ''}>
                             <span>兼容模式</span>
@@ -490,6 +495,9 @@
             </div>`;
         });
         container.innerHTML = html;
+        container.querySelectorAll('.device-name').forEach(btn => {
+            btn.addEventListener('click', e => { e.stopPropagation(); editDeviceName(btn); });
+        });
 
         // 记录初始选中状态和设备名，用于变更检测
         _initialSelectedDids = selectedList.filter(Boolean).sort().join(',');
@@ -514,6 +522,29 @@
         const def = !known;
         const on = (saved === null || saved === undefined) ? def : !!saved;
         return { on, show: !known || on !== def };
+    }
+
+    // 名字平时是能换行的文字（长名字也看得全），点一下才变输入框；改完（回车、点别处）变回文字，Esc 放弃
+    function editDeviceName(btn) {
+        const inp = btn.nextElementSibling;
+        const before = inp.value;
+        btn.hidden = true; inp.hidden = false;
+        inp.focus(); inp.select();
+        const done = (keep) => {
+            inp.removeEventListener('blur', onBlur); inp.removeEventListener('keydown', onKey);
+            const v = inp.value.trim();
+            inp.value = keep && v ? v : before;      // 清空了就当没改
+            btn.textContent = inp.value;
+            btn.setAttribute('aria-label', '改名：' + inp.value);
+            inp.hidden = true; btn.hidden = false;
+            refreshSaveButtons();
+        };
+        const onBlur = () => done(true);
+        const onKey = (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); inp.blur(); }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); inp.removeEventListener('blur', onBlur); done(false); btn.focus(); }
+        };
+        inp.addEventListener('blur', onBlur); inp.addEventListener('keydown', onKey);
     }
 
     function toggleDevice(el, did) {

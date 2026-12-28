@@ -17,7 +17,7 @@ function el(id) {
     let v = '';
     els[id] = { id, checked: false, innerHTML: '', textContent: '', className: '',
       style: {}, dataset: {}, classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
-      querySelector(){ return null; }, addEventListener(){}, setAttribute(){}, removeAttribute(){} };
+      querySelector(){ return null; }, querySelectorAll(){ return []; }, addEventListener(){}, setAttribute(){}, removeAttribute(){} };
     // 和浏览器一样：value 读出来永远是字符串
     Object.defineProperty(els[id], 'value', { get: () => v, set: (x) => { v = String(x); } });
   }
