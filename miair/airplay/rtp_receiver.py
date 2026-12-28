@@ -148,6 +148,10 @@ class RtpReceiverMixin:
                     data, addr = rtcp_socket.recvfrom(1500)
                     if not data or len(data) < 4:
                         continue
+                    # 只收当前手机发的（局域网里谁都能往这个端口发，一个假的同步包能让解码停住）
+                    cli = self._rtsp_client_addr
+                    if cli and addr[0] != cli[0]:
+                        continue
 
                     # 记录 iPhone 控制端口地址（用于发送重传请求）
                     if not self._rtcp_control_addr:
@@ -236,6 +240,9 @@ class RtpReceiverMixin:
                     continue
                 if not data or len(data) < 32:
                     continue
+                cli = self._timing_client_addr
+                if cli and addr[0] != cli[0]:
+                    continue                      # 不是当前手机发来的对时回复
 
                 ptype = data[1] & 0x7f
 

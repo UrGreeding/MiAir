@@ -8,6 +8,7 @@ import asyncio
 import logging
 import socket
 import threading
+import time
 from typing import Callable
 
 
@@ -91,6 +92,11 @@ class AirPlayServer(RtspHandlerMixin, RtpReceiverMixin):
         self._rtcp_control_addr: tuple | None = None  # iPhone 的 control 地址
         self._rtp_data_socket: socket.socket | None = None  # RTP 数据 socket（用于注入重传包）
         self._flush_flag = threading.Event()  # FLUSH 请求标志（跨线程通知）
+        self._active_session = None   # 当前会话是哪条 RTSP 连接（见 _take_session）
+        self._active_sock = None
+        self.last_begin_at = 0.0      # 上次开始放（RECORD）的时间
+        # 同时最多处理这么多条 RTSP 连接（局域网里谁都能连，不限的话开上千条能把文件句柄耗光）
+        self._client_slots = threading.BoundedSemaphore(16)
         self._flush_point: tuple[int, int] | None = None   # FLUSH 的 (seq, rtptime)；None = 全清
 
         # 时间同步（新增）
@@ -184,16 +190,31 @@ class AirPlayServer(RtspHandlerMixin, RtpReceiverMixin):
         while self._running:
             try:
                 client_sock, client_addr = self._rtsp_socket.accept()
+                if not self._client_slots.acquire(blocking=False):
+                    log.warning(f"RTSP 连接太多，拒绝: {client_addr}")
+                    client_sock.close()
+                    continue
                 handler = threading.Thread(
-                    target=self._handle_rtsp_client,
+                    target=self._handle_rtsp_client_slot,
                     args=(client_sock, client_addr),
                     daemon=True,
                 )
                 handler.start()
-            except OSError:
-                break
+            except OSError as e:
+                if not self._running:
+                    break
+                # 句柄一时用完、连接被对方中止这类：歇一下接着收（以前直接退出，
+                # 广播还在、手机看得到却再也连不上，要重启服务）
+                log.warning(f"RTSP accept 出错（{e}），0.5 秒后接着收")
+                time.sleep(0.5)
             except Exception as e:
                 log.error(f"RTSP accept error: {e}")
+
+    def _handle_rtsp_client_slot(self, sock, addr):
+        try:
+            self._handle_rtsp_client(sock, addr)
+        finally:
+            self._client_slots.release()
 
     def _safe_call_on_play_stop(self):
         """线程安全地调用 on_play_stop 回调

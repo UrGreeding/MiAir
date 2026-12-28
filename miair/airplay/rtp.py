@@ -218,6 +218,9 @@ class PlaybackPacer:
         self._last_reanchor_perf: float = 0.0
         self._reanchor_count: int = 0
         self._last_anchor_update_perf: float = 0.0
+        # 上一个 D4 的 (play_at, 收到时刻)：只拿来量时钟快慢，和锚点分开（锚点带着 0.2 秒预留，
+        # 以前拿锚点量，每秒都少算 0.2 秒，速度比例一直往 0.8 靠，节奏被压快 20%）
+        self._last_d4: tuple[int, float] | None = None
 
     @property
     def has_anchor(self) -> bool:
@@ -242,9 +245,13 @@ class PlaybackPacer:
                 self._started = False
                 self._startup_count = 0
             else:
-                # 后续同步: 计算漂移率
-                audio_elapsed = rtp_diff(play_at_rtp_ts, self._anchor_rtp_ts) / self._sample_rate
-                real_elapsed = now_perf - self._anchor_perf
+                # 后续同步: 计算漂移率（和上一个 D4 比，不和带预留延迟的锚点比）
+                prev = self._last_d4
+                if prev is None:
+                    audio_elapsed = real_elapsed = 0.0
+                else:
+                    audio_elapsed = rtp_diff(play_at_rtp_ts, prev[0]) / self._sample_rate
+                    real_elapsed = now_perf - prev[1]
                 if audio_elapsed > 0.5:
                     measured_rate = real_elapsed / audio_elapsed
                     # EMA 更新 (alpha=0.05 温和收敛)
@@ -252,6 +259,9 @@ class PlaybackPacer:
                     # 定期重锚点防止累积误差
                     self._anchor_rtp_ts = play_at_rtp_ts
                     self._anchor_perf = now_perf + self._target_latency_sec
+            if (self._last_d4 is None or
+                    rtp_diff(play_at_rtp_ts, self._last_d4[0]) / self._sample_rate > 0.5):
+                self._last_d4 = (play_at_rtp_ts, now_perf)
 
     # 两次重锚之间的最小间隔，避免抖动时反复重锚
     _REANCHOR_MIN_INTERVAL: float = 0.5
@@ -294,6 +304,16 @@ class PlaybackPacer:
         now = time.perf_counter()
         wait_time = target_perf - now
 
+        if wait_time > 1.0:
+            # 要等一秒多：锚点不对（乱来的同步包、时间戳跳了）。以前照睡，可能睡几小时，
+            # 解码线程卡死、声音全停。重设锚点照常放
+            with self._lock:
+                self._anchor_rtp_ts = rtp_timestamp
+                self._anchor_perf = now + self._target_latency_sec
+                self._last_reanchor_perf = now
+                self._reanchor_count += 1
+            time.sleep(self._target_latency_sec)
+            return True
         if wait_time > 0.005:  # 超过 5ms 才 sleep
             time.sleep(wait_time)
             return True
@@ -323,6 +343,7 @@ class PlaybackPacer:
             self._anchor_rtp_ts = None
             self._anchor_perf = 0.0
             self._drift_rate = 1.0
+            self._last_d4 = None
             self._startup_count = 0
             self._started = False
             # FLUSH 后允许立刻重锚（_reanchor_count 保留，用于统计）

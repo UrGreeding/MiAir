@@ -4,6 +4,7 @@ import base64
 import logging
 import socket
 import threading
+import time
 
 
 from miair.airplay.ap1_auth import AIRPORT_PRIVATE_KEY, AP1Security
@@ -13,13 +14,22 @@ from miair.airplay.rtp import NTPClockSync, PlaybackPacer
 log = logging.getLogger("miair")
 
 
+
+# RTSP 请求头、请求体最多这么大（封面图几百 KB；再大就是乱来的，断开）
+_MAX_HEADER_BYTES = 16 * 1024
+_MAX_BODY_BYTES = 4 * 1024 * 1024
+
 class RtspHandlerMixin:
     """从 AirPlayServer 拆出来的方法（原样搬过来），AirPlayServer 继承它"""
 
     def _handle_rtsp_client(self, sock: socket.socket, addr: tuple):
         """处理 RTSP 客户端连接"""
         log.info(f"AirPlay 客户端连接: {addr}")
-        self._rtsp_client_addr = addr  # 存储客户端地址供 SETUP 解析端口使用
+        # 这条连接的会话标记：ANNOUNCE / SETUP 时把它设成“当前会话”。播放状态、客户端地址
+        # 都在 self 上只有一份，以前随便哪条连接（问一下 /info 的、断网后还没超时的旧连接）
+        # 断开时都会把正在放的停掉、把地址改掉
+        my_session = object()
+        pending = b""          # 上一个请求后面多读到的字节（下一个请求的开头）
         session_active = False
         rtp_socket = None
         rtp_thread = None
@@ -34,9 +44,13 @@ class RtspHandlerMixin:
 
         try:
             while self._running:
-                # 读取 RTSP 请求头
-                data = b""
+                # 读取 RTSP 请求头（最多 16KB：局域网里谁都能连，不限的话一直发能把内存吃光）
+                data = pending
+                pending = b""
                 while b"\r\n\r\n" not in data:
+                    if len(data) > _MAX_HEADER_BYTES:
+                        log.warning(f"RTSP 请求头太大，断开: {addr}")
+                        return
                     chunk = sock.recv(4096)
                     if not chunk:
                         log.info(f"AirPlay 客户端关闭连接: {addr}")
@@ -77,6 +91,9 @@ class RtspHandlerMixin:
 
                 # 如果有 Content-Length，继续读取请求体
                 content_length = int(headers.get("Content-Length", 0))
+                if content_length < 0 or content_length > _MAX_BODY_BYTES:
+                    log.warning(f"RTSP 请求体太大（{content_length}），断开: {addr}")
+                    return
                 if content_length > 0:
                     while len(body) < content_length:
                         chunk = sock.recv(4096)
@@ -84,7 +101,9 @@ class RtspHandlerMixin:
                             log.info(f"AirPlay 客户端关闭连接: {addr}")
                             return
                         body += chunk
-                    body = body[:content_length]
+                # 多读到的是下一个请求的开头，留着（以前直接扔了，那个请求永远没回应）
+                pending = body[content_length:]
+                body = body[:content_length]
 
                 cseq = headers.get("CSeq", "0")
 
@@ -105,10 +124,21 @@ class RtspHandlerMixin:
                     self._send_rtsp_response(sock, 200, cseq, response_headers)
 
                 elif method == "ANNOUNCE":
+                    self._take_session(my_session, sock, addr)
                     self._is_playing = True
                     self._handle_announce(sock, headers, body, cseq)
 
                 elif method == "SETUP":
+                    self._take_session(my_session, sock, addr)
+                    # 同一条连接又 SETUP 一次：先关掉上次的端口（以前留着，收包 / 对时线程一直跑；
+                    # 收包线程还在旧端口上，新端口的声音没人收）
+                    for s in (rtp_socket, control_socket, timing_socket):
+                        if s:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+                    rtp_thread = None
                     session_active, rtp_socket, control_socket, timing_socket = self._handle_setup(sock, headers, cseq)
 
                 elif method == "RECORD":
@@ -127,11 +157,13 @@ class RtspHandlerMixin:
                     self._send_rtsp_response(sock, 200, cseq)
 
                 elif method == "TEARDOWN":
-                    self._is_playing = False
-                    self._client_name = ""
-                    self._stream_server.stop_streaming()
                     teardown_done = True
-                    self._safe_call_on_play_stop()
+                    if getattr(self, "_active_session", None) is my_session:
+                        self._is_playing = False
+                        self._client_name = ""
+                        self._stream_server.stop_streaming()
+                        self._active_session = None
+                        self._safe_call_on_play_stop()
                     self._send_rtsp_response(sock, 200, cseq)
                     break
 
@@ -204,9 +236,13 @@ class RtspHandlerMixin:
         except Exception as e:
             log.error(f"RTSP handler error: {e}")
         finally:
-            # 无论正常 TEARDOWN 还是异常断开，都要重置播放状态
-            self._is_playing = False
-            self._client_name = ""
+            # 无论正常 TEARDOWN 还是异常断开，都要重置播放状态——但只限当前会话这条连接
+            mine = getattr(self, "_active_session", None) is my_session
+            if mine:
+                self._is_playing = False
+                self._client_name = ""
+                self._active_session = None
+                self._active_sock = None
             # 关闭所有 socket（RTP、RTCP control、timing）
             for s in (rtp_socket, control_socket, timing_socket):
                 if s:
@@ -216,9 +252,29 @@ class RtspHandlerMixin:
                         pass
             sock.close()
             log.info(f"AirPlay 客户端断开: {addr}")
-            # 异常断开时触发 on_play_stop 回调（TEARDOWN 已触发过则跳过）
-            if not teardown_done:
+            # 异常断开时触发 on_play_stop 回调（TEARDOWN 已触发过则跳过；不是当前会话的不管）
+            if mine and not teardown_done:
                 self._safe_call_on_play_stop()
+
+    def _take_session(self, my_session, sock: socket.socket, addr) -> None:
+        """这条连接成为当前会话：记下客户端地址；换了连接（另一台手机、断网重连）就把旧连接断掉，
+        它的收包线程跟着停（以前两条连接的声音写进同一个队列，解码器也被两个线程同时用）。
+        新会话开始时清掉上次留下的 FLUSH（以前暂停后留着，新连接一来按旧序号扔包，静音几分钟）"""
+        self._rtsp_client_addr = addr
+        old = getattr(self, "_active_session", None)
+        if old is my_session:
+            return
+        old_sock = getattr(self, "_active_sock", None)
+        self._active_session = my_session
+        self._active_sock = sock
+        self._flush_flag.clear()
+        self._flush_point = None
+        if old is not None and old_sock is not None and old_sock is not sock:
+            log.info("AirPlay: 新的连接接管播放，断开旧连接")
+            try:
+                old_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _on_flush(self, rtp_info: str) -> None:
         """FLUSH：RTP-Info 里有 seq / rtptime 就只扔那之前的（之后的是新声音，可能已经到了）；
@@ -380,13 +436,17 @@ class RtspHandlerMixin:
 
     def _decrypt_rsa_aes_key(self, encrypted_key: bytes) -> bytes:
         """使用 AirPort 私钥解密 AES 密钥"""
+        # RAOP 的 rsaaeskey 用的是 OAEP 填充（shairport-sync 也是）。以前按 PKCS#1 v1.5 解，
+        # 解不出来就悄悄用全 0 的密钥，用 rsaaeskey 的发送端（iTunes 等）放出来全是噪音
         from Crypto.PublicKey import RSA
-        from Crypto.Cipher import PKCS1_v1_5
+        from Crypto.Cipher import PKCS1_OAEP
 
         key = RSA.import_key(AIRPORT_PRIVATE_KEY)
-        cipher = PKCS1_v1_5.new(key)
-        decrypted = cipher.decrypt(encrypted_key, None)
-        return decrypted[:16] if decrypted else b"\x00" * 16
+        try:
+            return PKCS1_OAEP.new(key).decrypt(encrypted_key)[:16]
+        except (ValueError, TypeError) as e:
+            log.error(f"AirPlay: 解不开 AES 密钥（{e}），这次声音会是噪音")
+            return b"\x00" * 16
 
     def _handle_setup(self, sock: socket.socket, headers: dict, cseq: str) -> tuple:
         """处理 SETUP 请求
@@ -483,6 +543,7 @@ class RtspHandlerMixin:
 
     def _handle_record(self, sock: socket.socket, cseq: str):
         """处理 RECORD 请求 - 开始播放"""
+        self.last_begin_at = time.time()      # 跟随音箱音量时，开头这阵手机发的音量不算
         self._stream_server.start_streaming()
 
         if self.on_play_start:
