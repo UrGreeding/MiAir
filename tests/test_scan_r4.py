@@ -490,6 +490,41 @@ def test_normal_song_changes_still_logged():
     assert len([x for x in lines if "在放" in x]) == 3, lines
     assert s.source_label().startswith("看视频"), s.source_label()
 
+
+def test_qq_lyric_mode_real_sequence_1954():
+    """.10 2026-12-28 19:54 原样：先发歌名，再发作词作曲行，歌手栏在「韦礼安」和「一直都在 — 韦礼安」之间来回换。
+    以前前十几秒都是“看视频”，认出来以后歌手栏每换一次又记一条"""
+    import logging
+    sp, s = _sps()
+    s.stream_type = "Realtime"
+    s._playing = True
+    lines = []
+    h = logging.Handler()
+    h.emit = lambda r: lines.append(r.getMessage())
+    sp.log.addHandler(h)
+    clock = {"t": 1000.0}
+    old = sp.time.time
+    sp.time.time = lambda: clock["t"]
+    seq = [(0, "minm", "一直都在"), (8, "asar", "韦礼安"), (0, "minm", "韦礼安"),
+           (1, "asar", "一直都在 — 韦礼安"), (0, "minm", "词：林孝谦"),
+           (3, "minm", "曲：JerryC/WeiBird 韦礼安")]
+    for k in range(10):
+        seq += [(4, "minm", f"歌词第 {k} 句"), (1, "asar", "韦礼安"), (2, "asar", "一直都在 — 韦礼安")]
+    try:
+        labels = []
+        for dt, code, v in seq:
+            clock["t"] += dt
+            s.handle_metadata("core", code, v.encode())
+            if code == "asar" and "—" in v:
+                labels.append(s.source_label())
+    finally:
+        sp.time.time = old
+        sp.log.removeHandler(h)
+    now_lines = [x for x in lines if "在放" in x]
+    assert all(l == "听歌 · 一直都在 — 韦礼安" for l in labels), labels
+    assert len(now_lines) <= 3, now_lines
+    assert "听歌" in now_lines[-1], now_lines
+
 if __name__ == "__main__":
     ok = fail = 0
     for name in sorted(n for n in dir() if n.startswith("test_")):

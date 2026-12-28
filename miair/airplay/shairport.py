@@ -349,6 +349,8 @@ def parse_volume(payload: bytes) -> float | None:
 
 # 歌名隔多久以内又换、歌手那栏没变，算歌词模式在滚歌词（真换歌不会这么快）
 LYRIC_GAP_SEC = 20.0
+# QQ 音乐歌词模式时歌手那栏写成「歌名 — 歌手」
+LYRIC_SEP = " — "
 
 
 class ShairportAirPlayServer:
@@ -832,7 +834,7 @@ class ShairportAirPlayServer:
         title, artist = getattr(self, "now_title", ""), getattr(self, "now_artist", "")
         if getattr(self, "_lyric_mode", False):
             # QQ 音乐开着歌词：实时那种传法也是在听歌；“歌名”那栏是一句歌词，显示歌手那栏（歌名 — 歌手）
-            return " · ".join(x for x in ("听歌", artist or title) if x)
+            return " · ".join(x for x in ("听歌", getattr(self, "_lyric_label", "") or artist or title) if x)
         song = title + (" - " + artist if title and artist else "")
         return " · ".join(x for x in (kind, song) if x)
 
@@ -840,19 +842,32 @@ class ShairportAirPlayServer:
         """歌名 / 歌手变了：记一条“在放”。歌词模式下歌名一句句地换、歌手那栏不变，不一句句记
         （以前每 4 秒一条，监控里 98 条事件 60 条是歌词，正经的事件被挤掉）"""
         now = time.time()
+        if code == "asar" and LYRIC_SEP in v:
+            # 「歌名 — 歌手」是 QQ 音乐歌词模式才有的写法：马上认作听歌，只在歌名变了时记一条
+            self._lyric_mode = True
+            if v == getattr(self, "_lyric_label", ""):
+                return
+            self._lyric_label = v
+            self._logged_artist = v
+            log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
+            return
+        if self._lyric_mode:
+            # 歌词模式下歌名那栏是一句句歌词；歌手那栏还会在「歌手」和「歌名 — 歌手」之间来回换（19:56 实测）
+            return
         if code == "minm":
             fast = now - self._title_changed_at < LYRIC_GAP_SEC
             self._title_changed_at = now
             if fast and self.now_artist and self.now_artist == self._logged_artist:
                 # 连着两次才算（同一个歌手的歌连按两下“下一首”也会这么快）
                 self._fast_titles = getattr(self, "_fast_titles", 0) + 1
-                if self._fast_titles >= 2 or self._lyric_mode:
+                if self._fast_titles >= 2:
                     self._lyric_mode = True
+                    log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
                     return
             else:
                 self._fast_titles = 0
-        elif not (self._lyric_mode and v != self._logged_artist):
-            return            # 歌手变了一般跟着歌名一起变，歌名那条记过了；歌词模式下歌手那栏才是换歌
+        else:
+            return            # 歌手变了一般跟着歌名一起变，歌名那条记过了
         self._logged_artist = self.now_artist
         log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
 
@@ -948,6 +963,7 @@ class ShairportAirPlayServer:
                 self._lyric_mode = False
                 self._logged_artist = None
                 self._fast_titles = 0
+                self._lyric_label = ""
             self._title_next = False
             self._end_seq += 1
             t = threading.Timer(STREAM_CLOSE_MAX, self._close_stream_later, args=(self._end_seq,))
