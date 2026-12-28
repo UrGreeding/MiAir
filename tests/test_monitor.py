@@ -483,3 +483,11 @@ def test_web_events_colored_by_level():
     assert "' lv-' + lv" in js
     for lv in ("bad", "warn", "info"):
         assert f".mon-events .ev.lv-{lv}" in css, lv
+
+
+def test_web_show_all_remembered():
+    """事件里“也显示开始 / 停止…”勾上后，刷新网页还勾着（和看的哪个标签一样记在浏览器里）。"""
+    mon = open(os.path.join(os.path.dirname(__file__), "..", "miair", "web", "static", "monitor.js"), encoding="utf-8").read()
+    assert "localStorage.setItem('miair-mon-all'" in mon, "勾选没记住"
+    assert re.search(r"let showAll = [^;]*localStorage\.getItem\('miair-mon-all'\)", mon) or \
+        re.search(r"showAll = localStorage\.getItem\('miair-mon-all'\)", mon), "打开网页时没读回来"

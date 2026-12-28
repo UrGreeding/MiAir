@@ -53,6 +53,7 @@
     let hours = 24;
     let data = null;
     let showAll = false;
+    try { showAll = localStorage.getItem('miair-mon-all') === '1'; } catch (e) { /* 无痕模式 */ }
     let onlyKind = null;           // 点了上面某个小标签：列表只看这一种
     const openEv = new Set();      // 点开看全文的那几条（按时间+种类认）
     let listN = LIST_STEP;
@@ -445,7 +446,11 @@
         $('mon-events').innerHTML = (rows || '<div class="empty">' + empty + '</div>') +
             '<div class="more">' + (onlyKind ? '<button type="button" id="mon-allkinds">看全部种类</button>'
                 : '<label><input type="checkbox" id="mon-all"' + (showAll ? ' checked' : '') + '>也显示开始 / 停止、在放什么、换歌空当、追延迟</label>') + more + '</div>';
-        if ($('mon-all')) $('mon-all').onchange = (ev) => { showAll = ev.target.checked; listN = LIST_STEP; renderEvents(); };
+        if ($('mon-all')) $('mon-all').onchange = (ev) => {
+            showAll = ev.target.checked; listN = LIST_STEP;
+            try { localStorage.setItem('miair-mon-all', showAll ? '1' : '0'); } catch (e) { /* 同上 */ }
+            renderEvents();
+        };
         if ($('mon-allkinds')) $('mon-allkinds').onclick = () => { onlyKind = null; listN = LIST_STEP; renderChips(); renderEvents(); };
         const m = $('mon-more');
         if (m) m.onclick = () => { listN += LIST_STEP; renderEvents(); };
