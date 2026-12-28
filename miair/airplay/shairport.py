@@ -353,6 +353,20 @@ LYRIC_GAP_SEC = 20.0
 LYRIC_SEP = " — "
 
 
+_VIDEO_TITLE_MARKS = set("【】[]？?！!，,、：:｜|")
+
+
+def _album_is_video_title(album: str, title: str) -> bool:
+    """B 站也发“专辑名”，但就是把视频标题再发一遍（.10 12-28 23:28：
+    「自嗨锅破产、拉面说清店，网红速食怎么就活不长」专辑名一字不差）。
+    音乐的单曲专辑名也常和歌名一样（「几乎」专辑「几乎」），所以只有一样、而且
+    标题像视频标题（长、或带【】？，这类标点）才算视频"""
+    if not album or album.strip() != (title or "").strip():
+        return False
+    t = album.strip()
+    return len(t) >= 16 or any(c in _VIDEO_TITLE_MARKS for c in t)
+
+
 class ShairportAirPlayServer:
     """一台音箱对应一个 shairport-sync 进程"""
 
@@ -833,7 +847,7 @@ class ShairportAirPlayServer:
         # 改看内容：音乐 App 发专辑名，视频 App 只发标题（和 UP 主）
         title, artist = getattr(self, "now_title", ""), getattr(self, "now_artist", "")
         album = getattr(self, "now_album", "")
-        kind = "听歌" if album else "看视频" if title else ""
+        kind = "听歌" if album and not _album_is_video_title(album, title) else "看视频" if title else ""
         if getattr(self, "_lyric_mode", False):
             # QQ 音乐开着歌词：实时那种传法也是在听歌；“歌名”那栏是一句歌词，显示歌手那栏（歌名 — 歌手）
             return " · ".join(x for x in ("听歌", getattr(self, "_lyric_label", "") or artist or title) if x)

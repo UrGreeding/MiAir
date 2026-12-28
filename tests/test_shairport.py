@@ -829,3 +829,30 @@ def test_wait_nqptp_ready_gives_up():
         assert sp.wait_nqptp_ready(timeout=5, sleep=slept.append) is False and not slept
     finally:
         sp.nqptp_running, sp.nqptp_ready = old
+
+
+def test_bilibili_album_same_as_title_is_video():
+    """.10 12-28 23:28：B 站把视频标题当专辑名又发了一遍，被认成了“听歌”"""
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    srv.stream_type = "Buffered"
+    t = "自嗨锅破产、拉面说清店，网红速食怎么就活不长"
+    srv.handle_metadata("core", "minm", t.encode())
+    srv.handle_metadata("core", "asar", "某UP主".encode())
+    srv.handle_metadata("core", "asal", t.encode())
+    assert srv.source_label().startswith("看视频 · "), srv.source_label()
+    srv2 = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    t2 = "被中国反超？美国为何丧失汽车霸权"
+    srv2.handle_metadata("core", "minm", t2.encode())
+    srv2.handle_metadata("core", "asal", t2.encode())
+    assert srv2.source_label().startswith("看视频"), srv2.source_label()
+
+
+def test_single_album_same_as_short_title_still_song():
+    """单曲专辑名和歌名一样（短、没有视频那种标点）照样是听歌；专辑名不一样当然是听歌"""
+    for title, album in (("几乎", "几乎"), ("一直都在", "一直都在"), ("晴天", "叶惠美"),
+                         ("被中国反超？美国为何丧失汽车霸权", "某专辑")):
+        srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+        srv.handle_metadata("core", "minm", title.encode())
+        srv.handle_metadata("core", "asar", "歌手".encode())
+        srv.handle_metadata("core", "asal", album.encode())
+        assert srv.source_label().startswith("听歌 · "), (title, srv.source_label())
