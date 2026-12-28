@@ -77,7 +77,8 @@
     async function load() {
         const seq = ++loadSeq;     // 连点时间范围：先发的请求后回来不能盖掉后发的
         try {
-            const r = await fetch('./api/monitor?hours=' + hours);
+            // 收着时只要摘要（顶上那句和小圆点用）：不拉几千个点，每分钟省掉 100KB 上下
+            const r = await fetch('./api/monitor?hours=' + hours + (isOpen() ? '' : '&brief=1'));
             if (!r.ok) throw new Error('HTTP ' + r.status);
             const j = await r.json();
             if (seq !== loadSeq) return;
@@ -110,7 +111,7 @@
     window.openMonitorModal = () => {
         place();
         $('modal-monitor').classList.add('active');
-        if (data) render();
+        if (data && !data.brief) render();     // 先用手上的画出来，新的回来再画；只有摘要就等全的
         load();
     };
     window.closeMonitorModal = () => { $('modal-monitor').classList.remove('active'); hideHover(); };
@@ -138,6 +139,7 @@
     }
 
     function render() {
+        if (data.brief) { load(); return; }   // 手上只有摘要（刚展开）：拉全的，回来再画
         renderReport();
         renderTiles();
         for (const p of document.querySelectorAll('#mon-content .mon-pane')) p.hidden = p.dataset.tab !== tab;
@@ -151,9 +153,16 @@
     // 每条：{ lv: 'ok' | 'warn' | 'bad', title, text, go: 点了去哪（tab 名，或 'ev:种类'） }
     const BUSY_HOST = 70;          // 整台机器 CPU 到这个数算忙
     const LAG_WARN = 1.5;          // 积压到这么多秒，声音会明显晚
+    // 点按时间排好序，二分找离 t 最近的那个（以前从头比到尾：鼠标每动一下、每条卡顿都扫几千个点）
+    function nearest(S, t) {
+        if (!S || !S.length) return null;
+        let lo = 0, hi = S.length - 1;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (S[mid][F.T] < t) lo = mid + 1; else hi = mid; }
+        const a = S[lo], b = lo > 0 ? S[lo - 1] : null;
+        return b && Math.abs(b[F.T] - t) <= Math.abs(a[F.T] - t) ? b : a;
+    }
     function nearSample(S, t) {
-        let best = null;
-        for (const s of S) if (!best || Math.abs(s[F.T] - t) < Math.abs(best[F.T] - t)) best = s;
+        const best = nearest(S, t);
         return best && Math.abs(best[F.T] - t) <= 120 ? best : null;
     }
     function diagnose(d) {
@@ -388,8 +397,7 @@
         const rect = box.getBoundingClientRect();
         const px = (ev.touches ? ev.touches[0].clientX : ev.clientX) - rect.left;
         const t = geo.t0 + (px / rect.width * geo.W - geo.L) / geo.pw * (geo.t1 - geo.t0);
-        let best = null;
-        for (const s of data.samples) if (!best || Math.abs(s[F.T] - t) < Math.abs(best[F.T] - t)) best = s;
+        const best = nearest(data.samples, t);
         if (!best || Math.abs(best[F.T] - t) > data.sample_sec * 3) { hideHover(); return; }
         hideHover();
         const X = geo.x(best[F.T]);
@@ -523,7 +531,7 @@
             box.addEventListener('touchend', () => setTimeout(hideHover, 1500));
         }
         document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
-        if ($('mon-fold')) $('mon-fold').addEventListener('toggle', () => { if (isOpen() && data) render(); });
+        if ($('mon-fold')) $('mon-fold').addEventListener('toggle', () => { if (isOpen()) { if (data) render(); else load(); } });
         let rt = null;
         window.addEventListener('resize', () => {
             clearTimeout(rt);
@@ -535,5 +543,5 @@
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initMonitor);
     else initMonitor();
-    window._miairMonitor = { load, render: () => data && render(), diagnose };
+    window._miairMonitor = { load, render: () => data && render(), diagnose, nearest };
 })();

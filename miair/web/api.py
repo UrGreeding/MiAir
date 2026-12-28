@@ -558,7 +558,8 @@ def create_web_app(config: Config, app_instance, login: WebLogin | None = None) 
             hours = 24.0
         hours = min(72.0, max(1.0, hours))
         from miair.airplay.shairport import MEM_RESTART_MB
-        return web.json_response(mon.report(hours, MEM_RESTART_MB))
+        brief = request.query.get("brief") == "1"
+        return web.json_response(mon.report(hours, MEM_RESTART_MB, brief=brief))
 
     async def handle_execute_update(request):
         """执行一键更新：从 GitHub 下载最新代码覆盖后重启"""

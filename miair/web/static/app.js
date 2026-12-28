@@ -74,7 +74,10 @@
     async function init() {
         _lastDeviceListAt = Date.now();
         await fetchSetting(true);
+        // 网页在后台（切到别的标签、手机锁屏）时不刷新，回到前台马上刷一次；以前一直每 5 秒拉两个接口
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) fetchSetting(false); });
         setInterval(() => {
+            if (document.hidden) return;
             let want = false;
             if (!deviceListShown() && currentSetting.has_account
                     && Date.now() - _lastDeviceListAt >= DEVICE_LIST_RETRY_MS) {

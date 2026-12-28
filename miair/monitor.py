@@ -365,12 +365,14 @@ class Monitor:
 
     # ---- 给网页 ----
 
-    def report(self, hours: float, threshold_mb: float) -> dict:
+    def report(self, hours: float, threshold_mb: float, brief: bool = False) -> dict:
+        """brief：网页监控收着时只要摘要（计数、现在的值、统计），不带几千个点和事件列表"""
         now = time.time()
         since = now - hours * 3600
         with self._lock:
             samples = [s for s in self.samples if s[0] >= since]
             events = [e for e in self.events if e[0] >= since]
+            last = self.samples[-1] if self.samples else None
         counts: dict[str, int] = {}
         for e in events:
             kind = e[1]
@@ -388,8 +390,8 @@ class Monitor:
             if not vals:
                 return None
             return {"avg": round(sum(vals) / len(vals), 1), "max": round(max(vals), 2)}
-        last = self.samples[-1] if self.samples else None
         return {
+            "brief": brief,
             "now": now,
             "hours": hours,
             "sample_sec": SAMPLE_SEC,
@@ -406,6 +408,6 @@ class Monitor:
             "backlog": stat(F_LAG, only_playing=True),
             "counts": counts,
             "labels": EVENT_LABELS,
-            "samples": samples,
-            "events": events,
+            "samples": [] if brief else samples,
+            "events": [] if brief else events,
         }
