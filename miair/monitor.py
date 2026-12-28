@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Callable
 
@@ -17,6 +18,8 @@ log = logging.getLogger("miair")
 SAMPLE_SEC = 60.0
 KEEP_SEC = 3 * 24 * 3600          # 留 3 天
 MAX_EVENTS = 600
+# 换歌、开始停止这类碎事件很多（一首歌好几条），超过上限时先扔这些，免得把三天内的退出、被杀挤掉
+QUIET_KINDS = ("now", "play_start", "play_stop", "silence", "catchup")   # 「启动」不算碎事件：查意外退出要看
 SAVE_EVERY_SEC = 300.0            # 5 分钟写一次盘
 FILE_NAME = "monitor.json"
 
@@ -149,6 +152,21 @@ def host_cpu_ticks(proc_root: str = "/proc") -> tuple[int, int] | None:
     return total - idle, total
 
 
+def _cap_events(events: list) -> list:
+    """留最多 MAX_EVENTS 条：先从最老的碎事件扔起，碎事件扔完了才扔老的重要事件"""
+    extra = len(events) - MAX_EVENTS
+    if extra <= 0:
+        return events
+    drop = set()
+    for i, e in enumerate(events):
+        if len(drop) >= extra:
+            break
+        if e[1] in QUIET_KINDS:
+            drop.add(i)
+    kept = [e for i, e in enumerate(events) if i not in drop]
+    return kept[-MAX_EVENTS:]
+
+
 class _EventHandler(logging.Handler):
     def __init__(self, mon: "Monitor"):
         super().__init__(level=logging.INFO)
@@ -179,7 +197,7 @@ class Monitor:
         self.proc_root = proc_root
         self.cg_root = cg_root
         self.ncpu = ncpu or os.cpu_count() or 1
-        # 一条（见 F_*）：[时间, shairport MB, miair MB, 容器 MB, 在不在放 0/1, shairport 进程号,
+        # 一条（见 F_*）：[时间, shairport MB, miair MB, 容器 MB, 在不在放 0 没 / 1 只有 DLNA / 2 AirPlay, shairport 进程号,
         #                  容器 CPU %, 整台 CPU %, 这一分钟积压最多几秒]；CPU 都按整台机器算（满是 100）
         self.samples: list[list] = []
         self.events: list[list] = []          # [时间, 种类, 原文]
@@ -192,6 +210,9 @@ class Monitor:
         self._last_save = 0.0
         self._task: asyncio.Task | None = None
         self._handler: _EventHandler | None = None
+        # 事件是日志处理在任意线程里加的，修剪 / 存盘 / 给网页时整个换列表：同一把锁，免得加的那条丢了
+        self._lock = threading.RLock()
+        self._save_lock = threading.Lock()     # 关机时和定时存盘不能同时写同一个临时文件
         self._load()
 
     # ---- 存取 ----
@@ -208,21 +229,24 @@ class Monitor:
 
     def save(self):
         tmp = self.path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"samples": self.samples, "events": self.events}, f,
-                          ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, self.path)
-            self._last_save = time.time()
-        except OSError as e:
-            log.debug(f"监控记录写不了: {e}")
+        with self._lock:
+            snap = {"samples": list(self.samples), "events": list(self.events)}
+        with self._save_lock:
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(snap, f, ensure_ascii=False, separators=(",", ":"))
+                os.replace(tmp, self.path)
+                self._last_save = time.time()
+            except OSError as e:
+                log.debug(f"监控记录写不了: {e}")
 
     def _trim(self, now: float):
         cut = now - KEEP_SEC
-        if self.samples and self.samples[0][0] < cut:
-            self.samples = [s for s in self.samples if s[0] >= cut]
-        if self.events and (self.events[0][0] < cut or len(self.events) > MAX_EVENTS):
-            self.events = [e for e in self.events if e[0] >= cut][-MAX_EVENTS:]
+        with self._lock:
+            if self.samples and self.samples[0][0] < cut:
+                self.samples = [s for s in self.samples if s[0] >= cut]
+            if self.events and (self.events[0][0] < cut or len(self.events) > MAX_EVENTS):
+                self.events = _cap_events([e for e in self.events if e[0] >= cut])
 
     # ---- 收集 ----
 
@@ -234,9 +258,10 @@ class Monitor:
                 src = self.source() or ""
             except Exception:
                 src = ""
-        self.events.append([round(t, 1), kind, text[:200]] + ([src[:80]] if src else []))
-        if len(self.events) > MAX_EVENTS:
-            self.events = self.events[-MAX_EVENTS:]
+        with self._lock:
+            self.events.append([round(t, 1), kind, text[:200]] + ([src[:80]] if src else []))
+            if len(self.events) > MAX_EVENTS:
+                self.events = _cap_events(self.events)
         if self.notify:
             try:
                 self.notify(kind, text, t)
@@ -279,18 +304,22 @@ class Monitor:
             if self._last_kills is not None and kills > self._last_kills:
                 self.add_event("oom", f"容器内存满，被系统杀了 {kills - self._last_kills} 个进程", now)
             self._last_kills = kills
+        # 在放：2＝AirPlay 2 在放，1＝只有 DLNA 在放，0＝没在放（shairport 涨速只算 2 的时段）
         try:
-            playing = bool(self.playing())
+            p = self.playing()
+            playing = p if p in (0, 1, 2) and not isinstance(p, bool) else (1 if p else 0)
         except Exception:
-            playing = False
-        playing = playing or self._played_since_sample
+            playing = 0
+        if self._played_since_sample:
+            playing = 2
         self._played_since_sample = False
         cpu, host = self._cpu(now)
         try:
             lag = self.backlog()
         except Exception:
             lag = None
-        self.samples.append([round(now, 1), sp_mb, me, cg, 1 if playing else 0, sp_pid, cpu, host, lag])
+        with self._lock:
+            self.samples.append([round(now, 1), sp_mb, me, cg, playing, sp_pid, cpu, host, lag])
         self._trim(now)
 
     # ---- 运行 ----
@@ -335,15 +364,17 @@ class Monitor:
     def report(self, hours: float, threshold_mb: float) -> dict:
         now = time.time()
         since = now - hours * 3600
-        samples = [s for s in self.samples if s[0] >= since]
-        events = [e for e in self.events if e[0] >= since]
+        with self._lock:
+            samples = [s for s in self.samples if s[0] >= since]
+            events = [e for e in self.events if e[0] >= since]
         counts: dict[str, int] = {}
-        for _, kind, _ in events:
+        for e in events:
+            kind = e[1]
             counts[kind] = counts.get(kind, 0) + 1
-        # shairport 播放时每小时涨多少：同一个进程、前后两点都在放的才算
+        # shairport 播放时每小时涨多少：同一个进程、前后两点都在用 AirPlay 2 放的才算（DLNA 放时 shairport 不干活）
         grow, play_sec = 0.0, 0.0
         for a, b in zip(samples, samples[1:]):
-            if (a[F_PLAY] and b[F_PLAY] and a[F_PID] and a[F_PID] == b[F_PID]
+            if (a[F_PLAY] == 2 and b[F_PLAY] == 2 and a[F_PID] and a[F_PID] == b[F_PID]
                     and a[F_SP] is not None and b[F_SP] is not None and b[0] - a[0] <= SAMPLE_SEC * 3):
                 grow += b[F_SP] - a[F_SP]
                 play_sec += b[0] - a[0]

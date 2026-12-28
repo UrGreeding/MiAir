@@ -84,7 +84,7 @@ def test_play_start_between_samples_counts_as_playing():
     m.on_log(logging.INFO, "AirPlay 2: 开始播放 (pbeg) → 小爱音箱Play", 999.0)
     m.sample(1000.0)
     m.sample(1060.0)
-    assert [s[4] for s in m.samples] == [1, 0]
+    assert [s[4] for s in m.samples] == [2, 0], "AirPlay 开始过记 2（AirPlay 在放）"
 
 
 def test_on_log_kinds():
@@ -157,10 +157,13 @@ def test_report_growth_only_same_process_while_playing():
     # 放 20 分钟涨 20M；中间换了进程（重启）那一下不算；没在放的不算
     s = []
     for i in range(21):
-        s.append([t + i * 60, 10 + i, 40, 60, 1, 27, 2.0 + i % 2, 10.0, 0.4])
-    s.append([t + 21 * 60, 9, 40, 60, 1, 99, 2.0, 10.0, 0.4])            # 重启了：掉回 9M
+        s.append([t + i * 60, 10 + i, 40, 60, 2, 27, 2.0 + i % 2, 10.0, 0.4])
+    s.append([t + 21 * 60, 9, 40, 60, 2, 99, 2.0, 10.0, 0.4])            # 重启了：掉回 9M
     for i in range(1, 6):
         s.append([t + (21 + i) * 60, 9 + 50 * i, 40, 60, 0, 99, 1.0, 10.0, None])   # 没在放，涨了也不算
+    for i in range(1, 16):
+        # 只有 DLNA 在放（1）：shairport 不干活，这段不算进涨速和播放分钟
+        s.append([t + (26 + i) * 60, 259, 40, 60, 1, 99, 1.0, 10.0, None])
     m.samples = s
     m.events = [[now - 100, "mem_restart", "a"], [now - 90, "stutter", "b"], [now - 99999, "crash", "old"]]
     r = m.report(24, 80)
@@ -365,6 +368,10 @@ def test_event_records_source():
     assert m.events[-1][1] == "now"
     m.save()
     assert len(mon.Monitor(d).events) == 3, "带来源的事件存了读不回来"
+    # 网页取数据：带来源的事件（4 项）也要能统计，.10 上 12-28 08:01 这里抛错，网页显示“读不到”
+    r = m.report(6, 80)
+    assert r["counts"]["stutter"] == 1 and r["counts"]["now"] == 1, r["counts"]
+    assert any(len(e) == 4 for e in r["events"]), "网页拿不到事件的来源"
     # 抛错的来源不影响记事件
     m2 = mon.Monitor(d, proc_root=_proc(), cg_root=_cg(), source=lambda: 1 / 0)
     m2.on_log(logging.INFO, "音箱卡了一下", t0 + 3)
@@ -377,3 +384,68 @@ def test_web_events_clickable():
     assert "$('mon-events').addEventListener('click', toggleEv)" in js, '事件点不开'
     assert "class=\"ev-full\"" in js and "当时在放" in js, '点开没有全文 / 当时在放什么'
     assert "$('mon-chips').addEventListener('click'" in js and 'onlyKind' in js, '小标签点了不能只看这一种'
+
+
+# ---- 事件上限：碎事件多了不能把重要的挤掉 ----
+# 一首歌有开始、在放、换歌空当好几条，600 条上限大约半天就满；以前满了按时间扔，
+# 三天里的“意外退出 / 被杀”半天后就看不到了
+def test_events_cap_keeps_important():
+    d = tempfile.mkdtemp()
+    m = mon.Monitor(d, proc_root=_proc(), cg_root=_cg())
+    t0 = time.time() - 3600 * 20
+    m.add_event("crash", "shairport-sync 退出 (code=-9)", t0)
+    for i in range(mon.MAX_EVENTS + 50):
+        m.add_event("now" if i % 2 else "silence", f"碎事件 {i}", t0 + 10 + i * 60)
+    assert len(m.events) <= mon.MAX_EVENTS
+    assert any(e[1] == "crash" for e in m.events), "重要事件被碎事件挤掉了"
+    # 存盘再读回来、按时间修剪时也一样
+    m.save()
+    m2 = mon.Monitor(d, proc_root=_proc(), cg_root=_cg())
+    m2._trim(time.time())
+    assert any(e[1] == "crash" for e in m2.events)
+    # 全是重要事件时照样只留最新的 MAX_EVENTS 条
+    m3 = mon.Monitor(tempfile.mkdtemp(), proc_root=_proc(), cg_root=_cg())
+    for i in range(mon.MAX_EVENTS + 5):
+        m3.add_event("stutter", f"卡 {i}", t0 + i)
+    assert len(m3.events) == mon.MAX_EVENTS and m3.events[-1][2] == f"卡 {mon.MAX_EVENTS + 4}"
+
+
+def test_web_monitor_ignores_stale_response():
+    """连点 6 小时 / 24 小时 / 3 天：先发的请求后回来不能把后选的范围盖掉"""
+    base = os.path.join(os.path.dirname(__file__), '..', 'miair', 'web', 'static')
+    js = open(os.path.join(base, 'monitor.js'), encoding='utf-8').read()
+    assert 'const seq = ++loadSeq' in js and 'if (seq !== loadSeq) return;' in js, '旧请求会盖掉新的'
+
+
+def test_sample_play_kind():
+    """playing 回 2（AirPlay）/ 1（只有 DLNA）/ 0；回 True/False 的老写法照样当 1/0"""
+    for ret, want in ((2, 2), (1, 1), (0, 0), (True, 1), (False, 0)):
+        m = _mon(proc_root=_proc(), cg_root=_cg(), playing=lambda r=ret: r)
+        m.sample(1000.0)
+        assert m.samples[-1][mon.F_PLAY] == want, (ret, m.samples[-1])
+    m = _mon(proc_root=_proc(), cg_root=_cg(), playing=lambda: 0)
+    m.on_log(logging.INFO, "AirPlay 2: 开始播放 (pbeg) → x", time.time())
+    m.sample(1000.0)
+    assert m.samples[-1][mon.F_PLAY] == 2, "这一分钟里 AirPlay 开始放过，算 AirPlay 在放"
+
+
+def test_web_monitor_round2():
+    base = os.path.join(os.path.dirname(__file__), '..', 'miair', 'web', 'static')
+    js = open(os.path.join(base, 'monitor.js'), encoding='utf-8').read()
+    # 时间刻度按本地时间对齐：按秒数直接取整是世界时，北京 3 天图只出 08:00 / 20:00、没有日期
+    assert 'getTimezoneOffset()' in js, '时间刻度没按本地时间对齐'
+    # 登录失败算问题：Bark 推了，网页却写一切正常
+    for name in ("PROBLEM_KINDS", "MARK_KINDS", "CHIP_NAMES", "KIND_COLOR"):
+        seg = js[js.index("const " + name):]
+        seg = seg[:seg.index(";")]
+        assert "login_fail" in seg, f"{name} 里没有登录失败"
+    # 画图出错不能说成“读不到”
+    assert '监控画图出错' in js
+
+
+def test_app_login_warning_not_counted_twice():
+    """auth 已经记了一条登录失败；app 里那句不能再被认成登录失败（以前次数翻倍）"""
+    src = open(os.path.join(os.path.dirname(__file__), '..', 'miair', 'app.py'), encoding='utf-8').read()
+    import re as _re
+    for m_ in _re.finditer(r'log\.(?:warning|error|info)\(f?"([^"]*DLNA 服务[^"]*)"', src):
+        assert not any(k == "login_fail" and p.search(m_.group(1)) for k, p in mon.EVENT_RULES), m_.group(1)

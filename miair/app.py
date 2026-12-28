@@ -303,7 +303,7 @@ class MiAir:
         # 运行监控：先挂上，后面启动过程里的重启、出错也能记到
         try:
             self.notifier = Notifier(self.config, device_name=self._speaker_names)
-            self.monitor = Monitor(self.config.conf_path, playing=self.any_playing, backlog=self.backlog_peak_sec,
+            self.monitor = Monitor(self.config.conf_path, playing=self.playing_kind, backlog=self.backlog_peak_sec,
                                    notify=self.notifier.on_event, source=self.playing_source)
             await self.monitor.start()
         except Exception as e:
@@ -334,7 +334,7 @@ class MiAir:
             # 检查登录状态
             if not self.auth.is_logged_in():
                 self.last_start_error = "小米账号登录失败"
-                log.warning("登录失败，无法启动 DLNA 服务")
+                log.warning("没登录上小米账号，DLNA 服务先不启动")   # 别以「登录失败」开头：auth 已记过一条，监控会数成两次
                 # 清空渲染器和控制器，避免显示旧设备
                 self.renderers.clear()
                 self._did_to_udn.clear()
@@ -465,15 +465,19 @@ class MiAir:
         self._did_to_udn.clear()
         self.dlna_running = False
 
-    def any_playing(self) -> bool:
-        """AirPlay 或 DLNA 有没有在放（监控画播放时段用）"""
+    def playing_kind(self) -> int:
+        """监控用：2＝AirPlay 在放，1＝只有 DLNA 在放，0＝没在放"""
         mgr = self.airplay_manager
         if mgr is not None:
             for sa in list(mgr.speaker_airplays.values()):
                 srv = getattr(sa, "airplay_server", None)
                 if srv is not None and srv.is_playing:
-                    return True
-        return any(r.transport_state == TRANSPORT_STATE_PLAYING for r in list(self.renderers.values()))
+                    return 2
+        return 1 if any(r.transport_state == TRANSPORT_STATE_PLAYING for r in list(self.renderers.values())) else 0
+
+    def any_playing(self) -> bool:
+        """AirPlay 或 DLNA 有没有在放"""
+        return self.playing_kind() > 0
 
     def _speaker_names(self) -> str:
         """通知里写上是哪个音箱"""

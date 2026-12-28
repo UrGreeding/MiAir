@@ -683,3 +683,17 @@ def test_source_label_and_codes_summary():
         assert srv.source_label() == "看视频", srv.source_label()
     finally:
         sp.log.removeHandler(h)
+
+
+def test_title_arriving_before_pbeg_is_kept():
+    """手机常常先发歌名再发 pbeg：开始播放时不能把这首的歌名清掉（以前在开始时清）"""
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    srv.on_play_start = lambda url: None
+    srv.on_play_stop = lambda: None
+    srv.handle_metadata("ssnc", "styp", b"Buffered")
+    srv.handle_metadata("core", "minm", "晴天".encode())
+    srv.handle_metadata("core", "asar", "周杰伦".encode())
+    srv.handle_metadata("ssnc", "pbeg", b"")
+    assert srv.source_label() == "听歌 · 晴天 - 周杰伦", srv.source_label()
+    srv._end_session("测试")
+    assert srv.now_title == "" and srv.now_artist == "", "结束后歌名还留着"

@@ -110,17 +110,19 @@ class Notifier:
             self._q.put_nowait((title, body))
         except queue.Full:
             return
-        if self._thread is None or not self._thread.is_alive():
-            self._thread = threading.Thread(target=self._worker, name="bark", daemon=True)
-            self._thread.start()
+        # 发送线程起一次就一直等着（以前空闲 30 秒就退：退的那一刻放进来的一条会卡在队列里没人发）
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._worker, name="bark", daemon=True)
+                self._thread.start()
 
     def _worker(self):
         while True:
+            title, body = self._q.get()
             try:
-                title, body = self._q.get(timeout=30)
-            except queue.Empty:
-                return
-            ok, msg = self.sender(self.config.bark_server, self.config.bark_key, title, body)
+                ok, msg = self.sender(self.config.bark_server, self.config.bark_key, title, body)
+            except Exception as e:
+                ok, msg = False, repr(e)
             if not ok:
                 # 用 info：不能让这句又被当成“出错”事件，再触发通知
                 log.info(f"Bark 通知没发成（{msg}）")

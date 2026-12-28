@@ -4,13 +4,13 @@
     // 采样各列，和 miair/monitor.py 的 F_* 一致
     const F = { T: 0, SP: 1, ME: 2, CG: 3, PLAY: 4, PID: 5, CPU: 6, HOST: 7, LAG: 8 };
     const KIND_COLOR = {
-        crash: 'var(--mon-bad)', oom: 'var(--mon-bad)', error: 'var(--mon-bad)', cloud_fail: 'var(--mon-bad)',
+        crash: 'var(--mon-bad)', oom: 'var(--mon-bad)', error: 'var(--mon-bad)', cloud_fail: 'var(--mon-bad)', login_fail: 'var(--mon-bad)',
         mem_restart: 'var(--mon-info)', start: 'var(--mon-info)', nqptp: 'var(--mon-info)', mdns: 'var(--mon-warn)',
         stutter: 'var(--mon-warn)', silence: 'var(--text-muted)', catchup: 'var(--text-muted)',
         play_start: 'var(--text-muted)', play_stop: 'var(--text-muted)', now: 'var(--text-muted)',
     };
     // 内存图底部打点的种类（其余只在列表里）
-    const MARK_KINDS = ['crash', 'oom', 'error', 'cloud_fail', 'mem_restart', 'start', 'nqptp', 'mdns', 'stutter'];
+    const MARK_KINDS = ['crash', 'oom', 'error', 'cloud_fail', 'login_fail', 'mem_restart', 'start', 'nqptp', 'mdns', 'stutter'];
     // 列表默认不显示的（太多太碎）；「手机没送声音」.10 上实测每首歌换歌时都有一次（3 秒），不是毛病
     const QUIET_KINDS = ['play_start', 'play_stop', 'catchup', 'silence', 'now'];
     const LIST_STEP = 20;
@@ -43,8 +43,8 @@
     // 上面四个数字也是标签：点哪个下面就看哪个
     const TABS = ['mem', 'cpu', 'lag', 'ev'];
     // 算「事件」里问题的种类（自动重启内存是正常保养，单独写）
-    const PROBLEM_KINDS = ['crash', 'oom', 'stutter', 'cloud_fail', 'mdns', 'nqptp', 'error'];
-    const CHIP_NAMES = { crash: '意外退出', oom: '被系统杀', stutter: '卡顿', cloud_fail: '小米云出错', mdns: '搜不到', nqptp: '对时重启', error: '其他出错', mem_restart: '内存大自动重启' };
+    const PROBLEM_KINDS = ['crash', 'oom', 'stutter', 'login_fail', 'cloud_fail', 'mdns', 'nqptp', 'error'];
+    const CHIP_NAMES = { crash: '意外退出', oom: '被系统杀', stutter: '卡顿', login_fail: '登录失败', cloud_fail: '小米云出错', mdns: '搜不到', nqptp: '对时重启', error: '其他出错', mem_restart: '内存大自动重启' };
     let tab = 'mem';
     try { if (TABS.includes(localStorage.getItem('miair-mon-tab'))) tab = localStorage.getItem('miair-mon-tab'); } catch (e) { /* 无痕模式 */ }
     let hours = 24;
@@ -69,15 +69,27 @@
     const pct = (v) => (v == null ? '—' : num(v) + '%');
     const sec = (v) => (v == null ? '—' : (Math.round(v * 10) / 10) + 's');
 
+    let loadSeq = 0;
     async function load() {
+        const seq = ++loadSeq;     // 连点时间范围：先发的请求后回来不能盖掉后发的
         try {
             const r = await fetch('./api/monitor?hours=' + hours);
             if (!r.ok) throw new Error('HTTP ' + r.status);
-            data = await r.json();
+            const j = await r.json();
+            if (seq !== loadSeq) return;
+            data = j;
+        } catch (e) {
+            if (seq !== loadSeq) return;
+            $('mon-tabs').innerHTML = '<div class="empty">监控数据读不到（' + esc(e.message) + '）</div>';
+            if ($('hint-mon')) $('hint-mon').textContent = '读不到';
+            return;
+        }
+        // 画图出错和接口读不到分开说，不然看着像接口坏了
+        try {
             renderHint();
             if (isOpen()) render();   // 收着时不画：看不见，宽度也是 0
         } catch (e) {
-            $('mon-tabs').innerHTML = '<div class="empty">监控数据读不到（' + esc(e.message) + '）</div>';
+            $('mon-tabs').innerHTML = '<div class="empty">监控画图出错（' + esc(e.message) + '）</div>';
         }
     }
 
@@ -92,6 +104,7 @@
         const bits = [];
         if (killed) bits.push('被杀 ' + killed);
         if (n.stutter) bits.push('卡顿 ' + n.stutter);
+        if (n.login_fail) bits.push('登录失败 ' + n.login_fail);
         if (n.cloud_fail) bits.push('云出错 ' + n.cloud_fail);
         if (n.mdns) bits.push('搜不到 ' + n.mdns);
         const span = data.hours >= 72 ? '3 天' : data.hours + ' 小时';
@@ -154,9 +167,6 @@
             '<button type="button" class="mon-chip' + (onlyKind === k ? ' on' : '') + '" data-kind="' + k + '" style="--mon-c:' + (KIND_COLOR[k] || 'var(--text-muted)') + '">' + esc(CHIP_NAMES[k] || k) + ' <b>' + n[k] + '</b></button>').join('')
             : '<span class="mon-chip ok">这段时间一切正常</span>';
     }
-    function tile(k, v, s) {
-        return '<div class="mon-tile"><div class="k">' + esc(k) + '</div>' + v + '<div class="s">' + esc(s) + '</div></div>';
-    }
 
     function renderLegend(c) {
         let h = c.lines.slice().reverse().map((l) => '<span><i style="background:' + l.color + '"></i>' + esc(l.name) + '</span>').join('');
@@ -217,7 +227,9 @@
         for (const l of c.lines) g += path(S, l, x, y);
         // 时间刻度
         const tickH = d.hours <= 6 ? 1 : d.hours <= 24 ? 4 : 12;
-        const first = Math.ceil(t0 / 3600 / tickH) * tickH * 3600;
+        // 按本地时间对齐（直接按秒数取整是世界时：北京时间 3 天图只会出 08:00 / 20:00，看不到日期）
+        const off = new Date(t0 * 1000).getTimezoneOffset() * 60;
+        const first = Math.ceil((t0 - off) / 3600 / tickH) * tickH * 3600 + off;
         for (let t = first; t <= t1; t += tickH * 3600) {
             const dd = new Date(t * 1000);
             const lab = (dd.getHours() === 0 && d.hours > 24) ? (pad(dd.getMonth() + 1) + '-' + pad(dd.getDate())) : (pad(dd.getHours()) + ':00');

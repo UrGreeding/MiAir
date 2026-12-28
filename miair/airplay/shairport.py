@@ -817,7 +817,6 @@ class ShairportAirPlayServer:
             self._idle_stopped = False
             self._pending_end = None
             self._last_pcm = time.time()
-            self.now_title = self.now_artist = ""   # 上一个 App 的歌名别留着
             log.info(f"AirPlay 2: 开始播放 ({why}) → {self.device_name}")
             self._stream_server.start_streaming()
             if self.on_play_start:      # 只是把任务交给事件循环，不会卡住
@@ -841,6 +840,8 @@ class ShairportAirPlayServer:
                 seen = " ".join(f"{k}×{n}" for k, n in sorted(codes.items()))
                 log.info(f"AirPlay 2: 这次收到的元数据（流类型 {getattr(self, 'stream_type', '') or '没说'}）: {seen[:400]}")
                 self._codes_seen = {}
+            # 歌名在这里清，不在开始时清：手机常常先发歌名再发 pbeg，开始时清会把这首的歌名清掉
+            self.now_title = self.now_artist = ""
             self._end_seq += 1
             t = threading.Timer(STREAM_CLOSE_MAX, self._close_stream_later, args=(self._end_seq,))
             t.daemon = True
