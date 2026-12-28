@@ -753,7 +753,9 @@ class ShairportAirPlayServer:
 
     def source_label(self) -> str:
         """「听歌 · 晴天 - 周杰伦」「看视频」这样一句；什么都不知道时空串"""
-        kind = {"Buffered": "听歌", "Realtime": "看视频"}.get(getattr(self, "stream_type", ""), "")
+        st = getattr(self, "stream_type", "").lower()
+        # 只认关键字：不同版本可能写 Buffered / Buffered Audio / Realtime Audio 这样
+        kind = "听歌" if "buffered" in st else "看视频" if "realtime" in st else ""
         title, artist = getattr(self, "now_title", ""), getattr(self, "now_artist", "")
         song = title + (" - " + artist if title and artist else "")
         return " · ".join(x for x in (kind, song) if x)

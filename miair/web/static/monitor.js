@@ -7,12 +7,12 @@
         crash: 'var(--mon-bad)', oom: 'var(--mon-bad)', error: 'var(--mon-bad)', cloud_fail: 'var(--mon-bad)', login_fail: 'var(--mon-bad)',
         mem_restart: 'var(--mon-info)', start: 'var(--mon-info)', nqptp: 'var(--mon-info)', mdns: 'var(--mon-warn)',
         stutter: 'var(--mon-warn)', silence: 'var(--text-muted)', catchup: 'var(--text-muted)',
-        play_start: 'var(--text-muted)', play_stop: 'var(--text-muted)', now: 'var(--text-muted)',
+        play_start: 'var(--text-muted)', play_stop: 'var(--text-muted)', now: 'var(--text-muted)', meta: 'var(--text-muted)',
     };
     // 内存图底部打点的种类（其余只在列表里）
     const MARK_KINDS = ['crash', 'oom', 'error', 'cloud_fail', 'login_fail', 'mem_restart', 'start', 'nqptp', 'mdns', 'stutter'];
     // 列表默认不显示的（太多太碎）；「手机没送声音」.10 上实测每首歌换歌时都有一次（3 秒），不是毛病
-    const QUIET_KINDS = ['play_start', 'play_stop', 'catchup', 'silence', 'now'];
+    const QUIET_KINDS = ['play_start', 'play_stop', 'catchup', 'silence', 'now', 'meta'];
     const LIST_STEP = 20;
 
     // 三张图：各自的线、纵轴
@@ -432,8 +432,8 @@
                 '<span class="lb" style="--mon-c:' + (KIND_COLOR[e[1]] || 'var(--text-muted)') + '">' + esc(data.labels[e[1]] || e[1]) + '</span>' +
                 (e[3] ? '<span class="src">' + esc(e[3].split(' · ')[0]) + '</span>' : '') +
                 '<span class="dt">' + esc(detail(e)) + '</span></div>' +
-                (open ? '<div class="ev-full">' + esc(e[2]) + (e[3] ? '<div class="ev-src">当时在放：' + esc(e[3]) + '</div>' : '') +
-                    '<div class="ev-src">' + fmtTime(e[0], true) + ':' + pad(new Date(e[0] * 1000).getSeconds()) + '</div></div>' : '') +
+                // 点开只补看不到的：被截断的全文；“当时在放”和原文重复（比如「在放」这一条）就不写
+                (open ? '<div class="ev-full">' + esc(e[2]) + (e[3] && !String(e[2]).includes(e[3]) ? '<div class="ev-src">当时在放：' + esc(e[3]) + '</div>' : '') + '</div>' : '') +
                 '</div>';
         }).join('');
         const more = list.length > listN ? '<button type="button" id="mon-more">再显示 ' + Math.min(LIST_STEP, list.length - listN) + ' 条</button>' : '<span></span>';

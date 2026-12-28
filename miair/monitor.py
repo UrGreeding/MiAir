@@ -19,7 +19,7 @@ SAMPLE_SEC = 60.0
 KEEP_SEC = 3 * 24 * 3600          # 留 3 天
 MAX_EVENTS = 600
 # 换歌、开始停止这类碎事件很多（一首歌好几条），超过上限时先扔这些，免得把三天内的退出、被杀挤掉
-QUIET_KINDS = ("now", "play_start", "play_stop", "silence", "catchup")   # 「启动」不算碎事件：查意外退出要看
+QUIET_KINDS = ("now", "meta", "play_start", "play_stop", "silence", "catchup")   # 「启动」不算碎事件：查意外退出要看
 SAVE_EVERY_SEC = 300.0            # 5 分钟写一次盘
 FILE_NAME = "monitor.json"
 
@@ -37,6 +37,7 @@ EVENT_RULES: list[tuple[str, re.Pattern]] = [
     ("catchup", re.compile(r"加快 1% 慢慢追")),
     ("play_start", re.compile(r"AirPlay 2: 开始播放")),
     ("now", re.compile(r"AirPlay 2: 在放 ")),
+    ("meta", re.compile(r"AirPlay 2: 这次收到的元数据")),   # 记下来认 App 用（容器日志重启就没了）
     ("play_stop", re.compile(r"AirPlay 2: 停止播放")),
     ("mdns", re.compile(r"局域网里搜不到|还是搜不到|广播恢复不了")),
     ("nqptp", re.compile(r"nqptp 不在了|nqptp 拉不起来")),
@@ -54,6 +55,7 @@ EVENT_LABELS = {
     "play_start": "开始播放",
     "play_stop": "停止播放",
     "now": "在放",
+    "meta": "收到的元数据",
     "mdns": "手机搜不到，重新广播",
     "nqptp": "对时程序 nqptp 重新拉起",
     "cloud_fail": "小米云出错",

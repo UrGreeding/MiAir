@@ -450,3 +450,21 @@ def test_app_login_warning_not_counted_twice():
     for m_ in _re.finditer(r'log\.(?:warning|error|info)\(f?"([^"]*DLNA 服务[^"]*)"', src):
         assert not any(k == "login_fail" and p.search(m_.group(1)) for k, p in mon.EVENT_RULES), m_.group(1)
 
+
+
+def test_meta_summary_kept_as_event():
+    """每次停止时那行“这次收到的元数据”记进监控：容器重启后日志没了，还能查当时手机发了什么（认 App 用）"""
+    m = _mon()
+    m.on_log(logging.INFO, "AirPlay 2: 这次收到的元数据（流类型 没说）: core/minm×1 ssnc/pbeg×1", time.time())
+    assert m.events[-1][1] == "meta", m.events
+    assert "meta" in mon.QUIET_KINDS, "元数据这条是碎事件，满了先扔"
+
+
+def test_web_event_detail_no_repeats():
+    """点开事件：时间行里已经有了不再写一遍；“当时在放”和原文一样（「在放」那条）不再重复"""
+    base = os.path.join(os.path.dirname(__file__), '..', 'miair', 'web', 'static')
+    js = open(os.path.join(base, 'monitor.js'), encoding='utf-8').read()
+    full = js[js.index('class="ev-full"'):]
+    full = full[:full.index("\n")]
+    assert "getSeconds" not in full and "fmtTime" not in full, "点开又写了一遍时间"
+    assert "includes(e[3])" in full, "「在放」那条点开又重复一遍歌名"

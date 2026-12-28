@@ -721,3 +721,11 @@ def test_title_after_pend_kept_when_pbeg_late():
     srv.handle_metadata("ssnc", "pbeg", b"")
     srv._end_session("测试")
     assert srv.now_title == ""
+
+
+def test_stream_type_matched_by_keyword():
+    """流类型不同版本写法不一样（Buffered Audio / Realtime Audio 等），按关键字认"""
+    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+    for raw, want in (("Realtime Audio", "看视频"), ("buffered", "听歌"), ("Buffered Audio Stream", "听歌"), ("", "")):
+        srv.stream_type = raw
+        assert srv.source_label() == want, (raw, srv.source_label())
