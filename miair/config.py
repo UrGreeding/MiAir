@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import ipaddress
 import json
 import logging
@@ -372,7 +373,9 @@ class Config:
             self.speakers[did] = Speaker(did=did)
         speaker = self.speakers[did]
         if isinstance(speaker, dict):
-            speaker = Speaker(**speaker)
+            # 不认识的字段丢掉（退回旧版、手改过）：以前直接报错，启动失败、网页都打不开
+            names = {f.name for f in dataclasses.fields(Speaker)}
+            speaker = Speaker(**{k: v for k, v in speaker.items() if k in names})
             self.speakers[did] = speaker
         speaker.ensure_udn()
         return speaker

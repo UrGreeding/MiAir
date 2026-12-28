@@ -227,7 +227,7 @@ class SSDPServer:
         # 解析 ST (Search Target)
         st = ""
         mx = 3
-        for line in message.split("\r\n"):
+        for line in message.splitlines():     # 有的设备只用 \n 换行
             lower = line.lower()
             if lower.startswith("st:"):
                 st = line.split(":", 1)[1].strip()

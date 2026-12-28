@@ -516,6 +516,8 @@ def test_periodic_check_no_restart_on_network_blip():
             m = app_mod.MiAir.__new__(app_mod.MiAir)
             m.config = auth.config
             m.auth = auth
+            m.airplay_manager = None            # 真程序里都有：没在放
+            m.renderers = {}
             restarted = []
             old_restart, old_asyncio, old_time = api._restart_process, app_mod.asyncio, time_mod.time
             offset = [0.0]

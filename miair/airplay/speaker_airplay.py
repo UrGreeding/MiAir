@@ -191,14 +191,7 @@ class SpeakerAirPlay:
                     default_vol = getattr(self.config, 'default_volume', 0)
                     follow_dev_vol = getattr(self.config, 'follow_device_volume', False)
                     if follow_dev_vol:
-                        try:
-                            current_vol = await self.controller.get_volume()
-                            self._music_volume = current_vol
-                            if self.airplay_server:
-                                self.airplay_server._last_volume_db = self._vol_pct_to_db(current_vol)
-                            log.info(f"AirPlay 已跟随设备当前音量到 {self.device_name}: {current_vol}%")
-                        except Exception as e:
-                            log.error(f"AirPlay 获取当前音量失败: {e}")
+                        await self._follow_device_volume()
                     elif default_vol > 0:
                         await asyncio.sleep(0.5)
                         await self.controller.set_volume(default_vol)
@@ -277,6 +270,22 @@ class SpeakerAirPlay:
             except Exception as e:
                 log.warning(f"AirPlay: 通知关流出错: {e}")
 
+    async def _follow_device_volume(self):
+        """跟随音箱当前音量。读失败就不动（以前拿记着的值当真音量，刚启动是 50，
+        被小爱打断续播后音箱从 20 一下跳到 50）"""
+        try:
+            current_vol = await self.controller.get_volume(strict=True)
+        except Exception as e:
+            log.error(f"AirPlay 获取当前音量失败: {e}")
+            return
+        if current_vol is None:
+            log.warning(f"AirPlay 读 {self.device_name} 的音量没成功，这次不跟随")
+            return
+        self._music_volume = current_vol
+        if self.airplay_server:
+            self.airplay_server._last_volume_db = self._vol_pct_to_db(current_vol)
+        log.info(f"AirPlay 已跟随设备当前音量到 {self.device_name}: {current_vol}%")
+
     def _start_poll(self):
         """启动 AirPlay 状态轮询任务（仅在 auto_resume_on_interrupt 开启时）"""
         # 未开启自动续播则不启动轮询，避免无意义的 API 调用
@@ -325,6 +334,7 @@ class SpeakerAirPlay:
                     resume_delay = 5
                     if self.config:
                         resume_delay = getattr(self.config, 'resume_delay_seconds', 5)
+                    gen = self._gen
                     await asyncio.sleep(resume_delay)
 
                     # 再次检查 AirPlay 是否仍然活跃
@@ -332,6 +342,9 @@ class SpeakerAirPlay:
                         break
                     if self.airplay_server and not self.airplay_server.is_playing:
                         break
+                    # 等的这几秒里换了会话（新的已经在推）：不再推，免得和新会话撞车
+                    if gen != self._gen or time.time() < self._play_grace_until:
+                        continue
 
                     # 重新播放（使用新 URL 防止音箱缓存旧响应）
                     base_url = self._stream_url.split('?')[0]

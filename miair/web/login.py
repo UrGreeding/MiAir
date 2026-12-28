@@ -31,6 +31,21 @@ COOKIE_NAME = "miair_session"
 COOKIE_MAX_AGE = 30 * 24 * 3600
 MAX_FAILS = 5
 LOCK_SEC = 120
+MAX_FAIL_KEYS = 1024              # 失败记录最多留这么多条（换着地址试也涨不上去）
+
+
+def client_key(remote: str | None) -> str:
+    """限流按什么算“同一个来源”：IPv4 按地址；IPv6 按 /64 网段（一个网段里地址能随便换）"""
+    remote = remote or "?"
+    try:
+        ip = ipaddress.ip_address(remote)
+    except ValueError:
+        return remote
+    if ip.version == 6:
+        if ip.ipv4_mapped:                    # ::ffff:192.0.2.7 当 IPv4 算
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
 REVOKED_FILE = ".web_revoked"     # 按过"退出"的登录，到原本过期时间前都不认
 MAX_CHECKING = 4                  # 同时最多验几个密码（每个来源最多 1 个）
 # 算密码专用一个线程：PBKDF2 很费 CPU，挤进默认线程池会拖慢别的读写
@@ -282,6 +297,15 @@ class WebLogin:
             n = 0                      # 上一轮锁过期了，重新数
         n += 1
         self._fails[who] = (n, time.time() + LOCK_SEC if n >= MAX_FAILS else 0.0)
+        if len(self._fails) > MAX_FAIL_KEYS:
+            # 先清没在锁着的，还多就清最老的（dict 按加入顺序）
+            now = time.time()
+            for k in [k for k, (_, u) in self._fails.items() if u <= now and k != who]:
+                del self._fails[k]
+                if len(self._fails) <= MAX_FAIL_KEYS // 2:
+                    break
+            while len(self._fails) > MAX_FAIL_KEYS:
+                del self._fails[next(iter(self._fails))]
 
     # ---- 路由 ----
 
@@ -294,7 +318,7 @@ class WebLogin:
     async def handle_login(self, request: web.Request):
         if not self.enabled:
             return web.json_response({"ok": True})
-        who = request.remote or "?"
+        who = client_key(request.remote)
         wait = self._locked_for(who)
         if wait > 0:
             return web.json_response({"ok": False, "error": f"错太多次了，{int(wait) + 1} 秒后再试"}, status=429)
@@ -336,7 +360,7 @@ class WebLogin:
 
     async def handle_change(self, request: web.Request):
         """改网页登录的用户名密码。已经有密码时要先输对现在的密码（连错照样会锁）"""
-        who = request.remote or "?"
+        who = client_key(request.remote)
         wait = self._locked_for(who)
         if wait > 0:
             return web.json_response({"ok": False, "error": f"错太多次了，{int(wait) + 1} 秒后再试"}, status=429)

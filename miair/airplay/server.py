@@ -174,7 +174,8 @@ class AirPlayServer(RtspHandlerMixin, RtpReceiverMixin):
         self._running = False
         if self._rtsp_socket:
             self._rtsp_socket.close()
-        self._mdns.stop()
+        # 注销广播是同步的（要等广播发完、等线程，1 秒多），放到线程里做，不卡网页和监控
+        await asyncio.to_thread(self._mdns.stop)
         await self._stream_server.stop()
         log.info("AirPlay 服务已停止")
 

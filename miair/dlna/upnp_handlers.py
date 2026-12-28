@@ -7,7 +7,7 @@ import time
 
 from aiohttp import web
 
-from miair.dlna.eventing import EventManager, build_last_change_event
+from miair.dlna.eventing import EventManager, build_connection_manager_event, build_last_change_event
 from miair.dlna.renderer import DLNARenderer
 from miair.dlna.soap_handler import (
     handle_soap_request,
@@ -137,7 +137,7 @@ class UpnpHandlersMixin:
         callback_url = m.group(1) if m else callback.strip().strip("<>")
         timeout = self._parse_timeout(request.headers.get("TIMEOUT", ""))
 
-        sid = event_manager.subscribe(callback_url, timeout)
+        sid = event_manager.subscribe(callback_url, timeout, service=service)
 
         # 发送初始事件 (参照 MaCast: 在后台发送完整状态，不阻塞 SUBSCRIBE 响应)
         renderer = self.renderers.get(udn)
@@ -167,10 +167,17 @@ class UpnpHandlersMixin:
         if not sub:
             return
         # 参照 MaCast: 初始事件发送该服务的所有 observed 状态变量
-        event_xml = build_last_change_event(
-            transport_state=renderer.transport_state,
-            volume=renderer.volume,
-        )
+        if service == "ConnectionManager":
+            from miair.const import SUPPORTED_PROTOCOLS
+            event_xml = build_connection_manager_event(SUPPORTED_PROTOCOLS)
+        else:
+            event_xml = build_last_change_event(
+                transport_state=renderer.transport_state,
+                volume=renderer.volume,
+                service=service,
+            )
+        if event_xml is None:
+            return
         try:
             await em._send_notify(sub, event_xml)
         except Exception:

@@ -60,6 +60,21 @@ _GAP_FILL_SEC = 0.25
 _GAP_KEEP_SEC = 0.1
 # 声音回来后多长时间里按到达速度扣回补的静音（补来的那截是零点几秒内陆续到的）
 _GAP_SETTLE_SEC = 2.0
+
+
+def gap_fill_span(now: float, last_rx: float, filled_upto: float | None,
+                  bps: int, frame: int) -> tuple[int, float | None]:
+    """断档时这一次该补多少字节静音，回 (字节数, 补到哪个时间点)。
+    平常从上次补到的地方补到现在；但落后太多（音箱卡着不拉、这边没机会补）时不追：
+    一口气补几秒静音会全塞进音箱，这截不在队列里，加速、扔旧都管不到，之后声音一直晚那么多。
+    这时从“现在往前一个补静音间隔”接着补"""
+    start = last_rx if filled_upto is None else filled_upto
+    if now - start > 2 * _GAP_FILL_SEC:
+        start = max(start, now - _GAP_FILL_SEC)
+    n = int((now - start) * bps) // frame * frame
+    if n <= 0:
+        return 0, filled_upto
+    return n, start + n / bps
 # 发给音箱的那一步：一次最多交 0.1 秒；系统发送缓存固定 32KB（不让它自己涨到几 MB）、
 # aiohttp 的写缓冲 16KB。这几处加起来不到半秒，卡住时声音只能堆在上面那个会扔旧的队列里（不然积压藏在这几处，门槛就管不住了）。
 _BATCH_MAX_SEC = 0.1
@@ -565,10 +580,8 @@ class AudioStreamServer:
                     except queue.Empty:
                         now = time.monotonic()
                         if last_rx is not None and now - last_rx >= _GAP_FILL_SEC:
-                            start = last_rx if filled_upto is None else filled_upto
-                            n = int((now - start) * bps) // frame * frame
+                            n, filled_upto = gap_fill_span(now, last_rx, filled_upto, bps, frame)
                             if n > 0:
-                                filled_upto = start + n / bps
                                 if now - last_rx <= 3.0:   # 断档 3 秒内补的才扣回（再长就是真没声音了）
                                     debt += n
                                     filled_ms += n * 1000 // bps

@@ -16,6 +16,9 @@ from miair.dlna.renderer import DLNARenderer
 log = logging.getLogger("miair")
 
 _IDLE_POLL_SEC = 30.0     # 用户自己暂停/停止后多久查一次音箱状态（只为同步音量）
+# 不是用户按的停 / 暂停（自然放完、音箱上按暂停、被小爱打断）停这么久以后也放慢：
+# 刚停下那会儿要勤查（看 2→0、排续播），过了 1 分钟还停着就只剩同步音量的用处
+_SETTLED_SEC = 60.0
 
 # 播放位置离曲末不到这么多秒时音箱停了，算自然播完
 _NATURAL_END_MARGIN = 3.0
@@ -80,9 +83,17 @@ class SpeakerSyncMixin:
 
         if not renderer.current_uri:
             return
-        # 用户自己暂停/停止了：轮询只剩同步音量的用处（不会续播、不会纠正状态），
-        # 手机 App 挂在后台时以前每 5 秒查一次小米云，一天 1.7 万次，放慢到 30 秒
-        if renderer._user_stopped and renderer.transport_state in (
+        # 记下轮询看到的状态从什么时候开始（各处改状态的地方很多，这里自己记）
+        mono = time.monotonic()
+        if getattr(renderer, "_poll_seen_state", None) != renderer.transport_state:
+            renderer._poll_seen_state = renderer.transport_state
+            renderer._poll_seen_since = mono
+        settled = (mono - getattr(renderer, "_poll_seen_since", mono) > _SETTLED_SEC
+                   and udn not in self._resume_tasks)
+        # 停着 / 暂停着：轮询只剩同步音量的用处（不会续播、不会纠正状态）。
+        # 手机 App 挂在后台时以前每 5 秒查一次小米云，一天 1.7 万次，放慢到 30 秒。
+        # 用户自己按的马上放慢；别的（自然放完、音箱上暂停、被打断）停够 1 分钟再放慢
+        if (renderer._user_stopped or settled) and renderer.transport_state in (
                 TRANSPORT_STATE_PAUSED, TRANSPORT_STATE_STOPPED):
             now = time.monotonic()
             if now < getattr(renderer, "_next_idle_poll", 0.0):
@@ -133,6 +144,9 @@ class SpeakerSyncMixin:
             # 停止时读到音箱在放也不改：手机按了停止 / 播放失败，音箱那边可能还没停下来，
             # 改成“在放”的话开始时间是 0，进度不走，手机看到的是假在放
             or (old_state == TRANSPORT_STATE_STOPPED and new_state == TRANSPORT_STATE_PLAYING)
+            # 停止时读到音箱“暂停”也不改：多半是手机刚换了新歌、音箱还停在上一首的暂停上，
+            # 改成暂停的话新歌根本没放过，接着读到 0 还会排一次用户没要的续播
+            or (old_state == TRANSPORT_STATE_STOPPED and new_state == TRANSPORT_STATE_PAUSED)
         )
         if old_state == TRANSPORT_STATE_PAUSED and new_state == TRANSPORT_STATE_STOPPED:
             # 暂停着、音箱报停止（LX05 暂停其实发的是停止，暂停后一直报 0；被小爱打断后也是）：

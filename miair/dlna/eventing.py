@@ -17,9 +17,10 @@ _MAX_SUBSCRIPTIONS = 32
 class Subscription:
     """一个事件订阅"""
 
-    def __init__(self, sid: str, callback_url: str, timeout: int = 1800):
+    def __init__(self, sid: str, callback_url: str, timeout: int = 1800, service: str = ""):
         self.sid = sid
         self.callback_url = callback_url
+        self.service = service          # AVTransport / RenderingControl / ConnectionManager
         self.timeout = timeout
         self.created_at = time.time()
         self.seq: int = 0
@@ -61,7 +62,7 @@ class EventManager:
             await self._session.close()
             self._session = None
 
-    def subscribe(self, callback_url: str, timeout: int = 1800) -> str:
+    def subscribe(self, callback_url: str, timeout: int = 1800, service: str = "") -> str:
         """创建新订阅"""
         sid = f"uuid:{uuid.uuid4()}"
         # 先清过期的，还满就踢最老的（dict 按加入顺序，前面的老）
@@ -71,8 +72,8 @@ class EventManager:
             old = next(iter(self._subscriptions))
             del self._subscriptions[old]
             log.info(f"订阅太多，踢掉最老的: SID={old}")
-        self._subscriptions[sid] = Subscription(sid, callback_url, timeout)
-        log.info(f"新订阅: SID={sid} callback={callback_url} timeout={timeout}s")
+        self._subscriptions[sid] = Subscription(sid, callback_url, timeout, service)
+        log.info(f"新订阅: SID={sid} {service} callback={callback_url} timeout={timeout}s")
         return sid
 
     def renew(self, sid: str, timeout: int = 1800) -> bool:
@@ -94,15 +95,23 @@ class EventManager:
         """检查是否有未过期的订阅者"""
         return any(not sub.expired for sub in self._subscriptions.values())
 
-    async def notify_all(self, event_xml: str):
-        """向所有活跃订阅者发送事件通知 (fire-and-forget，不等待慢订阅者)"""
+    async def notify_all(self, event_xml: str | None = None, *,
+                         transport_state: str = "", volume: int = -1):
+        """向所有活跃订阅者发送事件通知 (fire-and-forget，不等待慢订阅者)。
+        不给 event_xml 时按各订阅的服务分别生成：播放控制收 AVT 的状态，音量控制收 RCS 的音量，
+        连接管理不收 LastChange（以前三种订阅收的都是 AVT 那份，音量订阅按 RCS 认的手机收不到音量）"""
         expired_sids = []
         for sid, sub in self._subscriptions.items():
             if sub.expired:
                 expired_sids.append(sid)
                 continue
+            xml = event_xml
+            if xml is None:
+                xml = build_last_change_event(transport_state, volume, service=sub.service)
+                if xml is None:
+                    continue
             # fire-and-forget: 创建任务但不等待，避免慢订阅者阻塞事件通知
-            task = asyncio.create_task(self._send_notify(sub, event_xml))
+            task = asyncio.create_task(self._send_notify(sub, xml))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
@@ -166,19 +175,30 @@ class EventManager:
             await self._session.close()
 
 
-def build_last_change_event(transport_state: str = "", volume: int = -1) -> str:
-    """构建 LastChange 事件 XML (参照 MaCast: 内部 Event XML 整体转义)"""
+def build_last_change_event(transport_state: str = "", volume: int = -1,
+                            service: str = "") -> str | None:
+    """构建 LastChange 事件 XML (参照 MaCast: 内部 Event XML 整体转义)。
+    service 是订阅的服务：RenderingControl 只发音量（RCS 命名空间），ConnectionManager 没有
+    LastChange（回 None），别的（AVTransport、没写服务的老订阅）照旧发状态和音量（AVT 命名空间）"""
+    if service == "ConnectionManager":
+        return None
     event_parts = []
+    ns = "AVT"
+    if service == "RenderingControl":
+        ns = "RCS"
+        transport_state = ""
     if transport_state:
         event_parts.append(
             f'<TransportState val="{transport_state}"/>'
         )
     if volume >= 0:
         event_parts.append(f'<Volume channel="Master" val="{volume}"/>')
+    if not event_parts:
+        return None
 
     inner = "".join(event_parts)
     event_xml = (
-        '<Event xmlns="urn:schemas-upnp-org:metadata-1-0/AVT/">'
+        f'<Event xmlns="urn:schemas-upnp-org:metadata-1-0/{ns}/">'
         f'<InstanceID val="0">{inner}</InstanceID>'
         '</Event>'
     )
@@ -190,5 +210,17 @@ def build_last_change_event(transport_state: str = "", volume: int = -1) -> str:
         "  <e:property>\n"
         f"    <LastChange>{escaped_event}</LastChange>\n"
         "  </e:property>\n"
+        "</e:propertyset>"
+    )
+
+
+def build_connection_manager_event(sink_protocols: str) -> str:
+    """连接管理订阅的初始事件：它的状态变量是播放格式和连接号，没有 LastChange"""
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">\n'
+        "  <e:property><SourceProtocolInfo></SourceProtocolInfo></e:property>\n"
+        f"  <e:property><SinkProtocolInfo>{escape(sink_protocols)}</SinkProtocolInfo></e:property>\n"
+        "  <e:property><CurrentConnectionIDs>0</CurrentConnectionIDs></e:property>\n"
         "</e:propertyset>"
     )

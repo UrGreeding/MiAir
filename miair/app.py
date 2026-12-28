@@ -252,6 +252,10 @@ class MiAir:
             uptime = time.time() - start_time
             if uptime < 300:
                 continue
+            # 正在放：外网断一会儿音箱照样能放本机的流，重启反而把歌断了
+            if self.any_playing():
+                errors = 0
+                continue
 
             reason = ""
             try:
@@ -260,6 +264,11 @@ class MiAir:
                 if not devices:
                     reason = "定期检查发现设备列表突然为空，判定为故障，触发自动重启以恢复服务..."
             except Exception as e:      # DeviceListError（请求出错）或别的意外
+                # 是因为没登录上（密码错、要验证码）：登录有自己的规矩（这类错不重启），不算出错。
+                # 以前开了自动重启就每 8 分钟重启一次、每次拿错密码再登，招风控
+                if not self.auth.is_logged_in():
+                    errors = 0
+                    continue
                 errors += 1
                 log.warning(f"定期检查设备列表出错（连续第 {errors} 次）: {e}")
                 if errors >= self._DEVICE_CHECK_MAX_ERRORS:
@@ -518,20 +527,30 @@ class MiAir:
 
         if hasattr(self, '_device_check_task') and self._device_check_task:
             self._device_check_task.cancel()
-        # 后台重启还在做：先停掉，不然关完了它又把服务起起来
+        # 后台重启还在做：等它做完再关（排着的看到 _stopping 自己退出）。以前只取消最后排的那个，
+        # 正在做的那个关完后又把 AirPlay 起起来，shairport 没人管。等太久（卡住）才取消
         self._stopping = True
-        t = self._restart_task
-        if t and not t.done():
-            t.cancel()
-            try:
-                await t
-            except (asyncio.CancelledError, Exception):
-                pass
-
-        await self._stop_dlna_services()
-        if self.airplay_manager:
-            await self.airplay_manager.stop()
-            self.airplay_manager = None
+        got = False
+        try:
+            await asyncio.wait_for(self._restart_lock.acquire(), timeout=8.0)
+            got = True
+        except asyncio.TimeoutError:
+            log.warning("后台重启 8 秒还没做完，取消它直接关")
+            t = self._restart_task
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+        try:
+            await self._stop_dlna_services()
+            if self.airplay_manager:
+                await self.airplay_manager.stop()
+                self.airplay_manager = None
+        finally:
+            if got:
+                self._restart_lock.release()
         if self._web_runner:
             # 添加超时，避免卡住
             try:

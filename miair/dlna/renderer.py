@@ -880,12 +880,8 @@ class DLNARenderer:
         if not self.event_manager:
             return
         try:
-            from miair.dlna.eventing import build_last_change_event
-
-            event_xml = build_last_change_event(
-                transport_state=self.transport_state, volume=self.volume
-            )
-            await self.event_manager.notify_all(event_xml)
+            await self.event_manager.notify_all(
+                transport_state=self.transport_state, volume=self.volume)
         except Exception as e:
             log.error(f"[{self.friendly_name}] 事件通知失败: {e}")
 
