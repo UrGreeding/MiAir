@@ -669,18 +669,21 @@ def test_source_label_and_codes_summary():
         srv.handle_metadata("ssnc", "pbeg", b"")
         srv.handle_metadata("core", "minm", "晴天".encode())
         srv.handle_metadata("core", "asar", "周杰伦".encode())
+        srv.handle_metadata("core", "asal", "叶惠美".encode())
         assert srv.source_label() == "听歌 · 晴天 - 周杰伦", srv.source_label()
         assert any("在放 听歌 · 晴天" in m for m in seen), seen
         srv.handle_metadata("core", "minm", "晴天".encode())       # 同一首不重复记
-        assert sum("在放" in m for m in seen) == 1
+        assert sum("在放 听歌" in m for m in seen) == 1, seen
         srv.handle_metadata("ssnc", "pend", b"")
         srv._end_session("测试")
         summ = [m for m in seen if "这次收到的元数据" in m]
         assert summ and "core/minm×2" in summ[0] and "ssnc/styp×1" in summ[0] and "Buffered" in summ[0], summ
-        # 换成看视频：上一首的歌名不能留着
+        # 换成看视频：上一首的歌名、专辑不能留着
         srv.handle_metadata("ssnc", "styp", b"Realtime")
         srv.handle_metadata("ssnc", "pbeg", b"")
-        assert srv.source_label() == "看视频", srv.source_label()
+        assert srv.source_label() == "", srv.source_label()
+        srv.handle_metadata("core", "minm", "浙赣会战".encode())
+        assert srv.source_label() == "看视频 · 浙赣会战", srv.source_label()
     finally:
         sp.log.removeHandler(h)
 
@@ -693,6 +696,7 @@ def test_title_arriving_before_pbeg_is_kept():
     srv.handle_metadata("ssnc", "styp", b"Buffered")
     srv.handle_metadata("core", "minm", "晴天".encode())
     srv.handle_metadata("core", "asar", "周杰伦".encode())
+    srv.handle_metadata("core", "asal", "叶惠美".encode())
     srv.handle_metadata("ssnc", "pbeg", b"")
     assert srv.source_label() == "听歌 · 晴天 - 周杰伦", srv.source_label()
     srv._end_session("测试")
@@ -723,12 +727,40 @@ def test_title_after_pend_kept_when_pbeg_late():
     assert srv.now_title == ""
 
 
-def test_stream_type_matched_by_keyword():
-    """流类型不同版本写法不一样（Buffered Audio / Realtime Audio 等），按关键字认"""
-    srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
-    for raw, want in (("Realtime Audio", "看视频"), ("buffered", "听歌"), ("Buffered Audio Stream", "听歌"), ("", "")):
-        srv.stream_type = raw
-        assert srv.source_label() == want, (raw, srv.source_label())
+def test_kind_from_content_not_stream_type():
+    """听歌 / 看视频按内容认，不按流类型：.10 12-28 实测 B 站 19:01 用的是缓冲、20:20 被认成听歌；
+    QQ 开歌词时反而是实时。音乐 App 发专辑名，视频 App 只有标题和 UP 主"""
+    for styp in ("Buffered", "Realtime", ""):
+        srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+        srv.stream_type = styp
+        srv.handle_metadata("core", "minm", "被中国反超？美国为何丧失汽车霸权？【百国千城】".encode())
+        srv.handle_metadata("core", "asar", "地缘志".encode())
+        assert srv.source_label().startswith("看视频 · "), (styp, srv.source_label())
+        srv2 = sp.ShairportAirPlayServer("127.0.0.1", "T")
+        srv2.stream_type = styp
+        srv2.handle_metadata("core", "minm", "几乎".encode())
+        srv2.handle_metadata("core", "asar", "曾之乔".encode())
+        srv2.handle_metadata("core", "asal", "几乎".encode())
+        assert srv2.source_label() == "听歌 · 几乎 - 曾之乔", (styp, srv2.source_label())
+
+
+def test_album_arriving_after_title_relogged_once():
+    """专辑名比歌名晚一点到：先记的“看视频”要补记一条“听歌”，同样的不重复记"""
+    import logging
+    seen = []
+    h = logging.Handler(); h.emit = lambda r: seen.append(r.getMessage())
+    sp.log.addHandler(h)
+    try:
+        srv = sp.ShairportAirPlayServer("127.0.0.1", "T")
+        srv.handle_metadata("core", "asar", "周杰伦".encode())
+        srv.handle_metadata("core", "minm", "晴天".encode())
+        srv.handle_metadata("core", "asal", "叶惠美".encode())
+        srv.handle_metadata("core", "asal", "叶惠美".encode())
+    finally:
+        sp.log.removeHandler(h)
+    now = [m for m in seen if "在放" in m]
+    assert now and "在放 听歌 · 晴天 - 周杰伦" in now[-1] and "专辑：叶惠美" in now[-1], now
+    assert len(now) <= 2, now
 
 
 # ---- 刚开机 nqptp 还没准备好：先等它，不让 shairport 起来就退出 ----

@@ -398,6 +398,7 @@ class ShairportAirPlayServer:
         self.stream_type = ""         # 元数据 styp：Buffered / Realtime
         self.now_title = ""           # core/minm
         self.now_artist = ""          # core/asar
+        self.now_album = ""           # core/asal
         # 歌词模式：QQ 音乐开着歌词时每唱一句就把这句当“歌名”发一次（歌手那栏是“歌名 — 歌手”）。
         # 认出来以后算“听歌”（视频不会滚歌词），显示歌手那栏，歌词不一句句记
         self._lyric_mode = False
@@ -828,10 +829,11 @@ class ShairportAirPlayServer:
 
     def source_label(self) -> str:
         """「听歌 · 晴天 - 周杰伦」「看视频」这样一句；什么都不知道时空串"""
-        st = getattr(self, "stream_type", "").lower()
-        # 只认关键字：不同版本可能写 Buffered / Buffered Audio / Realtime Audio 这样
-        kind = "听歌" if "buffered" in st else "看视频" if "realtime" in st else ""
+        # 不再按流类型分：12-28 实测 B 站也会用缓冲（19:01），QQ 开歌词反而是实时（18:45）。
+        # 改看内容：音乐 App 发专辑名，视频 App 只发标题（和 UP 主）
         title, artist = getattr(self, "now_title", ""), getattr(self, "now_artist", "")
+        album = getattr(self, "now_album", "")
+        kind = "听歌" if album else "看视频" if title else ""
         if getattr(self, "_lyric_mode", False):
             # QQ 音乐开着歌词：实时那种传法也是在听歌；“歌名”那栏是一句歌词，显示歌手那栏（歌名 — 歌手）
             return " · ".join(x for x in ("听歌", getattr(self, "_lyric_label", "") or artist or title) if x)
@@ -849,7 +851,7 @@ class ShairportAirPlayServer:
                 return
             self._lyric_label = v
             self._logged_artist = v
-            log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
+            self._log_now()
             return
         if self._lyric_mode:
             # 歌词模式下歌名那栏是一句句歌词；歌手那栏还会在「歌手」和「歌名 — 歌手」之间来回换（19:56 实测）
@@ -862,26 +864,38 @@ class ShairportAirPlayServer:
                 self._fast_titles = getattr(self, "_fast_titles", 0) + 1
                 if self._fast_titles >= 2:
                     self._lyric_mode = True
-                    log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
+                    self._log_now()
                     return
             else:
                 self._fast_titles = 0
+        elif code == "asal":
+            if not self.now_title:
+                return        # 专辑名比歌名先到：等歌名来了一起记
         else:
             return            # 歌手变了一般跟着歌名一起变，歌名那条记过了
         self._logged_artist = self.now_artist
-        log.info(f"AirPlay 2: 在放 {self.source_label()} → {self.device_name}")
+        self._log_now()
+
+    def _log_now(self):
+        """记一条“在放”；和上一条一样就不记（专辑名晚到一点时只补记有变化的）。
+        专辑名也写上，认 App 用（看 B 站发不发专辑名）"""
+        label = self.source_label()
+        if not label or label == getattr(self, "_last_label", None):
+            return
+        self._last_label = label
+        album = getattr(self, "now_album", "")
+        extra = f"（专辑：{album}）" if album else "（没有专辑名）"
+        log.info(f"AirPlay 2: 在放 {label} → {self.device_name} {extra}")
 
     def handle_metadata(self, typ: str, code: str, payload: bytes):
         seen = self.__dict__.setdefault("_codes_seen", {})
         seen[typ + "/" + code] = seen.get(typ + "/" + code, 0) + 1
         if typ == "core":
-            if code in ("minm", "asar"):
+            if code in ("minm", "asar", "asal"):
                 v = payload.decode("utf-8", "replace").strip()
-                old = getattr(self, "now_title" if code == "minm" else "now_artist", "")
-                if code == "minm":
-                    self.now_title = v
-                else:
-                    self.now_artist = v
+                attr = {"minm": "now_title", "asar": "now_artist", "asal": "now_album"}[code]
+                old = getattr(self, attr, "")
+                setattr(self, attr, v)
                 # pend 之后（等切歌的 2 秒里）或没在放时来的歌名是下一首的，结束会话时别清
                 self._title_next = getattr(self, "_pending_end", None) is not None or not getattr(self, "_playing", False)
                 if v and v != old:
@@ -959,7 +973,8 @@ class ShairportAirPlayServer:
             # 歌名在这里清，不在开始时清：手机常常先发歌名再发 pbeg，开始时清会把这首的歌名清掉。
             # pend 后已经来了下一首的歌名（pbeg 晚于 2 秒宽限才到）就留着
             if not getattr(self, "_title_next", False):
-                self.now_title = self.now_artist = ""
+                self.now_title = self.now_artist = self.now_album = ""
+                self._last_label = None
                 self._lyric_mode = False
                 self._logged_artist = None
                 self._fast_titles = 0
