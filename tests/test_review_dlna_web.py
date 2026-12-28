@@ -247,6 +247,7 @@ def _js_template_exprs(src):
 # 不用转义的插值：结果只会是程序里写死的字符串、数字，或者不是拼进 HTML 的（textContent / className / 请求体）
 _SAFE_EXPR = {
     "isSelected ? 'selected' : ''",
+    "isSelected ? 'true' : 'false'",      # aria-checked，只会是这两个字
     "compat.on ? 'checked' : ''",
     "s.airplay_active ? 'badge-airplay' : 'badge-dlna'",
     "s.airplay_active ? 'AirPlay' : 'DLNA'",

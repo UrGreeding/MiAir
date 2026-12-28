@@ -12,10 +12,11 @@
 </head>
 
 <body>
+    <a class="skip-link" href="#main">跳到正文</a>
     <div class="page">
         <header class="top">
             <div class="brand">
-                <img src="./static/weblogo.png" alt="" class="brand-logo">
+                <img src="./static/weblogo.png" alt="" width="40" height="40" class="brand-logo">
                 <div>
                     <h1 class="logo">MiAir <span id="update-link"></span></h1>
                     <div class="tagline">小爱音箱的 AirPlay · DLNA 接收</div>
@@ -24,7 +25,7 @@
             <div class="nav-actions">
                 <!-- 电脑、平板：运行监控是这个按钮 + 弹窗；手机上还是下面那张能收起的卡片 -->
                 <button class="btn btn-ghost mon-btn" id="btn-monitor" title="运行监控">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                    <svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                         stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <polyline points="3 17 9 11 13 15 21 7"></polyline>
                         <polyline points="15 7 21 7 21 13"></polyline>
@@ -32,7 +33,7 @@
                     <span>运行监控</span><i class="fold-dot" id="dot-mon-btn"></i>
                 </button>
                 <button class="btn btn-ghost" id="btn-account" onclick="openAccountModal()" title="小米账号">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                    <svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                         stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
                         <circle cx="12" cy="7" r="4"></circle>
@@ -40,7 +41,7 @@
                     <span id="btn-account-text">小米账号</span>
                 </button>
                 <button class="btn btn-ghost" id="btn-web-login" onclick="openWebLoginModal()" title="网页登录">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                    <svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                         stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <rect x="4" y="11" width="16" height="10" rx="2"></rect>
                         <path id="lock-shackle" d="M8 11V7a4 4 0 0 1 8 0v4"></path>
@@ -50,12 +51,12 @@
             </div>
         </header>
 
-        <div id="status-bar" class="status-bar status-stopped">
+        <div id="status-bar" class="status-bar status-stopped" role="status" aria-live="polite">
             <span class="status-dot"></span>
             <span id="status-text">正在读取状态…</span>
         </div>
 
-        <main class="layout">
+        <main class="layout" id="main">
             <div class="col">
                 <section>
                     <h2 class="group-title">音箱</h2>
@@ -64,7 +65,7 @@
                     </div>
                     <p class="group-note">点一下选中要接管的音箱；名字可以直接改，就是手机投送时看到的名字。</p>
                     <div class="save-row">
-                        <div class="tip" id="tip-save"></div>
+                        <div class="tip" role="status" id="tip-save"></div>
                         <button class="btn btn-primary" id="btn-save" disabled onclick="saveSelection()">保存音箱</button>
                     </div>
                 </section>
@@ -83,10 +84,10 @@
                         <div class="fold-body" id="mon-fold-body">
                     <div id="mon-content">
                     <div class="mon-head">
-                        <div class="seg" id="mon-range" role="tablist" aria-label="时间范围">
-                            <button type="button" data-h="6">6 小时</button>
-                            <button type="button" data-h="24" class="on">24 小时</button>
-                            <button type="button" data-h="72">3 天</button>
+                        <div class="seg" id="mon-range" role="group" aria-label="时间范围">
+                            <button type="button" data-h="6" aria-pressed="false">6 小时</button>
+                            <button type="button" data-h="24" class="on" aria-pressed="true">24 小时</button>
+                            <button type="button" data-h="72" aria-pressed="false">3 天</button>
                         </div>
                     </div>
                     <div class="mon-report" id="mon-report" aria-live="polite"></div>
@@ -136,10 +137,10 @@
                         </label>
                         <div class="row">
                             <div class="row-text">
-                                <div class="row-title">接着放之前等</div>
+                                <label class="row-title" for="input-resume-delay">接着放之前等</label>
                             </div>
                             <div class="row-input">
-                                <div class="stepper"><button type="button" class="stepper-btn" data-step="-1" aria-label="减少">−</button><input type="number" class="form-input stepper-input" id="input-resume-delay" value="5" min="1" max="15" step="1" inputmode="numeric"><button type="button" class="stepper-btn" data-step="1" aria-label="增加">+</button></div>
+                                <div class="stepper"><button type="button" class="stepper-btn" data-step="-1" aria-label="少 1 秒">−</button><input type="number" class="form-input stepper-input" id="input-resume-delay" value="5" min="1" max="15" step="1" inputmode="numeric"><button type="button" class="stepper-btn" data-step="1" aria-label="多 1 秒">+</button></div>
                                 <span class="unit">秒</span>
                             </div>
                         </div>
@@ -173,7 +174,7 @@
                         </label>
                         <div class="row row-stack" id="div-default-volume">
                             <div class="row-line">
-                                <div class="row-title">开始播放时的音量</div>
+                                <label class="row-title" for="input-default-volume">开始播放时的音量</label>
                                 <span id="volume-display" class="row-value">38%</span>
                             </div>
                             <input type="range" id="input-default-volume" min="1" max="100" value="38"
@@ -188,7 +189,7 @@
                     <div class="group">
                         <div class="row row-stack">
                             <div class="row-line">
-                                <div class="row-title">接收方式</div>
+                                <label class="row-title" for="input-airplay-mode">接收方式</label>
                             </div>
                             <select class="form-input" id="input-airplay-mode">
                                 <option value="auto">自动（有 AirPlay 2 就用）</option>
@@ -199,11 +200,11 @@
                         </div>
                         <div class="row">
                             <div class="row-text">
-                                <div class="row-title">声音提前</div>
+                                <label class="row-title" for="input-airplay2-offset">声音提前</label>
                                 <div class="row-desc">0 到 0.5 秒，只对 AirPlay 2 有效</div>
                             </div>
                             <div class="row-input">
-                                <div class="stepper"><button type="button" class="stepper-btn" data-step="-1" aria-label="减少">−</button><input type="number" class="form-input stepper-input" id="input-airplay2-offset" step="0.1" min="0" max="0.5" value="0" inputmode="decimal"><button type="button" class="stepper-btn" data-step="1" aria-label="增加">+</button></div>
+                                <div class="stepper"><button type="button" class="stepper-btn" data-step="-1" aria-label="少 0.1 秒">−</button><input type="number" class="form-input stepper-input" id="input-airplay2-offset" step="0.1" min="0" max="0.5" value="0" inputmode="decimal"><button type="button" class="stepper-btn" data-step="1" aria-label="多 0.1 秒">+</button></div>
                                 <span class="unit">秒</span>
                             </div>
                         </div>
@@ -226,11 +227,11 @@
                             </span>
                         </label>
                         <div class="row bark-row">
-                            <div class="row-text"><div class="row-title">服务器</div></div>
+                            <div class="row-text"><label class="row-title" for="input-bark-server">服务器</label></div>
                             <input type="text" class="form-input bark-input" id="input-bark-server" placeholder="https://api.day.app" autocomplete="off" spellcheck="false">
                         </div>
                         <div class="row bark-row">
-                            <div class="row-text"><div class="row-title">设备 Key</div></div>
+                            <div class="row-text"><label class="row-title" for="input-bark-key">设备 Key</label></div>
                             <input type="text" class="form-input bark-input" id="input-bark-key" placeholder="Bark App 首页网址里的那串" autocomplete="off" spellcheck="false">
                         </div>
                         <div class="row bark-row">
@@ -246,11 +247,11 @@
                         <div class="fold-body">
                         <div class="group">
                             <div class="row">
-                                <div class="row-text"><div class="row-title">DLNA 端口</div></div>
+                                <div class="row-text"><label class="row-title" for="input-dlna-port">DLNA 端口</label></div>
                                 <input type="number" class="form-input form-input-md" id="input-dlna-port" placeholder="8200">
                             </div>
                             <div class="row">
-                                <div class="row-text"><div class="row-title">网页端口</div></div>
+                                <div class="row-text"><label class="row-title" for="input-web-port">网页端口</label></div>
                                 <input type="number" class="form-input form-input-md" id="input-web-port" placeholder="8300">
                             </div>
                         </div>
@@ -261,29 +262,29 @@
                 </section>
 
                 <div class="save-row">
-                    <div class="tip" id="tip-experimental"></div>
+                    <div class="tip" role="status" id="tip-experimental"></div>
                     <button class="btn btn-primary" id="btn-save-experimental" disabled onclick="saveExperimental()">保存设置</button>
                 </div>
             </div>
         </main>
 
         <footer class="footer">
-            <a href="https://github.com/KiriChen-Wind/MiAir" class="footer-link" target="_blank">MiAir</a>
+            <a href="https://github.com/KiriChen-Wind/MiAir" class="footer-link" target="_blank" rel="noopener">MiAir</a>
             <span id="version-text">V0.8.5-alpha</span> · 原作者
-            <a href="https://github.com/KiriChen-Wind" class="footer-link" target="_blank">KiriChen</a>
+            <a href="https://github.com/KiriChen-Wind" class="footer-link" target="_blank" rel="noopener">KiriChen</a>
         </footer>
     </div>
 
     <!-- Account Modal -->
     <div class="modal-overlay" id="modal-account">
-        <div class="modal">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
             <div class="modal-header">
                 <div class="modal-head-text">
-                    <div class="modal-title">小米账号</div>
+                    <div class="modal-title" id="account-modal-title">小米账号</div>
                     <div class="modal-desc" id="account-modal-desc">用米家 App 扫码登录，或手动填 Cookie</div>
                 </div>
                 <button type="button" class="modal-close" id="btn-account-close" aria-label="关闭" onclick="requestCloseModal('modal-account')">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                    <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
                         stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>
                 </button>
             </div>
@@ -291,7 +292,7 @@
             <!-- 已登录时先显示这个；点「换个账号」才出现下面的登录方式 -->
             <div class="account-state" id="account-state" hidden>
                 <div class="account-ok">
-                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                    <svg aria-hidden="true" focusable="false" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
                         stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle>
                         <polyline points="16 9 10.5 15 8 12.5"></polyline></svg>
                     <div>
@@ -313,24 +314,24 @@
             <div class="qr-divider"><span>或手动填写 Cookie</span></div>
 
             <div class="form-group">
-                <label class="form-label">userId</label>
-                <input type="text" class="form-input" id="input-userId" placeholder="通常是一串数字">
+                <label class="form-label" for="input-userId">userId</label>
+                <input type="text" class="form-input" id="input-userId" autocomplete="off" inputmode="numeric" placeholder="通常是一串数字">
             </div>
 
             <div class="form-group">
-                <label class="form-label">passToken</label>
-                <input type="password" class="form-input" id="input-passToken" placeholder="登录生成的访问令牌">
+                <label class="form-label" for="input-passToken">passToken</label>
+                <input type="password" class="form-input" id="input-passToken" autocomplete="off" placeholder="登录生成的访问令牌">
             </div>
 
             <div class="help-block">
-                打开 <a href="https://account.xiaomi.com" class="text-link" target="_blank">account.xiaomi.com</a> 并登录，按下
+                打开 <a href="https://account.xiaomi.com" class="text-link" target="_blank" rel="noopener">account.xiaomi.com</a> 并登录，按下
                 F12 进入开发人员工具 → 选择 应用程序 (Application) → Cookies，即可找到
                 <code>userId</code> 与 <code>passToken</code>。
             </div>
 
             </div>
 
-            <div class="tip" id="tip-account"></div>
+            <div class="tip" role="status" id="tip-account"></div>
 
             <div class="modal-footer">
                 <button class="btn btn-primary" id="btn-login" onclick="loginXiaomi()">
@@ -342,14 +343,14 @@
 
     <!-- 网页登录：改用户名密码 -->
     <div class="modal-overlay" id="modal-web-login">
-        <div class="modal">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="web-login-modal-title">
             <div class="modal-header">
                 <div class="modal-head-text">
-                    <div class="modal-title">网页登录</div>
+                    <div class="modal-title" id="web-login-modal-title">网页登录</div>
                     <div class="modal-desc" id="web-login-modal-desc">打开这个网页要用的账号</div>
                 </div>
                 <button type="button" class="modal-close" id="btn-web-login-close" aria-label="关闭" onclick="requestCloseModal('modal-web-login')">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                    <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
                         stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>
                 </button>
             </div>
@@ -358,7 +359,7 @@
                     <div class="row"><div class="row-title">用户名</div><div class="row-value" id="web-login-user"></div></div>
                     <button type="button" class="row row-link" onclick="showWebLoginForm()">
                         <div class="row-title">改用户名和密码</div>
-                        <svg class="chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        <svg aria-hidden="true" focusable="false" class="chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                             stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"></polyline></svg>
                     </button>
                     <button type="button" class="row row-link row-danger" id="btn-logout" onclick="logout()">
@@ -368,39 +369,39 @@
             </div>
             <div id="web-login-form">
             <div class="form-group" id="fg-web-current">
-                <label class="form-label">现在的密码</label>
+                <label class="form-label" for="input-web-current">现在的密码</label>
                 <input type="password" class="form-input" id="input-web-current" autocomplete="current-password">
             </div>
             <div class="form-group">
-                <label class="form-label">用户名</label>
+                <label class="form-label" for="input-web-user">用户名</label>
                 <input type="text" class="form-input" id="input-web-user" autocomplete="username" maxlength="32">
             </div>
             <div class="form-group">
-                <label class="form-label">新密码</label>
+                <label class="form-label" for="input-web-new">新密码</label>
                 <input type="password" class="form-input" id="input-web-new" autocomplete="new-password" placeholder="至少 6 位">
             </div>
             <div class="form-group">
-                <label class="form-label">再输一次新密码</label>
+                <label class="form-label" for="input-web-new2">再输一次新密码</label>
                 <input type="password" class="form-input" id="input-web-new2" autocomplete="new-password">
             </div>
             </div>
-            <div class="tip" id="tip-web-login"></div>
+            <div class="tip" role="status" id="tip-web-login"></div>
             <div class="modal-footer">
                 <button class="btn btn-primary" id="btn-web-login-save" onclick="saveWebLogin()">保存</button>
             </div>
         </div>
     </div>
 
-    <!-- Update Modal -->
+    <!-- 运行监控（电脑、平板） -->
     <div class="modal-overlay mon-modal" id="modal-monitor">
-        <div class="modal" role="dialog" aria-labelledby="mon-modal-title">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mon-modal-title">
             <div class="modal-header">
                 <div class="modal-head-text">
                     <div class="modal-title" id="mon-modal-title">运行监控</div>
                     <div class="modal-desc" id="mon-modal-desc">每分钟记一次，保留 3 天；点一条结论看对应的图</div>
                 </div>
                 <button type="button" class="modal-close" aria-label="关闭" onclick="requestCloseModal('modal-monitor')">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                    <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
                         stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>
                 </button>
             </div>
@@ -409,14 +410,14 @@
     </div>
 
     <div class="modal-overlay update-modal" id="modal-update">
-        <div class="modal">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
             <div class="modal-header">
                 <div class="modal-head-text">
                     <div class="modal-title" id="update-modal-title">发现新版本</div>
                     <div class="modal-desc" id="update-modal-desc"></div>
                 </div>
                 <button type="button" class="modal-close" id="btn-update-cancel" aria-label="关闭" onclick="requestCloseModal('modal-update')">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                    <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
                         stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>
                 </button>
             </div>

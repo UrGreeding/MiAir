@@ -470,10 +470,10 @@
 
             html += `
             <div class="device-item ${isSelected ? 'selected' : ''}" data-did="${escapeHtml(did)}" onclick="toggleDevice(this, this.dataset.did)">
-                <img src="./static/devicespic/${info.image}" class="device-img" onerror="this.src='./static/devicespic/L05B.webp'">
+                <img src="./static/devicespic/${info.image}" class="device-img" alt="" width="44" height="44" onerror="this.src='./static/devicespic/L05B.webp'">
                 <div class="device-body">
                     <input type="text" class="device-name-input" value="${escapeHtml(displayName)}" data-did="${escapeHtml(did)}"
-                        onclick="event.stopPropagation()">
+                        aria-label="音箱名字（手机投送时看到的）" onclick="event.stopPropagation()">
                     <div class="device-meta">
                         <span>${escapeHtml(info.model)} · ${escapeHtml(dev.hardware)}</span>
                         ${compat.show ? `<label class="compatibility-label" onclick="event.stopPropagation()" title="换一种播放命令；音箱推送没声音时再试">
@@ -482,11 +482,11 @@
                         </label>` : ''}
                     </div>
                 </div>
-                <div class="device-checkbox">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                <button type="button" class="device-checkbox" role="checkbox" aria-checked="${isSelected ? 'true' : 'false'}" aria-label="接管 ${escapeHtml(displayName)}">
+                    <svg aria-hidden="true" focusable="false" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
                         <polyline points="20 6 9 17 4 12"></polyline>
                     </svg>
-                </div>
+                </button>
             </div>`;
         });
         container.innerHTML = html;
@@ -518,6 +518,8 @@
 
     function toggleDevice(el, did) {
         el.classList.toggle('selected');   // 勾的颜色跟着 .selected 走（样式里定）
+        const cb = el.querySelector('.device-checkbox');
+        if (cb) cb.setAttribute('aria-checked', String(el.classList.contains('selected')));
     }
 
     function selectedDids() {
@@ -1162,10 +1164,35 @@
             downOnOverlay = false;
         });
     });
+    // 弹窗打开：焦点放进窗口（不弹键盘），关了回到打开它的按钮；开着时后面的页面不滚
+    if (typeof MutationObserver !== 'undefined') document.querySelectorAll('.modal-overlay').forEach(ov => {
+        new MutationObserver(() => {
+            const on = ov.classList.contains('active');
+            if (on === !!ov._on) return;
+            ov._on = on;
+            document.documentElement.classList.toggle('modal-open', !!document.querySelector('.modal-overlay.active'));
+            const m = ov.querySelector('.modal');
+            if (on) {
+                ov._opener = document.activeElement;
+                m.setAttribute('tabindex', '-1');
+                requestAnimationFrame(() => m.focus({ preventScroll: true }));
+            } else if (ov._opener && ov._opener.isConnected && ov._opener !== document.body) {
+                ov._opener.focus({ preventScroll: true });
+            }
+        }).observe(ov, { attributes: true, attributeFilter: ['class'] });
+    });
+    const _FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     document.addEventListener('keydown', e => {
-        if (e.key !== 'Escape') return;
         const open = [...document.querySelectorAll('.modal-overlay.active')].pop();
-        if (open) requestCloseModal(open.id);
+        if (!open) return;
+        if (e.key === 'Escape') { requestCloseModal(open.id); return; }
+        if (e.key === 'Tab') {                           // Tab 只在窗口里转，不跑到后面的页面
+            const items = [...open.querySelectorAll(_FOCUSABLE)].filter(x => x.offsetParent !== null);
+            if (!items.length) return;
+            const first = items[0], last = items[items.length - 1], cur = document.activeElement;
+            if (e.shiftKey && (cur === first || !open.contains(cur) || cur === open.querySelector('.modal'))) { e.preventDefault(); last.focus(); }
+            else if (!e.shiftKey && (cur === last || !open.contains(cur))) { e.preventDefault(); first.focus(); }
+        }
     });
     // 禁止缩放：iPhone Safari 不理 user-scalable=no，双指捏合要自己拦
     ['gesturestart', 'gesturechange'].forEach(t => document.addEventListener(t, e => e.preventDefault()));

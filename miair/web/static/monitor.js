@@ -505,7 +505,7 @@
             if (!b) return;
             hours = Number(b.dataset.h);
             listN = LIST_STEP;
-            for (const x of $('mon-range').querySelectorAll('button')) x.classList.toggle('on', x === b);
+            for (const x of $('mon-range').querySelectorAll('button')) { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', String(x === b)); }
             load();
         });
         for (const c of CHARTS) {
