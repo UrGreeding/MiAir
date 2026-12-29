@@ -1248,6 +1248,7 @@ def test_refresh_volume_ignores_failed_read():
 
         async def ensure_login(self):
             return True
+        require_login = ensure_login
 
     ctrl = SpeakerController(types.SimpleNamespace(device_id="d1", did="1"), Auth())
 

@@ -154,17 +154,22 @@ def host_cpu_ticks(proc_root: str = "/proc") -> tuple[int, int] | None:
     return total - idle, total
 
 
+# 会一刷一大片的出错（小米云坏了每 3 秒一条）：碎事件扔完了先扔这些，别把重启、崩溃挤掉
+NOISY_KINDS = ("cloud_fail", "error", "stutter", "login_fail")
+
+
 def _cap_events(events: list) -> list:
-    """留最多 MAX_EVENTS 条：先从最老的碎事件扔起，碎事件扔完了才扔老的重要事件"""
+    """留最多 MAX_EVENTS 条：先扔最老的碎事件，再扔最老的刷屏出错，最后才扔老的重要事件"""
     extra = len(events) - MAX_EVENTS
     if extra <= 0:
         return events
     drop = set()
-    for i, e in enumerate(events):
-        if len(drop) >= extra:
-            break
-        if e[1] in QUIET_KINDS:
-            drop.add(i)
+    for kinds in (QUIET_KINDS, NOISY_KINDS):
+        for i, e in enumerate(events):
+            if len(drop) >= extra:
+                break
+            if e[1] in kinds:
+                drop.add(i)
     kept = [e for i, e in enumerate(events) if i not in drop]
     return kept[-MAX_EVENTS:]
 

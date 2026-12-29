@@ -35,10 +35,11 @@ class AirPlayServer(RtspHandlerMixin, RtpReceiverMixin):
     """
 
     def __init__(self, hostname: str, device_name: str = "MiAir", shared_zeroconf=None, speaker_hardware: str = "",
-                 port_key: str = ""):
+                 port_key: str = "", id_seed: str = ""):
         self.hostname = hostname
         self.device_name = device_name
         self.speaker_hardware = speaker_hardware
+        self._id_seed = id_seed
         self.device_id = self._generate_device_id()
         self.ipv4 = self._get_ipv4()
 
@@ -114,7 +115,7 @@ class AirPlayServer(RtspHandlerMixin, RtpReceiverMixin):
         """
         # 使用设备名的 hash 来生成伪 MAC 地址，确保每个设备名对应唯一的 ID
         import hashlib
-        h = hashlib.md5(self.device_name.encode()).hexdigest()[:12]
+        h = hashlib.md5((getattr(self, "_id_seed", "") or self.device_name).encode()).hexdigest()[:12]
         return ":".join(f"{h[i:i+2].upper()}" for i in range(0, 12, 2))
 
     @property

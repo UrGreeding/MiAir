@@ -266,8 +266,40 @@ def _airplay2_available() -> bool:
         return False
 
 
+_shutdown_hook = None        # MiAir.stop：重启进程前先正常关一遍
+_restarting = False
+_graceful_task = None        # 留着引用，免得任务半路被回收
+
+
+def set_shutdown_hook(fn):
+    global _shutdown_hook
+    _shutdown_hook = fn
+
+
 def _restart_process():
-    """重启当前 Python 进程"""
+    """重启当前 Python 进程。在事件循环里时先正常关一遍（最多 15 秒）：以前直接退出，
+    监控最近几分钟的数据（含触发自动重启的那些出错事件）没写盘，正在放的音箱也报“播放失败”"""
+    global _restarting, _graceful_task
+    if _restarting:
+        return
+    _restarting = True
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and _shutdown_hook is not None:
+        async def graceful():
+            try:
+                await asyncio.wait_for(_shutdown_hook(), timeout=15.0)
+            except BaseException as e:      # 关不干净也照样重启
+                log.warning(f"重启前正常关闭没做完: {e!r}")
+            _restart_now()
+        _graceful_task = loop.create_task(graceful())
+        return
+    _restart_now()
+
+
+def _restart_now():
     log.info(f"重启进程: {sys.executable} {sys.argv}")
     
     # 检测是否在 Docker 容器中

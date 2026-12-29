@@ -764,7 +764,8 @@ class AudioStreamServer:
         def feed_ffmpeg():
             empty_streak = 0
             try:
-                while True:
+                # 音箱重连了（来了新连接）就不再从共用队列拿：以前旧的还会拿 0.5 秒，新旧轮流各拿一块，声音断断续续
+                while gen == self._conn_gen and not self._abort:
                     try:
                         chunk = self._audio_queue.get(timeout=0.05)
                         if chunk is None:

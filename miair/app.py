@@ -66,7 +66,7 @@ class MiAir:
         程序每次用到时才读，保存后马上生效，不用重启。"""
         c = self.config
         names = tuple((did, c.get_speaker(did).get_dlna_name())
-                      for did in sorted(d for d in (c.mi_did or "").split(",") if d))
+                      for did in sorted(c.get_did_list()))   # 去掉空格：“111, 222”以前每次保存都重启
         return (c.account, c.password, c.cookie, c.mi_did, c.dlna_port,
                 c.airplay_mode, c.airplay2_latency_offset, names)
 
@@ -136,6 +136,9 @@ class MiAir:
                     # 换了账号：重新登录
                     await self.auth.close()
                     self.auth = AuthManager(self.config)
+                    # 设备列表缓存是旧登录的结果（改错密码时缓存了空列表），换了登录就作废
+                    self._device_cache = None
+                    self._device_fetch = None
                 # 重启服务本身已经按间隔来了（或者是用户点了保存）：登录退避清掉，这次马上登录
                 self.auth._login_retry_at = 0.0
                 self.speaker_manager = SpeakerManager(self.config, self.auth)
@@ -201,7 +204,7 @@ class MiAir:
         now = time.monotonic()
         cache = getattr(self, "_device_cache", None)
         at = getattr(self, "_device_cache_at", -1e9)
-        key = (self.config.account, self.config.cookie)
+        key = (self.config.account, self.config.password, self.config.cookie)
         if cache is not None and getattr(self, "_device_cache_key", None) == key:
             if cache and now - at < self._DEVICE_CACHE_SEC:
                 return cache
@@ -237,6 +240,7 @@ class MiAir:
         start_time = time.time()
         errors = 0
         playing_since = 0.0     # 从什么时候起一直“在放”（跳过检查）
+        empty_warned = False
         while True:
             await asyncio.sleep(60)
 
@@ -273,7 +277,13 @@ class MiAir:
                 devices = await self.auth.get_device_list(raise_errors=True)
                 errors = 0
                 if not devices:
-                    reason = "定期检查发现设备列表突然为空，判定为故障，触发自动重启以恢复服务..."
+                    # 小米云正常回了空列表：音箱从账号解绑了，重启也变不出来。
+                    # 以前每 6 分钟重启一次、每次重新登录，一直循环
+                    if not empty_warned:
+                        log.warning("定期检查：小米账号下没有设备（音箱被解绑了？），不重启")
+                        empty_warned = True
+                    continue
+                empty_warned = False
             except Exception as e:      # DeviceListError（请求出错）或别的意外
                 # 是因为没登录上（密码错、要验证码）：登录有自己的规矩（这类错不重启），不算出错。
                 # 以前开了自动重启就每 8 分钟重启一次、每次拿错密码再登，招风控
@@ -319,6 +329,9 @@ class MiAir:
         log.info(f"主机名: {self.config.hostname}")
         log.info(f"DLNA 端口: {self.config.dlna_port}")
         log.info(f"Web 端口: {self.config.web_port}")
+
+        from miair.web.api import set_shutdown_hook
+        set_shutdown_hook(self.stop)      # 进程重启（自动重启、改网页端口）前先正常关一遍
 
         # 运行监控：先挂上，后面启动过程里的重启、出错也能记到
         try:
@@ -570,6 +583,8 @@ class MiAir:
         finally:
             if got:
                 self._restart_lock.release()
+        if self.monitor:
+            self.monitor.save()             # 先写一次盘：后面关网页可能卡几秒，被重启的超时打断也不丢
         if self._web_runner:
             # 添加超时，避免卡住
             try:

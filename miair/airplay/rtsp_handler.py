@@ -94,13 +94,16 @@ class RtspHandlerMixin:
                 if content_length < 0 or content_length > _MAX_BODY_BYTES:
                     log.warning(f"RTSP 请求体太大（{content_length}），断开: {addr}")
                     return
-                if content_length > 0:
-                    while len(body) < content_length:
-                        chunk = sock.recv(4096)
+                if content_length > 0 and len(body) < content_length:
+                    # bytearray 追加，不每次拷贝整个 body（4MB 封面以前要拷贝几 GB）
+                    buf = bytearray(body)
+                    while len(buf) < content_length:
+                        chunk = sock.recv(65536)
                         if not chunk:
                             log.info(f"AirPlay 客户端关闭连接: {addr}")
                             return
-                        body += chunk
+                        buf += chunk
+                    body = bytes(buf)
                 # 多读到的是下一个请求的开头，留着（以前直接扔了，那个请求永远没回应）
                 pending = body[content_length:]
                 body = body[:content_length]
@@ -384,8 +387,12 @@ class RtspHandlerMixin:
                 self._fmtp_params = parts[1:]  # 保存完整 fmtp 参数（去掉 payload type）
                 if len(parts) >= 12:
                     try:
-                        self._sample_rate = int(parts[11])
-                        self._channels = int(parts[7])
+                        sr, ch = int(parts[11]), int(parts[7])
+                        # 采样率 0 会在解码、对时里除零，线程悄悄退出：不合理的值用默认的
+                        if 8000 <= sr <= 192000 and 1 <= ch <= 8:
+                            self._sample_rate, self._channels = sr, ch
+                        else:
+                            log.warning(f"AirPlay: SDP 里采样率 {sr} / 声道 {ch} 不对，用默认的")
                     except (ValueError, IndexError):
                         pass
             elif line.startswith("a=rsaaeskey:"):

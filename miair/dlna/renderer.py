@@ -276,6 +276,7 @@ class DLNARenderer:
 
             was_playing = self.transport_state == TRANSPORT_STATE_PLAYING
             self.transport_state = TRANSPORT_STATE_TRANSITIONING
+            self._transition_op = self._op_seq   # 谁标的“切换中”
             self._user_stopped = False
             self._stuck_paused_since = 0.0
             log.info(f"[{self.friendly_name}] Play: {self.current_uri}")
@@ -408,6 +409,10 @@ class DLNARenderer:
             if not self.speaker:
                 self.transport_state = TRANSPORT_STATE_PAUSED
                 return True
+            # 先记“用户暂停”再叫小米云：等它回话的 1～2 秒里音箱已经停了，轮询读到“停了”
+            # 会当成小爱打断，排一次自动续播，过几秒自己又放起来
+            self._user_stopped = True
+            self._stuck_paused_since = time.time()
             success = await self.speaker.pause()
             # 小米云那一下失败也照样记成“用户暂停”：上面已经断了音频，音箱随后会停，
             # 不记的话轮询会当成被小爱打断，过几秒自己又放起来
@@ -536,6 +541,8 @@ class DLNARenderer:
                     
                     self.transport_state = TRANSPORT_STATE_TRANSITIONING
                     
+                    self._transition_op = self._op_seq   # 谁标的“切换中”
+                    
                     # 如果当前正在播放，先停止（马上就要放新地址，只停一次不再暂停，少叫一次小米云）
                     if was_playing:
                         await self.speaker.stop(also_pause=False)
@@ -624,6 +631,7 @@ class DLNARenderer:
             # 先停音箱再放下一首要 1 秒多：先标成“切换中”，轮询读到“停了”不会再判一次自然播完又切一次
             async with self._lock:
                 self.transport_state = TRANSPORT_STATE_TRANSITIONING
+                self._transition_op = self._op_seq   # 谁标的“切换中”
             # 先停止当前播放
             if self.abort_proxy_func:
                 self.abort_proxy_func(self.udn)
@@ -661,14 +669,33 @@ class DLNARenderer:
                     if self._op_seq != my_op or self._closed:
                         return False
                     self.transport_state = TRANSPORT_STATE_TRANSITIONING
+                    self._transition_op = self._op_seq   # 谁标的“切换中”
                 # 上面 abort 把本音箱加进了屏蔽名单，叫音箱拉新歌前要放行，不然 403
                 self._unblock_proxy()
                 success = await self.speaker.play_url(play_url)
                 if await self._closed_after_play(success):
                     return False
                 async with self._lock:
+                    if self._op_seq != my_op:
+                        # 等小米云回话这 1～2 秒里手机换了歌 / 暂停 / 停止：不能再标成“在放”，
+                        # 以前标了以后手机再按播放被当成“已经在放”，音箱一直放着旧的下一首。
+                        # 不在这里叫停：新操作自己会推新歌或停（这里叫停可能把它刚推的停掉）。
+                        # 新操作没动状态（快进拿不到地址直接返回）：“切换中”还是这里标的，
+                        # 按实际结果收尾，不然一直卡在切换中（轮询碰到切换中就跳过）
+                        if (self.transport_state == TRANSPORT_STATE_TRANSITIONING
+                                and getattr(self, "_transition_op", None) == my_op):
+                            if success:
+                                self.transport_state = TRANSPORT_STATE_PLAYING
+                                self._play_start_time = time.time()
+                                self._play_grace_until = time.time() + 8.0
+                            else:
+                                self.transport_state = TRANSPORT_STATE_STOPPED
+                            self._spawn(self.notify_state_change())
+                        return False
                     if success:
                         self.transport_state = TRANSPORT_STATE_PLAYING
+                        self._user_stopped = False          # 暂停时按的下一首：不再算“用户暂停”
+                        self._stuck_paused_since = 0.0
                         self._play_start_time = time.time()
                         # 音箱加载新歌要几秒，这段时间轮询读到“停了”不算
                         self._play_grace_until = time.time() + 8.0
@@ -734,6 +761,7 @@ class DLNARenderer:
                 if self._op_seq != my_op or self._closed:
                     return False
                 self.transport_state = TRANSPORT_STATE_TRANSITIONING
+                self._transition_op = self._op_seq   # 谁标的“切换中”
             # 暂停后按上一首：暂停时屏蔽了代理，要放行
             self._unblock_proxy()
             ok = await self.speaker.play_url(play_url)
@@ -746,6 +774,7 @@ class DLNARenderer:
                 if ok:
                     self.transport_state = TRANSPORT_STATE_PLAYING
                     self._user_stopped = False
+                    self._stuck_paused_since = 0.0      # 和 play()、seek() 一样清掉暂停计时
                     self._play_start_time = time.time()
                     self._play_grace_until = time.time() + 8.0
                     if self._play_check_task:

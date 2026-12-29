@@ -62,7 +62,7 @@ class SpeakerController:
     async def play_url(self, url: str) -> bool:
         """让音箱播放指定 URL"""
         try:
-            await self.auth.ensure_login()
+            await self.auth.require_login()
             if self._should_use_music_api():
                 ret = await self.auth.mina_service.play_by_music_url(
                     self.device_id, url, audio_id=DEFAULT_AUDIO_ID
@@ -81,7 +81,7 @@ class SpeakerController:
                 await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试播放
                 try:
-                    await self.auth.ensure_login()
+                    await self.auth.require_login()
                     if self._should_use_music_api():
                         ret = await self.auth.mina_service.play_by_music_url(
                             self.device_id, url, audio_id=DEFAULT_AUDIO_ID
@@ -97,7 +97,7 @@ class SpeakerController:
     async def pause(self) -> bool:
         """暂停播放"""
         try:
-            await self.auth.ensure_login()
+            await self.auth.require_login()
             if self._should_use_music_api():
                 # 某些使用 play_by_music_url 的设备，调用 pause 后 API 状态不会
                 # 正确更新为 paused (status=2)，需改用 stop 来实现暂停语义
@@ -116,7 +116,7 @@ class SpeakerController:
                 await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试暂停
                 try:
-                    await self.auth.ensure_login()
+                    await self.auth.require_login()
                     if self._should_use_music_api():
                         await self.auth.mina_service.player_stop(self.device_id)
                     else:
@@ -133,7 +133,7 @@ class SpeakerController:
         also_pause=False：只发一次 player_stop（AirPlay 结束时用：之后音频流也关了，
         不会有残留；再多叫一次小米云，下一首要晚 1～2 秒才出声）。"""
         try:
-            await self.auth.ensure_login()
+            await self.auth.require_login()
             # 某些型号的小爱音箱在 stop 后仍会残留缓存，
             # 连续调用 stop + pause 可以更彻底地清空播放状态。
             ret = await self.auth.mina_service.player_stop(self.device_id)
@@ -150,7 +150,7 @@ class SpeakerController:
                 await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试停止
                 try:
-                    await self.auth.ensure_login()
+                    await self.auth.require_login()
                     await self.auth.mina_service.player_stop(self.device_id)
                     if also_pause:
                         await self.pause()
@@ -166,7 +166,7 @@ class SpeakerController:
         """设置音量 (0-100)"""
         volume = max(0, min(100, volume))
         try:
-            await self.auth.ensure_login()
+            await self.auth.require_login()
             await self.auth.mina_service.player_set_volume(self.device_id, volume)
             if volume > 0:
                 self._last_volume = volume
@@ -181,7 +181,7 @@ class SpeakerController:
                 await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试设置音量
                 try:
-                    await self.auth.ensure_login()
+                    await self.auth.require_login()
                     await self.auth.mina_service.player_set_volume(self.device_id, volume)
                     if volume > 0:
                         self._last_volume = volume
@@ -195,7 +195,7 @@ class SpeakerController:
         """获取当前音量。读失败时：默认回上次记着的音量；strict=True 回 None
         （DLNA 后台刷新用，不能拿记着的值当真音量通知手机）"""
         try:
-            await self.auth.ensure_login()
+            await self.auth.require_login()
             status = await self.auth.mina_service.player_get_status(self.device_id)
             info = json.loads(status.get("data", {}).get("info", "{}"))
             volume = int(info.get("volume", 0))
@@ -211,7 +211,7 @@ class SpeakerController:
                 await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试获取音量
                 try:
-                    await self.auth.ensure_login()
+                    await self.auth.require_login()
                     status = await self.auth.mina_service.player_get_status(self.device_id)
                     info = json.loads(status.get("data", {}).get("info", "{}"))
                     volume = int(info.get("volume", 0))
@@ -231,7 +231,7 @@ class SpeakerController:
             status: 0=stopped, 1=playing, 2=paused
         """
         try:
-            await self.auth.ensure_login()
+            await self.auth.require_login()
             playing_info = await self.auth.mina_service.player_get_status(
                 self.device_id
             )
@@ -262,7 +262,7 @@ class SpeakerController:
                 await self.auth.relogin_fresh()     # 不读回本地缓存里那份失效的凭证
                 # 重新尝试获取状态
                 try:
-                    await self.auth.ensure_login()
+                    await self.auth.require_login()
                     playing_info = await self.auth.mina_service.player_get_status(
                         self.device_id
                     )

@@ -49,10 +49,16 @@ _PROCESS_START = time.monotonic()
 AUTO_RESTART_MIN_UPTIME = 600
 
 
+_ACCOUNT_LOGIN_FAILED = "小米账号登录失败（原因见上面 miservice 的日志）"
+
+
 def should_restart_after_login_failure(err_code: str, err_msg: str, uptime: float) -> bool:
     """登录失败要不要自动重启：账号本身的问题（密码错、要验证码、要额外验证）重启也没用；
     别的错误（网络等）只在程序已经跑了一阵之后才重启"""
     if err_code in ("70016", "87001") or "captcha" in (err_msg or "").lower() or "userId" in (err_msg or ""):
+        return False
+    if _ACCOUNT_LOGIN_FAILED in (err_msg or ""):
+        # miservice 的 login() 只回了 False、真正原因被它吞了（多半密码错 / 要验证码）：重启也没用
         return False
     return uptime >= AUTO_RESTART_MIN_UPTIME
 
@@ -86,7 +92,57 @@ async def _exchange_pass_token(session, uid, ptk, dev_id, sid="micoapi") -> dict
     }
 
 
-class _PassTokenAccount(MiAccount):
+class NotLoggedInError(Exception):
+    """小米账号没登录上（登录失败后的退避期里），这次不调小米接口"""
+
+
+class _GatedAccount(MiAccount):
+    """miservice 每个请求发现没凭证或遇到 401 都会自己调 login()，绕过 AuthManager 的退避：
+    凭证坏了时 AirPlay 每 3 秒、DLNA 每 5 秒查一次状态，每次都去小米登录，招风控。
+    这里登录前先问 AuthManager 是不是在退避，失败也记进它的退避"""
+
+    gate: "AuthManager | None" = None
+    _relogin_lock: asyncio.Lock | None = None
+
+    def _blocked(self) -> bool:
+        g = self.gate
+        return bool(g and g._in_login_backoff())
+
+    def _note(self, ok: bool):
+        g = self.gate
+        # 已经被新登录换掉的旧账号（还有请求在路上）：它的结果不算，不能把刚登录好的标成没登录
+        if g is None or g.account is not self:
+            return
+        g._logged_in = ok
+        g._after_login_attempt()
+
+    def _lock(self) -> asyncio.Lock:
+        if self._relogin_lock is None:
+            self._relogin_lock = asyncio.Lock()
+        return self._relogin_lock
+
+    async def login(self, sid):
+        # 凭证过期时几个请求（AirPlay、DLNA 轮询、调音量）同时 401：一次只登一个，
+        # 排到的看到别人已经登好就直接用，不然一次过期算成好几次失败、退避一下拉长
+        async with self._lock():
+            if self.token and sid in self.token:
+                return True
+            return await self._login_once(sid)
+
+    async def _login_once(self, sid):
+        if self._blocked():
+            return False
+        # 401 后 miservice 把 token 清成空，原版 login() 会随机一个新设备号：每次都像新手机登录
+        if not self.token and getattr(self, "_last_dev_id", None):
+            self.token = {"deviceId": self._last_dev_id}
+        ok = await super().login(sid)
+        if ok and self.token:
+            self._last_dev_id = self.token.get("deviceId")
+        self._note(ok)
+        return ok
+
+
+class _PassTokenAccount(_GatedAccount):
     """扫码 / Cookie 登录用的账号。miservice 遇到 401 会把 token 清空再调 login()：
     原版 login() 没了 passToken，就拿空账号空密码去登录（.10 12-29 07:39 小米回“验证码输入错误”），
     还把本地的凭证文件删了。这里改成拿 passToken 换新的 serviceToken"""
@@ -95,16 +151,20 @@ class _PassTokenAccount(MiAccount):
         self._uid, self._ptk = str(uid), str(ptk)
         self._dev_id = dev_id or hashlib.md5(f"miair_{uid}".encode()).hexdigest()[:16].upper()
 
-    async def login(self, sid):
+    async def _login_once(self, sid):
+        if self._blocked():
+            return False
         try:
             tok = await _exchange_pass_token(self.session, self._uid, self._ptk, self._dev_id, sid)
         except Exception as e:
             log.warning(f"小米凭证失效，用 passToken 换新凭证没成功: {e}")
+            self._note(False)
             return False
         self.token = tok
         if self.token_store:
             self.token_store.save_token(tok)
         log.info("小米凭证失效，已用 passToken 换到新的 serviceToken")
+        self._note(True)
         return True
 
 
@@ -242,18 +302,22 @@ class AuthManager:
                     log.error(f"通过 Cookie/passToken 换取小米凭据异常: {e}")
         else:
             # 使用账号密码登录
-            self.account = MiAccount(
+            self.account = _GatedAccount(
                 self.session,
                 self.config.account,
                 self.config.password,
                 token_store=token_store,
             )
             self.account.now_ua = APP_UA
+
             if not hasattr(self.account, 'token') or self.account.token is None:
                 self.account.token = {"deviceId": hashlib.md5(b"miair").hexdigest()[:16].upper()}
 
             try:
-                await self.account.login("micoapi")
+                # miservice 的 login() 出错不抛异常、只返回 False：以前不看返回值，登录失败也记成成功
+                # 直接登录（不走“别人刚登好就用”的那条：本地缓存的旧凭证会被当成刚登好的）
+                if not await self.account._login_once("micoapi"):
+                    raise Exception(_ACCOUNT_LOGIN_FAILED)
                 self._logged_in = True
                 log.info("小米账号登录成功")
             except Exception as e:
@@ -294,6 +358,9 @@ class AuthManager:
                     except RuntimeError:
                         _restart_process()
 
+        # 以后 miservice 自己重登（凭证过期、401）也要守退避
+        if isinstance(self.account, _GatedAccount):
+            self.account.gate = self
         # 无论是否登录成功，都设置 service
         self.mina_service = MiNAService(self.account)
         self.miio_service = MiIOService(self.account)
@@ -314,6 +381,12 @@ class AuthManager:
             finally:
                 self._login_count += 1
                 self._after_login_attempt()
+
+    async def require_login(self):
+        """调小米接口前用：没登录上（退避中）就直接报错，不让 miservice 自己再去登录"""
+        await self.ensure_login()
+        if not (self._logged_in and self.mina_service is not None):
+            raise NotLoggedInError("小米账号没登录上，等登录恢复后再试")
 
     @staticmethod
     def _extract_error_code(err_msg: str) -> str:

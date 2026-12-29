@@ -182,7 +182,7 @@ class RtpReceiverMixin:
                 except OSError:
                     break
         except Exception:
-            pass
+            log.exception("RTCP 线程出错退出")
         finally:
             rtcp_socket.close()
             log.info("RTCP 线程已停止")
@@ -278,7 +278,7 @@ class RtpReceiverMixin:
                         _pending_seq = None
 
         except Exception:
-            pass
+            log.exception("对时线程出错退出")
         finally:
             timing_socket.close()
 
@@ -379,6 +379,10 @@ class RtpReceiverMixin:
                 try:
                     nbytes, addr = rtp_socket.recvfrom_into(_recv_buf)
                     if nbytes < 12:
+                        continue
+                    # 只收当前手机的包和本机回灌的重传包（同 RTCP、对时端口：局域网里谁都能往这发）
+                    cli = self._rtsp_client_addr
+                    if cli and addr[0] != cli[0] and addr[0] != "127.0.0.1":
                         continue
 
                     seq = (_recv_buf[2] << 8) | _recv_buf[3]

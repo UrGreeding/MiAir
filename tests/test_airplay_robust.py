@@ -170,6 +170,7 @@ def test_stop_calls_cloud_once():
 
         async def ensure_login(self):
             return True
+        require_login = ensure_login      # 音箱指令现在调这个（没登录上就不调小米）
 
     class Sp:
         device_id = "d"

@@ -176,13 +176,20 @@ class RtpReorderer:
             first, last, n = st
             if now - first > self.GIVE_UP_TIME:
                 nxt = self.jb.next_available_after(self.next_seq)
+                if nxt is None and len(self.jb):
+                    # 断档比缓冲还长（Wi-Fi 断了 4 秒多、序号跳了又没有 FLUSH）：跳到缓冲里最近的包。
+                    # 以前在这里干等，缓冲满了只会扔最老的，一直没声音，直到手机暂停一下
+                    nxt = min(self.jb._packets, key=lambda q: (q - self.next_seq) & 0xFFFF)
                 if nxt is not None:
                     gap = (nxt - self.next_seq) & 0xFFFF
                     fill = min(gap, self.MAX_GAP_FILL)
                     out.extend(PacketData(-1, 0, self._silence) for _ in range(fill))
                     self.filled += fill
-                    for k in range(gap):
-                        self._rt.pop((self.next_seq + k) & 0xFFFF, None)
+                    if gap > len(self._rt) * 4:
+                        self._rt.clear()
+                    else:
+                        for k in range(gap):
+                            self._rt.pop((self.next_seq + k) & 0xFFFF, None)
                     self.next_seq = nxt
                     self._drain(out)
                 break

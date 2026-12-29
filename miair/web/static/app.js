@@ -143,6 +143,7 @@
             }
 
             if (data.dlna_running) fetchRenderers();
+            else renderRenderers([]);      // 服务停了：不再留着停之前的“正在播放”
         } catch (e) {
             console.error('Fetch error:', e);
         } finally {
@@ -406,14 +407,21 @@
     }
 
     function inlineMd(text) {
-        return escapeHtml(text)
+        // 链接先换成占位，粗体、斜体做完再放回：以前网址里的 _ 被当成斜体，链接坏掉
+        const links = [];
+        const out = escapeHtml(text).replace(/\u0000/g, '')     // 原文里的 \0 去掉，免得和占位混
             // 链接只认 http(s)，挡掉 javascript: 之类
-            .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+            .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (m, label, url) => {
+                links.push([label, url]);
+                return '\u0000' + (links.length - 1) + '\u0000';
+            })
             .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
             .replace(/__(.+?)__/g, '<strong>$1</strong>')
             .replace(/\*(.+?)\*/g, '<em>$1</em>')
             .replace(/_(.+?)_/g, '<em>$1</em>')
             .replace(/`([^`]+)`/g, '<code>$1</code>');
+        return out.replace(/\u0000(\d+)\u0000/g, (m, i) =>
+            '<a href="' + links[+i][1] + '" target="_blank" rel="noopener">' + links[+i][0] + '</a>');
     }
 
     // ========== 一键更新功能 END ==========
@@ -787,6 +795,10 @@
         refreshSteppers();
         const vd = document.getElementById('volume-display');
         if (vd) vd.textContent = snap['input-default-volume'] + '%';
+        // 勾选框放回你没保存的值后，跟着它显示 / 隐藏的那几行也要重算（以前 Bark 勾着、下面几行却藏了）
+        toggleBarkRows();
+        toggleDefaultVolume();
+        updateFoldHints();
     }
 
     async function loginXiaomi() {

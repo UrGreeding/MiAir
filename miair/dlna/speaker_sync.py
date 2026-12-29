@@ -308,6 +308,9 @@ class SpeakerSyncMixin:
                 log.info(f"[{renderer.friendly_name}] 等待期间手机有操作，不自动续播")
                 return
 
+            if getattr(renderer, "_user_stopped", False):
+                log.info(f"[{renderer.friendly_name}] 是手机自己暂停的，不自动续播")
+                return
             # 检查当前状态是否仍然是PAUSED
             if renderer.transport_state == TRANSPORT_STATE_PAUSED:
                 log.info(f"[{renderer.friendly_name}] 自动恢复播放")

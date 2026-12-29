@@ -81,6 +81,10 @@ class SpeakerAirPlay:
             self._loop = asyncio.get_running_loop()
             self._stopped = False
 
+            # 同名的音箱（都叫“小米AI音箱”）：管理器给后面那几台一个“名字#did”算设备号，
+            # 不然两台广播同一个设备号，手机当成一台
+            did = str(self.speaker.did)
+            id_seed = getattr(self, "id_seed", "")
             if resolve_airplay_mode(self.config) == "ap2":
                 offset = float(getattr(self.config, "airplay2_latency_offset", 0.0) or 0.0)
                 hw = self.speaker.hardware or ""
@@ -89,12 +93,13 @@ class SpeakerAirPlay:
                     port=alloc_port_slot(self._port_key) or 0,
                     latency_offset=offset,
                     model=f"Xiaomi {hw}" if hw else "",
+                    id_seed=id_seed, key=did,
                 )
             else:
                 self.airplay_server = AirPlayServer(
                     self.hostname, self.device_name, self.shared_zeroconf,
                     speaker_hardware=self.speaker.hardware,
-                    port_key=self._port_key,
+                    port_key=self._port_key, id_seed=id_seed,
                 )
 
             # 设置回调：直接播放到这个音箱
@@ -462,6 +467,12 @@ class AirPlayManager:
             self._shared_zeroconf = Zeroconf(ip_version=IPVersion.All)
             log.info("创建共享 Zeroconf 实例用于所有音箱")
 
+        # 同名音箱：did 最小的那台用名字算设备号（只有一台时和以前一样），其余的加上 did。
+        # 每次启动都重算（改名、删音箱后不留旧的），按 did 排序所以重启后也不变
+        owners: dict[str, str] = {}
+        for d in sorted(controllers, key=str):
+            owners.setdefault(controllers[d].speaker.get_dlna_name(), str(d))
+
         for did, controller in controllers.items():
             if did in self.speaker_airplays:
                 # 已经存在，跳过
@@ -473,6 +484,9 @@ class AirPlayManager:
                     self.hostname, controller, self._shared_zeroconf,
                     config=self.config
                 )
+                name = speaker_airplay.device_name
+                if owners.get(name, str(did)) != str(did):
+                    speaker_airplay.id_seed = f"{name}#{did}"
                 await speaker_airplay.start()
                 self.speaker_airplays[did] = speaker_airplay
             except Exception as e:

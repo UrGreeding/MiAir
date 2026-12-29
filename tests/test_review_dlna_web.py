@@ -437,6 +437,7 @@ def _fake_auth(conf_dir, outcomes=None, login_delay=0.2):
             stats["login"] += 1
             await asyncio.sleep(login_delay)
             return True
+        _login_once = login       # AuthManager 自己登录时直接调这个
 
     class FakeMina:
         def __init__(self, account):
@@ -455,7 +456,9 @@ def _fake_auth(conf_dir, outcomes=None, login_delay=0.2):
         def __init__(self, account):
             pass
 
-    patches = {"MiAccount": FakeAccount, "MiNAService": FakeMina, "MiIOService": FakeMiio}
+    # 账号密码模式现在用 _GatedAccount（继承 MiAccount，加了登录退避）
+    patches = {"MiAccount": FakeAccount, "_GatedAccount": FakeAccount,
+               "MiNAService": FakeMina, "MiIOService": FakeMiio}
     olds = {k: getattr(amod, k) for k in patches}
     for k, v in patches.items():
         setattr(amod, k, v)
@@ -558,8 +561,9 @@ def test_periodic_check_no_restart_on_network_blip():
     assert not r, f"网络偶尔出错就重启了（第 {r} 轮）"
     r = run_with(["err", "err", "err"])
     assert r, "连续 3 次出错应该重启"
+    # 12-29 改：小米云正常回了空列表（音箱被解绑）重启也变不出来，不再重启（以前每 6 分钟重启一次）
     r = run_with(["ok", "empty"])
-    assert r, "列表真的空了应该重启"
+    assert not r, "列表真的空了还在重启"
 
 
 if __name__ == "__main__":

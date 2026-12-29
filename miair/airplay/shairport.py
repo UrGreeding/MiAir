@@ -371,10 +371,12 @@ class ShairportAirPlayServer:
     """一台音箱对应一个 shairport-sync 进程"""
 
     def __init__(self, hostname: str, device_name: str, *, port: int = 0,
-                 latency_offset: float = 0.0, model: str = "", conf_dir: str = "/tmp"):
+                 latency_offset: float = 0.0, model: str = "", conf_dir: str = "/tmp",
+                 id_seed: str = "", key: str = ""):
         self.hostname = hostname
         self.device_name = device_name
-        self.device_id = device_id_for(device_name)
+        # id_seed：同名的第二台音箱传“名字+did”，不然两台广播同一个设备号，手机当成一台
+        self.device_id = device_id_for(id_seed or device_name)
         self.latency_offset = clamp_offset(latency_offset)
         self.model = model
         self._conf_dir = conf_dir
@@ -394,7 +396,9 @@ class ShairportAirPlayServer:
         self._proc: subprocess.Popen | None = None
         # 管道、配置文件按端口分（端口按音箱分好了）：以前按名字算的设备号分，两台同名音箱
         # （都叫“小米AI音箱”）写同一个管道、同一份配置，元数据被两边的线程各读走一半
-        self._file_key = str(port) if port else self.device_id.replace(':', '')
+        # 没固定端口时按 key（音箱 did）分，再不行才按设备号
+        self._file_key = (str(port) if port
+                          else re.sub(r"[^0-9A-Za-z_-]", "", key) or self.device_id.replace(':', ''))
         self._meta_pipe = os.path.join(conf_dir, f"miair-sps-{self._file_key}.meta")
         self._threads: list[threading.Thread] = []
         self._running = False
@@ -714,7 +718,15 @@ class ShairportAirPlayServer:
         try:
             self._spawn()
         except Exception as e:
-            self._proc = None
+            # 进程起来了、读线程没起来（内存紧时“can't start new thread”）：杀掉它。
+            # 以前留着没人管，占着端口、stdout 没人读卡住，看守线程再起的都绑不上端口
+            p, self._proc = self._proc, None
+            if p is not None and p.poll() is None:
+                try:
+                    p.kill()
+                    p.wait(timeout=2)
+                except Exception:
+                    pass
             log.error(f"AirPlay 2: 启动 shairport-sync 失败（稍后再试）: {e!r}")
 
     def _idle_check(self, now: float):
@@ -932,6 +944,9 @@ class ShairportAirPlayServer:
                 if self._pending_end is not None:
                     # pend 后马上又开始：是切歌，音箱接着拉同一条流，不停也不重推
                     self._pending_end = None
+                    # pend 和 pbeg 之间到的歌名是新歌的，属于接着的这次会话；不清的话这次结束时
+                    # 以为“下一次的歌名已经到了”，不清歌名 / 专辑 / 歌词模式，下次 B 站被认成听歌
+                    self._title_next = False
                     log.info(f"AirPlay 2: 切歌，接着用同一条流 → {self.device_name}")
                     return
                 # pres：暂停后继续。暂停超过 30 秒会话已经因为没声音结束了，这里要重新开始
