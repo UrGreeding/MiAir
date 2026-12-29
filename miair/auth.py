@@ -57,6 +57,57 @@ def should_restart_after_login_failure(err_code: str, err_msg: str, uptime: floa
     return uptime >= AUTO_RESTART_MIN_UPTIME
 
 
+async def _exchange_pass_token(session, uid, ptk, dev_id, sid="micoapi") -> dict:
+    """拿 passToken 去小米换 serviceToken，成功返回 miservice 用的 token；失败抛异常"""
+    headers = {"User-Agent": APP_UA}
+    cookies = {"sdkVersion": "3.9", "deviceId": dev_id, "userId": str(uid), "passToken": str(ptk)}
+    url = f"https://account.xiaomi.com/pass/serviceLogin?sid={sid}&_json=true"
+    async with session.get(url, cookies=cookies, headers=headers) as r:
+        raw = await r.read()
+    text = raw.decode("utf-8", errors="ignore")
+    if text.startswith("&&&START&&&"):
+        text = text[11:]
+    resp = json.loads(text)
+    if resp.get("code") != 0:
+        desc = resp.get("description") or resp.get("desc", "")
+        raise Exception(f"passToken 换取小米 serviceToken 失败 (code {resp.get('code')}): {desc}")
+    nonce, ssecurity = resp["nonce"], resp["ssecurity"]
+    nsec = f"nonce={nonce}&{ssecurity}"
+    client_sign = base64.b64encode(hashlib.sha1(nsec.encode()).digest()).decode()
+    async with session.get(resp["location"] + "&clientSign=" + parse.quote(client_sign)) as r2:
+        c = r2.cookies.get("serviceToken")
+        if not c or not c.value:
+            raise Exception("未在鉴权响应中提取到 serviceToken")
+        service_token = c.value
+    return {
+        "userId": str(uid), "passToken": str(ptk), "deviceId": dev_id,
+        "ssecurity": ssecurity, "serviceToken": service_token,
+        sid: (ssecurity, service_token),
+    }
+
+
+class _PassTokenAccount(MiAccount):
+    """扫码 / Cookie 登录用的账号。miservice 遇到 401 会把 token 清空再调 login()：
+    原版 login() 没了 passToken，就拿空账号空密码去登录（.10 12-29 07:39 小米回“验证码输入错误”），
+    还把本地的凭证文件删了。这里改成拿 passToken 换新的 serviceToken"""
+
+    def set_pass_token(self, uid, ptk, dev_id=None):
+        self._uid, self._ptk = str(uid), str(ptk)
+        self._dev_id = dev_id or hashlib.md5(f"miair_{uid}".encode()).hexdigest()[:16].upper()
+
+    async def login(self, sid):
+        try:
+            tok = await _exchange_pass_token(self.session, self._uid, self._ptk, self._dev_id, sid)
+        except Exception as e:
+            log.warning(f"小米凭证失效，用 passToken 换新凭证没成功: {e}")
+            return False
+        self.token = tok
+        if self.token_store:
+            self.token_store.save_token(tok)
+        log.info("小米凭证失效，已用 passToken 换到新的 serviceToken")
+        return True
+
+
 class AuthManager:
     """管理小米账号认证和设备服务"""
 
@@ -152,12 +203,13 @@ class AuthManager:
 
         # 创建 MiAccount，如果使用 cookie 登录，传入空的账号密码
         if uid and ptk:
-            self.account = MiAccount(
+            self.account = _PassTokenAccount(
                 self.session,
                 "",  # 空账号
                 "",  # 空密码
                 token_store=token_store,
             )
+            self.account.set_pass_token(uid, ptk, token_data.get("deviceId"))
             self.account.now_ua = APP_UA
 
             # 1. 优先检查本地缓存是否已有针对该 uid/ptk 的有效 serviceToken
@@ -179,52 +231,12 @@ class AuthManager:
                 # 2. 使用 passToken 通过米家 SDK 接口换取真正的长期有效 serviceToken
                 # 扫码登录拿到的 passToken 跟扫码时用的 deviceId 绑在一起，有就沿用
                 dev_id = token_data.get("deviceId") or hashlib.md5(f"miair_{uid}".encode()).hexdigest()[:16].upper()
-                headers = {"User-Agent": APP_UA}
-                cookies = {
-                    "sdkVersion": "3.9",
-                    "deviceId": dev_id,
-                    "userId": str(uid),
-                    "passToken": str(ptk),
-                }
-                url = "https://account.xiaomi.com/pass/serviceLogin?sid=micoapi&_json=true"
                 try:
-                    async with self.session.get(url, cookies=cookies, headers=headers) as r:
-                        raw = await r.read()
-                        text = raw.decode("utf-8", errors="ignore")
-                        if text.startswith("&&&START&&&"):
-                            text = text[11:]
-                        resp = json.loads(text)
-
-                    if resp.get("code") == 0:
-                        location = resp["location"]
-                        nonce = resp["nonce"]
-                        ssecurity = resp["ssecurity"]
-                        nsec = f"nonce={nonce}&{ssecurity}"
-                        client_sign = base64.b64encode(hashlib.sha1(nsec.encode()).digest()).decode()
-                        async with self.session.get(location + "&clientSign=" + parse.quote(client_sign)) as r2:
-                            service_token_cookie = r2.cookies.get("serviceToken")
-                            if service_token_cookie:
-                                service_token = service_token_cookie.value
-                            else:
-                                raise Exception("未在鉴权响应中提取到 serviceToken")
-
-                        self.account.token = {
-                            "userId": str(uid),
-                            "passToken": str(ptk),
-                            "deviceId": dev_id,
-                            "ssecurity": ssecurity,
-                            "serviceToken": service_token,
-                            "micoapi": (ssecurity, service_token),
-                        }
-                        if self.account.token_store:
-                            self.account.token_store.save_token(self.account.token)
-                        self._logged_in = True
-                        log.info("使用 passToken 成功换取 micoapi serviceToken 并持久化缓存")
-                    else:
-                        self._logged_in = False
-                        code = resp.get("code")
-                        desc = resp.get("description") or resp.get("desc", "")
-                        log.error(f"passToken 换取小米 serviceToken 失败 (code {code}): {desc}")
+                    self.account.token = await _exchange_pass_token(self.session, uid, ptk, dev_id)
+                    if self.account.token_store:
+                        self.account.token_store.save_token(self.account.token)
+                    self._logged_in = True
+                    log.info("使用 passToken 成功换取 micoapi serviceToken 并持久化缓存")
                 except Exception as e:
                     self._logged_in = False
                     log.error(f"通过 Cookie/passToken 换取小米凭据异常: {e}")
