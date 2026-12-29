@@ -394,18 +394,30 @@ class SpeakerAirPlay:
             if volume == 0 and vol_db > -144:
                 volume = 1
 
-        if self._ignore_start_volume():
+        if self._ignore_start_volume(volume):
             log.info(f"AirPlay 刚开始播放，跟随音箱当前音量，不用 iPhone 记着的 {volume}%")
             return
         log.info(f"AirPlay 音量同步到 {self.device_name}: {vol_db} dB -> {volume}%")
         if self._loop and self._loop.is_running():
             self._loop.call_soon_threadsafe(self._queue_volume, volume)
 
-    def _ignore_start_volume(self) -> bool:
+    def _ignore_start_volume(self, volume: int) -> bool:
+        """开头几秒 iPhone 会把它记着的音量发过来，跟随音箱时不用它。
+        只认开头第一次发来的那个值：这几秒里你按了音量键（值变了）照样发
+        （.10 12-29 07:44:57 从 19 按到 38，被当成“记着的”丢了，音箱还是 19）"""
         if not (self.config and getattr(self.config, "follow_device_volume", False)):
             return False
         began = getattr(self.airplay_server, "last_begin_at", 0.0) or 0.0
-        return began > 0 and time.time() - began < START_VOLUME_IGNORE_SEC
+        if not (began > 0 and time.time() - began < START_VOLUME_IGNORE_SEC):
+            return False
+        ref = getattr(self, "_start_vol_ref", None)
+        if ref is None or ref[0] != began:
+            self._start_vol_ref = (began, volume, False)
+            return True
+        if ref[2] or volume != ref[1]:
+            self._start_vol_ref = (began, ref[1], True)   # 你动过了：这次开头后面的都照发
+            return False
+        return True
 
     def _queue_volume(self, volume: int):
         """（事件循环里）记下最新音量；没有在发的就开始发"""

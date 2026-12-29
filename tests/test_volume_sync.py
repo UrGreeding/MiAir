@@ -134,6 +134,17 @@ def test_drag_after_start_still_sent_when_following_device():
     assert _run_with(FollowCfg, 10, [44]) == [44]
 
 
+def test_start_volume_repeated_still_ignored():
+    """开头 iPhone 把记着的 19% 连发好几次（07:44:55 发了 4 次），都不用"""
+    assert _run_with(FollowCfg, 0.5, [19, 19, 19, 19]) == []
+
+
+def test_user_volume_keys_during_start_window_sent():
+    """.10 12-29 07:44:57：开头 3 秒里从 19 按到 38，以前全丢了，音箱还是 19"""
+    sent = _run_with(FollowCfg, 0.5, [19, 19, 24, 29, 32, 34, 36, 38], wait=1.5)
+    assert sent and sent[-1] == 38 and 19 not in sent, sent
+
+
 def test_start_volume_sent_when_not_following():
     assert _run_with(Cfg, 0.5, [19]) == [19]
 
