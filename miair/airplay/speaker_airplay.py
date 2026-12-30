@@ -42,6 +42,9 @@ def resolve_airplay_mode(config) -> str:
     return "ap1"
 
 
+# 跟随音箱音量第一次读失败后，隔多少秒再读一次（12-30 三次开播读音量都碰上小米接口 101）
+FOLLOW_VOLUME_RETRY_DELAY = 2.0
+
 class SpeakerAirPlay:
     """单个音箱的 AirPlay 接收器包装"""
 
@@ -278,11 +281,18 @@ class SpeakerAirPlay:
     async def _follow_device_volume(self):
         """跟随音箱当前音量。读失败就不动（以前拿记着的值当真音量，刚启动是 50，
         被小爱打断续播后音箱从 20 一下跳到 50）"""
-        try:
-            current_vol = await self.controller.get_volume(strict=True)
-        except Exception as e:
-            log.error(f"AirPlay 获取当前音量失败: {e}")
-            return
+        current_vol = None
+        for attempt in range(2):
+            if attempt:
+                # 刚开始播放音箱在切换，小米接口常回 101，隔一会再读一次
+                await asyncio.sleep(FOLLOW_VOLUME_RETRY_DELAY)
+            try:
+                current_vol = await self.controller.get_volume(strict=True)
+            except Exception as e:
+                log.error(f"AirPlay 获取当前音量失败: {e}")
+                current_vol = None
+            if current_vol is not None:
+                break
         if current_vol is None:
             log.warning(f"AirPlay 读 {self.device_name} 的音量没成功，这次不跟随")
             return

@@ -500,6 +500,45 @@ def test_follow_device_volume_ignores_failed_read():
     assert asyncio.run(run()) is None
 
 
+def test_follow_device_volume_retries_after_failed_read():
+    """12-30 22:49、23:23、23:59 三次刚开始播放读音量都碰上小米接口 101（音箱刚切换在忙），
+    一次就放弃“这次不跟随”。隔一会再读一次就读到了"""
+    from miair.airplay import speaker_airplay as sa
+
+    class Spk:
+        hardware = "LX05"
+        did = "1"
+
+        def get_dlna_name(self):
+            return "假音箱"
+
+    calls = []
+
+    class Ctl:
+        speaker = Spk()
+
+        async def get_volume(self, strict=False):
+            calls.append(strict)
+            return None if len(calls) == 1 else 23
+
+    class Cfg:
+        airplay_mode = "ap2"
+
+    async def run():
+        old = sa.FOLLOW_VOLUME_RETRY_DELAY if hasattr(sa, "FOLLOW_VOLUME_RETRY_DELAY") else None
+        sa.FOLLOW_VOLUME_RETRY_DELAY = 0
+        try:
+            s = sa.SpeakerAirPlay("127.0.0.1", Ctl(), config=Cfg())
+            s._music_volume = None
+            await s._follow_device_volume()
+            return s._music_volume
+        finally:
+            if old is not None:
+                sa.FOLLOW_VOLUME_RETRY_DELAY = old
+    assert asyncio.run(run()) == 23, calls
+    assert calls == [True, True], calls
+
+
 if __name__ == "__main__":
     ok = fail = 0
     for name, fn in list(globals().items()):
