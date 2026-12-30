@@ -174,7 +174,9 @@ def test_statistics_needs_log_level_1_without_time_prefix():
     assert "log_verbosity = 2;" in hi, hi
 
 
-def test_level1_buffered_rows_parsed_and_low_buffer_noted():
+# 12-30 23:23 实测：B 站放了 10 分 43 秒一次断档都没有，Min Buffer Size 却一直是 0～50 字节，
+# 缓冲模式手机本来就是现送现放，见底不代表有问题，只进统计文件，不进主日志。
+def test_level1_buffered_rows_parsed_low_buffer_not_in_main_log():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "stats.log")
         seen = _run([
@@ -186,7 +188,7 @@ def test_level1_buffered_rows_parsed_and_low_buffer_noted():
         text = open(path, encoding="utf-8").read()
     assert "Min Buffer Size" in text and "512k" in text and "3200" in text, text
     msgs = [m for m in seen if m.startswith("shairport 统计")]
-    assert len(msgs) == 1 and "快见底" in msgs[0] and "3.1KB" in msgs[0], seen
+    assert not msgs, seen
     assert not [m for m in seen if m.startswith("[shairport]")], seen
 
 

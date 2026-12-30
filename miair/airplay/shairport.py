@@ -113,10 +113,10 @@ _STATS_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?k?|N/A")
 _STATS_NO_FRAMES = "No frames received in the last sampling interval."
 # 我们用 stdout 输出，shairport 拿不到声卡延迟，缓冲模式（QQ 音乐、B 站都是）按“无延迟”那套列：
 # 日志级别 0 时一列都不打（每 8 秒一个空行，12-30 实测统计文件一行没有），级别 1 才有一列
-# Min Buffer Size = 这 8 秒里手机送来、还没解码的音频最少剩多少字节，见底说明手机没及时送。
+# Min Buffer Size = 这 8 秒里手机送来、还没解码的音频最少剩多少字节。缓冲模式手机是现送现放，
+# 平常就在 0～50 字节（12-30 B 站 10 分钟零断档也一直这样），只记进统计文件对照断档用，不进主日志。
 # 所以开统计时日志级别至少给 1；级别 1 时每行前面带 "文件:行号"（时间前缀关掉；启动时读到配置前的几十行还带时间），
 # 调试内容（debug 1）一起写进统计文件、限量，主日志只收原来级别 0 就有的那几类。
-STATS_MIN_BUFFER_WARN_BYTES = 16 * 1024  # 手机那边存的音频少于这么多（约半秒）记进主日志
 _SPS_PREFIX_RE = re.compile(r'^\s*(?:-?\d+\.\d+\s+){0,2}"([^"\s]+):(\d+)" (.*)$')
 _SPS_MAIN_LOG_RE = re.compile(
     r"^\*?(warning|fatal error): "
@@ -197,9 +197,6 @@ class StatsLog:
             except ValueError:
                 pass
         notes = []
-        left = row.get("Min Buffer Size")
-        if left is not None and 0 <= left < STATS_MIN_BUFFER_WARN_BYTES:
-            notes.append(f"手机那边存的音频快见底（最少剩 {left / 1024:.1f}KB）")
         err = row.get("Av Sync Error (ms)")
         if err is not None and abs(err) >= STATS_SYNC_WARN_MS:
             notes.append(f"对时误差 {err:g}ms")
