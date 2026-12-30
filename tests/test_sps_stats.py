@@ -219,6 +219,21 @@ def test_level1_debug_lines_rate_limited():
     assert "后面的不记了" in lines[-1], lines[-1]
 
 
+def test_startup_lines_with_time_prefix_not_in_main_log():
+    """配置里关时间前缀的那一项，shairport 启动时读到之前的几十行还带着时间（12-30 21:36 实测 59 行）"""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "stats.log")
+        seen = _run([
+            '         0.000014542 "shairport.c:3564" metadata socket address is "(null)" port 0.',
+            '         0.017402280 "metadata/pipe.c:145" metadata pipe name is "/tmp/x.meta".',
+            '         1.000000000          0.000014542 "shairport.c:1" both times shown',
+        ], path)
+        text = open(path, encoding="utf-8").read()
+    assert not seen, seen
+    assert "[shairport.c:3564] metadata socket" in text and "[metadata/pipe.c:145]" in text, text
+    assert "both times shown" in text, text
+
+
 if __name__ == "__main__":
     fails = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
