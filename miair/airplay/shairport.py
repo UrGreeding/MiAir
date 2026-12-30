@@ -111,6 +111,18 @@ _STATS_HEADINGS = {
 }
 _STATS_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?k?|N/A")
 _STATS_NO_FRAMES = "No frames received in the last sampling interval."
+# 我们用 stdout 输出，shairport 拿不到声卡延迟，缓冲模式（QQ 音乐、B 站都是）按“无延迟”那套列：
+# 日志级别 0 时一列都不打（每 8 秒一个空行，12-30 实测统计文件一行没有），级别 1 才有一列
+# Min Buffer Size = 这 8 秒里手机送来、还没解码的音频最少剩多少字节，见底说明手机没及时送。
+# 所以开统计时日志级别至少给 1；级别 1 时每行前面带 "文件:行号"（时间前缀关掉），
+# 调试内容（debug 1）一起写进统计文件、限量，主日志只收原来级别 0 就有的那几类。
+STATS_MIN_BUFFER_WARN_BYTES = 16 * 1024  # 手机那边存的音频少于这么多（约半秒）记进主日志
+_SPS_PREFIX_RE = re.compile(r'^\s*"([^"\s]+):(\d+)" (.*)$')
+_SPS_MAIN_LOG_RE = re.compile(
+    r"^\*?(warning|fatal error): "
+    r"|^Connection \d+: (AirPlay 2 (Buffered|Realtime) playback|Classic AirPlay|Playback stopped)"
+    r"|^Can not set realtime")
+STATS_EXTRA_PER_MIN = 200                # 调试内容每分钟最多写这么多行，防止哪天刷屏
 
 
 def stats_enabled() -> bool:
@@ -130,6 +142,8 @@ class StatsLog:
         self.cols: list[str] | None = None
         self.prev: dict[str, float] = {}
         self._broken = False
+        self._extra_min = 0.0
+        self._extra_n = 0
 
     def _write(self, line: str):
         if self._broken:
@@ -147,6 +161,17 @@ class StatsLog:
         except OSError as e:
             self._broken = True       # 写不了只提示一次，不影响读 shairport 的输出
             log.warning(f"shairport 统计写不了 {self.path}: {e}")
+
+    def extra(self, line: str):
+        """不是统计的调试内容：写进同一个文件，方便对着统计看；每分钟限量"""
+        now = time.monotonic()
+        if now - self._extra_min >= 60:
+            self._extra_min, self._extra_n = now, 0
+        self._extra_n += 1
+        if self._extra_n <= STATS_EXTRA_PER_MIN:
+            self._write(line)
+        elif self._extra_n == STATS_EXTRA_PER_MIN + 1:
+            self._write(f"（这一分钟调试内容超过 {STATS_EXTRA_PER_MIN} 行，后面的不记了）")
 
     def feed(self, line: str) -> bool:
         text = line.strip()
@@ -168,10 +193,13 @@ class StatsLog:
         row = {}
         for c, v in zip(self.cols, vals):
             try:
-                row[c] = float(v.rstrip("k"))
+                row[c] = float(v[:-1]) * 1024 if v.endswith("k") else float(v)
             except ValueError:
                 pass
         notes = []
+        left = row.get("Min Buffer Size")
+        if left is not None and 0 <= left < STATS_MIN_BUFFER_WARN_BYTES:
+            notes.append(f"手机那边存的音频快见底（最少剩 {left / 1024:.1f}KB）")
         err = row.get("Av Sync Error (ms)")
         if err is not None and abs(err) >= STATS_SYNC_WARN_MS:
             notes.append(f"对时误差 {err:g}ms")
@@ -320,11 +348,22 @@ def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
         f"  pipe_name = {_conf_str(metadata_pipe)};",
         "};",
         "diagnostics = {",
-        f"  log_verbosity = {_clamp_verbosity(verbosity)};",
-    ] + (['  statistics = "yes";'] if statistics else []) + [
+        f"  log_verbosity = {sps_log_level(verbosity, statistics)};",
+    ] + ([
+        '  statistics = "yes";',
+        '  log_show_time_since_startup = "no";',
+        '  log_show_time_since_last_message = "no";',
+        '  log_show_file_and_line = "yes";',
+    ] if statistics else []) + [
         "};",
     ]
     return "\n".join(lines) + "\n"
+
+
+def sps_log_level(verbosity, statistics: bool) -> int:
+    """真正写进配置的日志级别：开统计时至少 1（级别 0 缓冲模式的统计行是空的）"""
+    v = _clamp_verbosity(verbosity)
+    return max(v, 1) if statistics else v
 
 
 def _clamp_verbosity(v) -> int:
@@ -842,12 +881,18 @@ class ShairportAirPlayServer:
             line = raw.decode("utf-8", "replace").rstrip()
             if not line:
                 continue
+            # 开统计时日志级别是 1，每行前面带 "文件:行号"，去掉再认
+            m = _SPS_PREFIX_RE.match(line)
+            msg = m.group(3) if m else line
             try:
-                if stats.feed(line):
+                if stats.feed(msg):
+                    continue
+                if m and not _SPS_MAIN_LOG_RE.search(msg):
+                    stats.extra(f"[{m.group(1)}:{m.group(2)}] {msg}")
                     continue
             except Exception:
                 log.exception("认 shairport 统计出错")
-            log.info(f"[shairport] {line}")
+            log.info(f"[shairport] {msg[1:] if msg.startswith('*') else msg}")
 
     def _stderr_to_file(self, reader, path: str | None = None,
                         max_bytes: int | None = None):

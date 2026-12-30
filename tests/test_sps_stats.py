@@ -146,6 +146,79 @@ def test_unwritable_stats_file_does_not_break_reading():
     assert "[shairport] warning: x" in seen, seen
 
 
+# ---- 12-30 20:40 实测：日志级别 0 时缓冲模式的统计行是空的 ----
+# stdout 输出拿不到声卡延迟，shairport 5.9 用 ap2_buffered_nodelay 这套列（player.c 3378）：
+# 级别 0 一列都不打，级别 1 才有 Min Buffer Size。级别 1 时每行前面带 "文件:行号"
+# （debug.c generate_preliminary_string：时间前缀关掉后是 ' "player.c:4266" ' + 正文）。
+def _p(src, msg):
+    return f' "{src}" {msg}'
+
+
+def test_statistics_needs_log_level_1_without_time_prefix():
+    conf = sp.build_config(name="x", device_id="AA:BB:CC:DD:EE:FF", port=5010,
+                           udp_port_base=5012, metadata_pipe="/tmp/m",
+                           latency_offset=0.0, verbosity=0, statistics=True)
+    diag = conf[conf.index("diagnostics = {"):]
+    assert "log_verbosity = 1;" in diag, diag
+    assert 'log_show_time_since_startup = "no";' in diag, diag
+    assert 'log_show_time_since_last_message = "no";' in diag, diag
+    assert 'log_show_file_and_line = "yes";' in diag, diag
+    off = sp.build_config(name="x", device_id="AA:BB:CC:DD:EE:FF", port=5010,
+                          udp_port_base=5012, metadata_pipe="/tmp/m",
+                          latency_offset=0.0, verbosity=0, statistics=False)
+    assert "log_verbosity = 0;" in off, off
+    # 手动调成 2 排查时不被统计压低
+    hi = sp.build_config(name="x", device_id="AA:BB:CC:DD:EE:FF", port=5010,
+                         udp_port_base=5012, metadata_pipe="/tmp/m",
+                         latency_offset=0.0, verbosity=2, statistics=True)
+    assert "log_verbosity = 2;" in hi, hi
+
+
+def test_level1_buffered_rows_parsed_and_low_buffer_noted():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "stats.log")
+        seen = _run([
+            _p("player.c:4266", "Min Buffer Size"),
+            _p("player.c:4266", "          512k"),
+            _p("player.c:4266", "          3200"),
+            _p("player.c:4266", "      4194303k"),   # 这 8 秒没读过数据（-1 按无符号打）
+        ], path)
+        text = open(path, encoding="utf-8").read()
+    assert "Min Buffer Size" in text and "512k" in text and "3200" in text, text
+    msgs = [m for m in seen if m.startswith("shairport 统计")]
+    assert len(msgs) == 1 and "快见底" in msgs[0] and "3.1KB" in msgs[0], seen
+    assert not [m for m in seen if m.startswith("[shairport]")], seen
+
+
+def test_level1_debug_lines_go_to_stats_file_main_log_keeps_informs():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "stats.log")
+        seen = _run([
+            _p("rtsp.c:2444", "Connection 1: SETRATEANCHOR something debug"),
+            _p("player.c:4327", 'Connection 1: AirPlay 2 Buffered playback. Source: "x". '
+                                "Input format: AAC/48000/F24/2. Output format: 44100/S16_LE/2."),
+            _p("player.c:2200", "Connection 1: Playback stopped. Total playing time 00:01:00."),
+            _p("rtsp.c:100", "*warning: something odd"),
+        ], path)
+        text = open(path, encoding="utf-8").read()
+    assert "[rtsp.c:2444] Connection 1: SETRATEANCHOR" in text, text
+    assert seen == [
+        '[shairport] Connection 1: AirPlay 2 Buffered playback. Source: "x". '
+        "Input format: AAC/48000/F24/2. Output format: 44100/S16_LE/2.",
+        "[shairport] Connection 1: Playback stopped. Total playing time 00:01:00.",
+        "[shairport] warning: something odd",
+    ], seen
+
+
+def test_level1_debug_lines_rate_limited():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "stats.log")
+        _run([_p("rtsp.c:1", f"debug line {i}") for i in range(sp.STATS_EXTRA_PER_MIN + 50)], path)
+        lines = open(path, encoding="utf-8").read().splitlines()
+    assert len(lines) == sp.STATS_EXTRA_PER_MIN + 1, len(lines)
+    assert "后面的不记了" in lines[-1], lines[-1]
+
+
 if __name__ == "__main__":
     fails = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
