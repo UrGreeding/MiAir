@@ -96,6 +96,95 @@ MDNS_QUERY_TIMEOUT_MS = 3000
 DEBUG_LOG_PATH = os.getenv("MIAIR_SHAIRPORT_DEBUG_LOG", "/tmp/shairport-debug.log")
 DEBUG_LOG_MAX_BYTES = 16 * 1024 * 1024   # 容器内存上限 128M，日志文件也占页缓存
 
+# shairport 的「统计」：播放时每 8 秒一行（对时误差、丢包、来晚、补发请求……），量很小。
+# 每行带时间存进单独的小文件（数据目录里，重启不丢），对着卡顿的时间看是网络还是对时的问题；
+# 主日志只记不正常的那几行。12-29 19:37 那次断了 22 次音，详细日志关着，什么也判断不了。
+STATS_LOG_PATH = os.getenv("MIAIR_SHAIRPORT_STATS_LOG", "/app/conf/shairport-stats.log")
+STATS_LOG_MAX_BYTES = 2 * 1024 * 1024    # 满了改名成 .1 留一份旧的，再从头写
+STATS_SYNC_WARN_MS = 20.0                # 对时误差超过这么多（毫秒）记进主日志
+# 计数类的列（这次播放累计）：比上一行多了就记；名字 → 日志里的说法
+_STATS_COUNTERS = {"Missing": "丢包", "Late": "来晚", "Too Late": "太晚被扔", "Resend Reqs": "补发请求"}
+_STATS_HEADINGS = {
+    "Av Sync Error (ms)", "Net Sync PPM", "All Sync PPM", "Av Sync Window (ms)", "Packets",
+    "Missing", "Late", "Too Late", "Resend Reqs", "Min DAC Queue", "Min Buffers", "Max Buffers",
+    "Min Buffer Size", "Nominal FPS", "Received FPS", "Output FPS (r)", "Output FPS (c)",
+}
+_STATS_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?k?|N/A")
+_STATS_NO_FRAMES = "No frames received in the last sampling interval."
+
+
+def stats_enabled() -> bool:
+    """默认打开；MIAIR_SHAIRPORT_STATS=0 / no / off / false 关掉"""
+    v = os.environ.get("MIAIR_SHAIRPORT_STATS", "1").strip().lower()
+    return v not in ("0", "no", "off", "false", "")
+
+
+class StatsLog:
+    """认 shairport 统计的输出。表头一行（各列用 | 隔开，每次开始播放重新打一次），
+    之后每 8 秒一行数字（空格对齐，和表头列数一样）。
+    feed() 认出是统计就返回 True（不再进主日志），不正常时另外记一条说人话的"""
+
+    def __init__(self, path: str | None = None, max_bytes: int | None = None):
+        self.path = path or STATS_LOG_PATH
+        self.max_bytes = max_bytes or STATS_LOG_MAX_BYTES
+        self.cols: list[str] | None = None
+        self.prev: dict[str, float] = {}
+        self._broken = False
+
+    def _write(self, line: str):
+        if self._broken:
+            return
+        row = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n".encode("utf-8")
+        try:
+            try:
+                size = os.path.getsize(self.path)
+            except OSError:
+                size = 0
+            if size + len(row) > self.max_bytes:
+                os.replace(self.path, self.path + ".1")
+            with open(self.path, "ab") as f:
+                f.write(row[-self.max_bytes:])
+        except OSError as e:
+            self._broken = True       # 写不了只提示一次，不影响读 shairport 的输出
+            log.warning(f"shairport 统计写不了 {self.path}: {e}")
+
+    def feed(self, line: str) -> bool:
+        text = line.strip()
+        if text == _STATS_NO_FRAMES:
+            self._write(text)
+            log.info("shairport 统计: 这 8 秒一帧也没收到（手机那边没发过来）")
+            return True
+        parts = [p.strip() for p in text.split(" | ")]
+        if parts and all(p in _STATS_HEADINGS for p in parts):
+            self.cols, self.prev = parts, {}
+            self._write(text)
+            return True
+        if not self.cols:
+            return False
+        vals = text.split()
+        if len(vals) != len(self.cols) or not all(_STATS_VALUE_RE.fullmatch(v) for v in vals):
+            return False
+        self._write(text)
+        row = {}
+        for c, v in zip(self.cols, vals):
+            try:
+                row[c] = float(v.rstrip("k"))
+            except ValueError:
+                pass
+        notes = []
+        err = row.get("Av Sync Error (ms)")
+        if err is not None and abs(err) >= STATS_SYNC_WARN_MS:
+            notes.append(f"对时误差 {err:g}ms")
+        for c, word in _STATS_COUNTERS.items():
+            if c in row:
+                d = row[c] - self.prev.get(c, 0)
+                if d > 0:
+                    notes.append(f"{word} +{d:g}")
+        self.prev = row
+        if notes:
+            log.info(f"shairport 统计: {'，'.join(notes)}（这 8 秒）")
+        return True
+
 
 def shairport_available() -> bool:
     """镜像里带了 AirPlay 2 版 shairport-sync 才能用"""
@@ -202,7 +291,8 @@ def _conf_str(s: str) -> str:
 
 
 def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
-                 metadata_pipe: str, latency_offset: float, verbosity=0) -> str:
+                 metadata_pipe: str, latency_offset: float, verbosity=0,
+                 statistics: bool = False) -> str:
     """生成 shairport-sync 的配置文件内容（libconfig 格式）"""
     dev_hex = device_id.replace(":", "")
     lines = [
@@ -231,6 +321,7 @@ def build_config(*, name: str, device_id: str, port: int, udp_port_base: int,
         "};",
         "diagnostics = {",
         f"  log_verbosity = {_clamp_verbosity(verbosity)};",
+    ] + (['  statistics = "yes";'] if statistics else []) + [
         "};",
     ]
     return "\n".join(lines) + "\n"
@@ -499,6 +590,7 @@ class ShairportAirPlayServer:
             metadata_pipe=self._meta_pipe,
             latency_offset=self.latency_offset,
             verbosity=self._verbosity,
+            statistics=stats_enabled(),
         )
         path = self._conf_path()
         with open(path, "w", encoding="utf-8") as f:
@@ -745,10 +837,17 @@ class ShairportAirPlayServer:
         if getattr(self, "_verbosity", 0) >= 2:
             self._stderr_to_file(reader)
             return
+        stats = StatsLog()
         for raw in iter(reader.readline, b""):
             line = raw.decode("utf-8", "replace").rstrip()
-            if line:
-                log.info(f"[shairport] {line}")
+            if not line:
+                continue
+            try:
+                if stats.feed(line):
+                    continue
+            except Exception:
+                log.exception("认 shairport 统计出错")
+            log.info(f"[shairport] {line}")
 
     def _stderr_to_file(self, reader, path: str | None = None,
                         max_bytes: int | None = None):
